@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use actflow_proto::{
-    JobCompletedMsg, JobDispatchMsg, JobRunStatus, StatusReportMsg, StepPhase, StepRunRecord,
-    TakeoverConfig, component_id, topic,
+    BackendKind, JobCompletedMsg, JobDispatchMsg, JobRunStatus, StatusReportMsg, StepPhase,
+    StepRunRecord, TakeoverConfig, component_id, topic,
 };
 use actflow_workflow::{
     ActionManifest, ExprContext, LogAnnotation, OutputPipeline, SecretMasker, StepSpec, WorkflowIr,
@@ -872,11 +872,16 @@ impl WorkerConcurrentHandler {
             env.insert(k.clone(), val);
         }
         if !extra_paths.is_empty() {
+            let path_sep = if cfg!(windows) && job.backend == BackendKind::Host {
+                ";"
+            } else {
+                ":"
+            };
             let mut joined = extra_paths.clone();
             if let Some(cur) = env.get("PATH") {
                 joined.push(cur.clone());
             }
-            env.insert("PATH".to_string(), joined.join(":"));
+            env.insert("PATH".to_string(), joined.join(path_sep));
         }
         env.insert(
             "GITHUB_OUTPUT".to_string(),
@@ -937,13 +942,24 @@ impl WorkerConcurrentHandler {
         } else if let Some(run_script) = &step.run {
             let rendered =
                 interpolate_template(run_script, expr_ctx).unwrap_or_else(|_| run_script.clone());
+            let default_shell = if cfg!(windows) && job.backend == BackendKind::Host {
+                "pwsh"
+            } else {
+                "bash"
+            };
             let shell = step
                 .shell
                 .as_deref()
                 .or(job_spec.defaults.run.shell.as_deref())
                 .or(ir.defaults.run.shell.as_deref())
-                .unwrap_or("bash");
-            let script_name = format!("{step_tag}.sh");
+                .unwrap_or(default_shell);
+            let script_ext = match shell {
+                "pwsh" | "powershell" => "ps1",
+                "cmd" => "cmd",
+                "python" | "python3" => "py",
+                _ => "sh",
+            };
+            let script_name = format!("{step_tag}.{script_ext}");
             let host_script = host_scratch.join(&script_name);
             let sandbox_script = format!("{}/{script_name}", sandbox.sandbox_scratch_dir());
             if let Err(e) = std::fs::write(&host_script, rendered.as_bytes()) {
@@ -953,20 +969,7 @@ impl WorkerConcurrentHandler {
                     Some(format!("failed to write step script: {e}")),
                 )
             } else {
-                let (program, args) = match shell {
-                    "sh" => ("sh".to_string(), vec!["-e".to_string(), sandbox_script]),
-                    "python" | "python3" => (shell.to_string(), vec![sandbox_script]),
-                    _ => (
-                        "bash".to_string(),
-                        vec![
-                            "--noprofile".to_string(),
-                            "--norc".to_string(),
-                            "-eo".to_string(),
-                            "pipefail".to_string(),
-                            sandbox_script,
-                        ],
-                    ),
-                };
+                let (program, args) = build_shell_command(shell, sandbox_script);
                 let workdir = match step
                     .working_directory
                     .as_deref()
@@ -1467,11 +1470,18 @@ impl WorkerConcurrentHandler {
                             sub_env.insert(k.clone(), val);
                         }
                         if !extra_paths.is_empty() {
+                            let path_sep = if cfg!(windows)
+                                && sandbox.sandbox_workspace_dir() != "/github/workspace"
+                            {
+                                ";"
+                            } else {
+                                ":"
+                            };
                             let mut joined = extra_paths.clone();
                             if let Some(cur) = sub_env.get("PATH") {
                                 joined.push(cur.clone());
                             }
-                            sub_env.insert("PATH".to_string(), joined.join(":"));
+                            sub_env.insert("PATH".to_string(), joined.join(path_sep));
                         }
                         sub_env
                             .insert("GITHUB_ACTION_PATH".to_string(), sandbox_action_dir.clone());
@@ -1527,8 +1537,18 @@ impl WorkerConcurrentHandler {
                         } else if let Some(cmd_str) = &sub.run {
                             let rendered = interpolate_template(cmd_str, &sub_ctx)
                                 .unwrap_or_else(|_| cmd_str.clone());
-                            let shell = sub.shell.as_deref().unwrap_or("bash");
-                            let script_name = format!("{sub_tag}.sh");
+                            let shell = sub.shell.as_deref().unwrap_or(if cfg!(windows) {
+                                "pwsh"
+                            } else {
+                                "bash"
+                            });
+                            let script_ext = match shell {
+                                "pwsh" | "powershell" => "ps1",
+                                "cmd" => "cmd",
+                                "python" | "python3" => "py",
+                                _ => "sh",
+                            };
+                            let script_name = format!("{sub_tag}.{script_ext}");
                             let host_script = host_scratch.join(&script_name);
                             let sandbox_script =
                                 format!("{}/{script_name}", sandbox.sandbox_scratch_dir());
@@ -1539,24 +1559,7 @@ impl WorkerConcurrentHandler {
                                     Some(format!("failed to write composite script: {e}")),
                                 )
                             } else {
-                                let (program, args) = match shell {
-                                    "sh" => {
-                                        ("sh".to_string(), vec!["-e".to_string(), sandbox_script])
-                                    }
-                                    "python" | "python3" => {
-                                        (shell.to_string(), vec![sandbox_script])
-                                    }
-                                    _ => (
-                                        "bash".to_string(),
-                                        vec![
-                                            "--noprofile".to_string(),
-                                            "--norc".to_string(),
-                                            "-eo".to_string(),
-                                            "pipefail".to_string(),
-                                            sandbox_script,
-                                        ],
-                                    ),
-                                };
+                                let (program, args) = build_shell_command(shell, sandbox_script);
                                 let wd = match &sub.working_directory {
                                     Some(rel) => PathBuf::from(sandbox.sandbox_workspace_dir())
                                         .join(
@@ -1816,12 +1819,68 @@ fn build_step_expr_ctx(
                 .collect(),
         ),
     );
+    let runner_os = if job.backend == BackendKind::Docker {
+        "Linux"
+    } else if cfg!(target_os = "windows") {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else {
+        "Linux"
+    };
     ctx.set_scope(
         "runner",
         json!({
-            "os": "Linux",
+            "os": runner_os,
             "arch": std::env::consts::ARCH,
         }),
     );
     ctx
+}
+
+fn build_shell_command(shell: &str, sandbox_script: String) -> (String, Vec<String>) {
+    match shell {
+        "sh" => ("sh".to_string(), vec!["-e".to_string(), sandbox_script]),
+        "python" | "python3" => (shell.to_string(), vec![sandbox_script]),
+        "pwsh" => (
+            "pwsh".to_string(),
+            vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-File".to_string(),
+                sandbox_script,
+            ],
+        ),
+        "powershell" => (
+            "powershell".to_string(),
+            vec![
+                "-NoProfile".to_string(),
+                "-ExecutionPolicy".to_string(),
+                "Bypass".to_string(),
+                "-File".to_string(),
+                sandbox_script,
+            ],
+        ),
+        "cmd" => (
+            "cmd".to_string(),
+            vec![
+                "/D".to_string(),
+                "/E:ON".to_string(),
+                "/V:OFF".to_string(),
+                "/S".to_string(),
+                "/C".to_string(),
+                sandbox_script,
+            ],
+        ),
+        _ => (
+            "bash".to_string(),
+            vec![
+                "--noprofile".to_string(),
+                "--norc".to_string(),
+                "-eo".to_string(),
+                "pipefail".to_string(),
+                sandbox_script,
+            ],
+        ),
+    }
 }

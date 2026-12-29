@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-linux:
+    name: Rust Quality & Tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout act-flow
+        uses: actions/checkout@v4
+        with:
+          path: act-flow
+
+      - name: Checkout modorch-rs dependency
+        uses: actions/checkout@v4
+        with:
+          repository: muidea/modorch-rs
+          ref: ${{ vars.MODORCH_REF || '972f10c47086325d27373c54c808192ca61a5e45' }}
+          path: modorch-rs
+          token: ${{ secrets.MODORCH_READ_TOKEN || github.token }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: act-flow
+
+      - name: Check formatting
+        working-directory: act-flow
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (-D warnings)
+        working-directory: act-flow
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests
+        working-directory: act-flow
+        run: cargo test --workspace --locked
+
+      - name: Check Rustdoc
+        working-directory: act-flow
+        run: cargo doc --workspace --no-deps --locked
+
+      - name: Run modorch preflight check
+        working-directory: act-flow
+        run: python3 ../modorch-rs/.agents/skills/modorch-app-development/scripts/preflight.py --manifest-path Cargo.toml
+
+  rust-windows:
+    name: Rust Build & Unit Tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout act-flow
+        uses: actions/checkout@v4
+        with:
+          path: act-flow
+
+      - name: Checkout modorch-rs dependency
+        uses: actions/checkout@v4
+        with:
+          repository: muidea/modorch-rs
+          ref: ${{ vars.MODORCH_REF || '972f10c47086325d27373c54c808192ca61a5e45' }}
+          path: modorch-rs
+          token: ${{ secrets.MODORCH_READ_TOKEN || github.token }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: act-flow
+
+      - name: Run Clippy on Windows (-D warnings)
+        working-directory: act-flow
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run pure crate unit tests on Windows
+        working-directory: act-flow
+        run: cargo test -p actflow-proto -p actflow-workflow --locked
+
+      - name: Build Windows binary & verify CLI
+        working-directory: act-flow
+        run: |
+          cargo build --release -p actflow --locked
+          .\target\release\actflow.exe --version
+          .\target\release\actflow.exe --help
+
+  frontend-guards:
+    name: Web Console Syntax, Tests & Zero-Inline CSP
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout act-flow
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Frontend syntax & unit tests
+        run: |
+          node --check frontend/src/api.js
+          node --check frontend/src/drafts.js
+          node --check frontend/src/app.js
+          node frontend/tests/run.mjs
+
+      - name: Strict zero-inline CSP scan
+        run: |
+          node -e "const fs=require('fs');const ws='[ '+String.fromCharCode(9,10,13)+']';const re=new RegExp('<[a-z][^>]*'+ws+'+on[a-z]+'+ws+'*=','i');for(const p of ['frontend/index.html','frontend/src/app.js','frontend/src/drafts.js','frontend/src/api.js']){if(fs.existsSync(p)&&re.test(fs.readFileSync(p,'utf8'))){console.error('INLINE_HANDLER',p);process.exit(1);}}"

@@ -446,10 +446,11 @@ impl HostSandbox {
             .iter()
             .map(|p| expand_env_path(p).to_string_lossy().to_string())
             .collect();
+        let path_sep = if cfg!(windows) { ";" } else { ":" };
         if let Ok(sys_path) = std::env::var("PATH") {
             path_parts.push(sys_path);
         }
-        env.insert("PATH".to_string(), path_parts.join(":"));
+        env.insert("PATH".to_string(), path_parts.join(path_sep));
         for (k, v) in extra {
             env.insert(k.clone(), v.clone());
         }

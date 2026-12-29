@@ -415,13 +415,15 @@ pub fn is_valid_env_ident(name: &str) -> bool {
 
 /// Expand leading `~` and `$HOME` in configured filesystem paths.
 pub fn expand_env_path(raw: &str) -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
     let expanded = if let Some(rest) = raw.strip_prefix("~/") {
         format!("{home}/{rest}")
     } else if raw == "~" {
         home
     } else {
-        raw.replace("$HOME", &home)
+        raw.replace("$HOME", &home).replace("%USERPROFILE%", &home)
     };
     PathBuf::from(expanded)
 }

@@ -1,0 +1,211 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0); defaults to Cargo.toml version"
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark release as pre-release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Pre-Release Quality Gate
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout act-flow
+        uses: actions/checkout@v4
+        with:
+          path: act-flow
+
+      - name: Checkout modorch-rs dependency
+        uses: actions/checkout@v4
+        with:
+          repository: muidea/modorch-rs
+          ref: ${{ vars.MODORCH_REF || '972f10c47086325d27373c54c808192ca61a5e45' }}
+          path: modorch-rs
+          token: ${{ secrets.MODORCH_READ_TOKEN || github.token }}
+
+      - name: Resolve release tag metadata
+        id: meta
+        working-directory: act-flow
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+            TAG="v${VER}"
+          fi
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if [[ "${{ inputs.prerelease }}" == "true" || "${TAG}" == *-* ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: act-flow
+
+      - name: Run Rust & Frontend release gates
+        working-directory: act-flow
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          python3 ../modorch-rs/.agents/skills/modorch-app-development/scripts/preflight.py --manifest-path Cargo.toml
+          node --check frontend/src/api.js
+          node --check frontend/src/drafts.js
+          node --check frontend/src/app.js
+          node frontend/tests/run.mjs
+          node -e "const fs=require('fs');const ws='[ '+String.fromCharCode(9,10,13)+']';const re=new RegExp('<[a-z][^>]*'+ws+'+on[a-z]+'+ws+'*=','i');for(const p of ['frontend/index.html','frontend/src/app.js','frontend/src/drafts.js','frontend/src/api.js']){if(fs.existsSync(p)&&re.test(fs.readFileSync(p,'utf8'))){console.error('INLINE_HANDLER',p);process.exit(1);}}"
+
+  build:
+    name: Build Release (${{ matrix.target }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin_name: actflow
+            archive_ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: actflow.exe
+            archive_ext: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout act-flow
+        uses: actions/checkout@v4
+        with:
+          path: act-flow
+
+      - name: Checkout modorch-rs dependency
+        uses: actions/checkout@v4
+        with:
+          repository: muidea/modorch-rs
+          ref: ${{ vars.MODORCH_REF || '972f10c47086325d27373c54c808192ca61a5e45' }}
+          path: modorch-rs
+          token: ${{ secrets.MODORCH_READ_TOKEN || github.token }}
+
+      - name: Install Rust toolchain & target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: act-flow
+
+      - name: Build release binary
+        working-directory: act-flow
+        run: cargo build --release --locked --target ${{ matrix.target }} -p actflow
+
+      - name: Package Linux tar.gz artifact
+        if: runner.os == 'Linux'
+        working-directory: act-flow
+        shell: bash
+        run: |
+          TAG="${{ needs.verify.outputs.release_tag }}"
+          PKG_DIR="actflow-${TAG}-${{ matrix.target }}"
+          BIN_PATH="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          strip "${BIN_PATH}" || true
+          "${BIN_PATH}" --version
+          "${BIN_PATH}" --help >/dev/null
+          mkdir -p "dist/${PKG_DIR}/config"
+          cp "${BIN_PATH}" "dist/${PKG_DIR}/"
+          cp config/takeover.example.toml "dist/${PKG_DIR}/config/"
+          cp README.md "dist/${PKG_DIR}/"
+          tar -C dist -czf "dist/${PKG_DIR}.tar.gz" "${PKG_DIR}"
+          rm -rf "dist/${PKG_DIR}"
+
+      - name: Package Windows zip artifact
+        if: runner.os == 'Windows'
+        working-directory: act-flow
+        shell: pwsh
+        run: |
+          $Tag = "${{ needs.verify.outputs.release_tag }}"
+          $Target = "${{ matrix.target }}"
+          $PkgDir = "actflow-$Tag-$Target"
+          $BinPath = "target\$Target\release\${{ matrix.bin_name }}"
+          & $BinPath --version
+          & $BinPath --help | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist\$PkgDir\config" | Out-Null
+          Copy-Item $BinPath "dist\$PkgDir\"
+          Copy-Item "config\takeover.example.toml" "dist\$PkgDir\config\"
+          Copy-Item "README.md" "dist\$PkgDir\"
+          Compress-Archive -Path "dist\$PkgDir" -DestinationPath "dist\$PkgDir.zip" -Force
+          Remove-Item -Recurse -Force "dist\$PkgDir"
+
+      - name: Upload platform archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: act-flow/dist/actflow-*.${{ matrix.archive_ext }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        shell: bash
+        run: |
+          ls -la
+          sha256sum actflow-*.tar.gz actflow-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create & upload GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.verify.outputs.release_tag }}
+          name: ActFlow ${{ needs.verify.outputs.release_tag }}
+          prerelease: ${{ needs.verify.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          files: |
+            release-assets/actflow-*.tar.gz
+            release-assets/actflow-*.zip
+            release-assets/SHA256SUMS.txt
