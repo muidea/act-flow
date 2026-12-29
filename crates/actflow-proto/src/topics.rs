@@ -16,6 +16,7 @@ pub mod topic {
     pub const POLLER_POLL_NOW: &str = "ci/poller/poll_now/v1";
     pub const JOB_DISPATCH: &str = "ci/job/dispatch/v1";
     pub const JOB_COMPLETED: &str = "ci/job/completed/v1";
+    pub const JOB_APPROVAL_DECIDED: &str = "ci/job/approval_decided/v1";
     pub const STATUS_REPORT: &str = "ci/status/report/v1";
 }
 
@@ -164,6 +165,19 @@ pub struct JobDispatchMsg {
     pub needs_context: BTreeMap<String, serde_json::Value>,
     pub project_vars: BTreeMap<String, String>,
     pub project_secret_refs: BTreeMap<String, String>,
+    pub environment_name: Option<String>,
+    pub inputs_context: BTreeMap<String, serde_json::Value>,
+}
+
+/// Manual approval gate decision sent to `ci.coordinator` on `ci/job/approval_decided/v1`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobApprovalDecidedMsg {
+    pub run_id: String,
+    pub job_run_id: String,
+    pub concurrency_group: String,
+    pub approved: bool,
+    pub note: String,
 }
 
 /// Job completion notification sent from `ci.worker` back to `ci.coordinator` on `ci/job/completed/v1`.

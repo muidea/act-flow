@@ -38,6 +38,11 @@ impl WorkflowIr {
         Ok(ir)
     }
 
+    /// Serialize an expanded `WorkflowIr` back to YAML for downstream worker execution.
+    pub fn to_yaml(&self) -> Result<String, WorkflowParseError> {
+        Ok(serde_yaml_ng::to_string(self)?)
+    }
+
     /// Effective display name falling back to workflow filename.
     pub fn display_name<'a>(&'a self, fallback_path: &'a str) -> &'a str {
         self.name
@@ -47,7 +52,7 @@ impl WorkflowIr {
     }
 }
 
-/// Trigger event filters normalized from `on:`.
+/// Trigger event filters normalized from `on:` (including Phase 2 `workflow_call` interface).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EventFilterSpec {
@@ -61,6 +66,90 @@ pub struct EventFilterSpec {
     #[serde(rename = "paths-ignore")]
     pub paths_ignore: Vec<String>,
     pub types: Vec<String>,
+    pub inputs: BTreeMap<String, WorkflowCallInputSpec>,
+    pub outputs: BTreeMap<String, WorkflowCallOutputSpec>,
+    pub secrets: BTreeMap<String, WorkflowCallSecretSpec>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkflowCallInputSpec {
+    pub description: Option<String>,
+    pub required: bool,
+    #[serde(rename = "type")]
+    pub value_type: Option<String>,
+    pub default: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkflowCallOutputSpec {
+    pub description: Option<String>,
+    pub value: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkflowCallSecretSpec {
+    pub description: Option<String>,
+    pub required: bool,
+}
+
+/// Polymorphic `environment:` specification (`"production"` or `{ name, url }`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EnvironmentRefSpec {
+    pub name: String,
+    pub url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawEnvironmentRef {
+    Name(String),
+    Detailed {
+        name: String,
+        #[serde(default)]
+        url: Option<String>,
+    },
+}
+
+fn deserialize_environment_ref<'de, D>(
+    deserializer: D,
+) -> Result<Option<EnvironmentRefSpec>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<RawEnvironmentRef>::deserialize(deserializer)?;
+    Ok(raw.map(|r| match r {
+        RawEnvironmentRef::Name(name) => EnvironmentRefSpec { name, url: None },
+        RawEnvironmentRef::Detailed { name, url } => EnvironmentRefSpec { name, url },
+    }))
+}
+
+/// Polymorphic `secrets:` field on a reusable workflow caller job (`"inherit"` or key-value map).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum JobSecretsSpec {
+    Inherit(String),
+    Map(BTreeMap<String, String>),
+}
+
+impl JobSecretsSpec {
+    pub fn is_inherit(&self) -> bool {
+        matches!(self, Self::Inherit(s) if s.eq_ignore_ascii_case("inherit"))
+    }
+}
+
+/// Job-level service container specification (`jobs.<id>.services.<service_id>`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServiceContainerSpec {
+    pub image: String,
+    pub env: BTreeMap<String, String>,
+    pub ports: Vec<String>,
+    pub volumes: Vec<String>,
+    pub options: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -142,7 +231,7 @@ impl ConcurrencySpec {
     }
 }
 
-/// Normalized Job specification.
+/// Normalized Job specification (Phase 1 + Phase 2 `uses:` reusable workflows, `environment:`, `services:`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct JobSpec {
@@ -162,6 +251,23 @@ pub struct JobSpec {
     #[serde(rename = "continue-on-error")]
     pub continue_on_error: bool,
     pub steps: Vec<StepSpec>,
+    /// Phase 2: Reusable workflow reference (`./.github/workflows/foo.yml` or `owner/repo/.github/workflows/foo.yml@ref`).
+    pub uses: Option<String>,
+    /// Phase 2: Inputs passed to reusable workflow via `with:`.
+    pub with: BTreeMap<String, serde_json::Value>,
+    /// Phase 2: Secrets passed to reusable workflow (`inherit` or explicit map).
+    pub secrets: Option<JobSecretsSpec>,
+    /// Phase 2: Target deployment environment (`environment: production` or `{ name, url }`).
+    #[serde(deserialize_with = "deserialize_environment_ref")]
+    pub environment: Option<EnvironmentRefSpec>,
+    /// Phase 2: Sidecar service containers (`services.<id>`).
+    pub services: BTreeMap<String, ServiceContainerSpec>,
+    /// Internal (post-expansion): inputs injected from `workflow_call`.
+    #[serde(rename = "x-actflow-inputs")]
+    pub call_inputs: BTreeMap<String, serde_json::Value>,
+    /// Internal (post-expansion): marks a zero-cost coordinator aggregator job for a reusable workflow call.
+    #[serde(rename = "x-actflow-reusable-aggregator")]
+    pub is_reusable_aggregator: bool,
 }
 
 #[derive(Deserialize)]

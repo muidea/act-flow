@@ -235,6 +235,17 @@ impl ForkPrPolicy {
     }
 }
 
+/// Protected deployment environment configuration (Phase 2 Environments approval gate).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EnvironmentConfig {
+    pub require_approval: bool,
+    /// Environment-scoped secret references (`env:HOST_ENV_NAME` only, never plaintext).
+    pub secrets: BTreeMap<String, String>,
+    /// Environment-scoped plain variables overriding project vars when executing in this environment.
+    pub vars: BTreeMap<String, String>,
+}
+
 /// Bootstrap project specification from `takeover.toml`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -249,6 +260,7 @@ pub struct ProjectConfig {
     pub cancel_in_progress: bool,
     pub secrets: BTreeMap<String, String>,
     pub vars: BTreeMap<String, String>,
+    pub environments: BTreeMap<String, EnvironmentConfig>,
 }
 
 impl Default for ProjectConfig {
@@ -264,6 +276,7 @@ impl Default for ProjectConfig {
             cancel_in_progress: true,
             secrets: BTreeMap::new(),
             vars: BTreeMap::new(),
+            environments: BTreeMap::new(),
         }
     }
 }
@@ -336,6 +349,9 @@ impl TakeoverConfig {
         for proj in &self.projects {
             validate_repo_slug(&proj.repo)?;
             validate_secret_refs(&proj.secrets)?;
+            for env_cfg in proj.environments.values() {
+                validate_secret_refs(&env_cfg.secrets)?;
+            }
         }
         Ok(())
     }

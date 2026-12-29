@@ -414,6 +414,64 @@ impl WorkerConcurrentHandler {
             );
         }
 
+        let ir = match WorkflowIr::parse_yaml(&job.workflow_yaml) {
+            Ok(ir) => ir,
+            Err(e) => {
+                http.revoke_job_token(&jti);
+                let _ = git.cleanup_worktree(None, &host_workspace);
+                return (
+                    JobRunStatus::Failed,
+                    BTreeMap::new(),
+                    Some(format!("workflow YAML parse error: {e}")),
+                );
+            }
+        };
+        let Some(job_spec) = ir.jobs.get(&job.logical_job_id) else {
+            http.revoke_job_token(&jti);
+            let _ = git.cleanup_worktree(None, &host_workspace);
+            return (
+                JobRunStatus::Failed,
+                BTreeMap::new(),
+                Some(format!("logical job '{}' not found", job.logical_job_id)),
+            );
+        };
+
+        // Render Phase 2 `services:` definitions with job inputs/matrix/vars/secrets
+        let pre_ctx = build_step_expr_ctx(
+            job,
+            &host_workspace,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &resolved_secrets,
+            &BTreeMap::new(),
+            false,
+            false,
+        );
+        let mut rendered_services = BTreeMap::new();
+        for (svc_name, svc) in &job_spec.services {
+            let mut s = svc.clone();
+            s.image = interpolate_template(&s.image, &pre_ctx).unwrap_or(s.image);
+            s.env = s
+                .env
+                .into_iter()
+                .map(|(k, v)| (k, interpolate_template(&v, &pre_ctx).unwrap_or(v)))
+                .collect();
+            s.ports = s
+                .ports
+                .into_iter()
+                .map(|p| interpolate_template(&p, &pre_ctx).unwrap_or(p))
+                .collect();
+            s.volumes = s
+                .volumes
+                .into_iter()
+                .map(|v| interpolate_template(&v, &pre_ctx).unwrap_or(v))
+                .collect();
+            s.options = s
+                .options
+                .map(|o| interpolate_template(&o, &pre_ctx).unwrap_or(o));
+            rendered_services.insert(svc_name.clone(), s);
+        }
+
         let stub_url = http.stub_endpoint_for(job.backend);
         let sandbox = match sandbox_svc
             .create_sandbox(SandboxCreateParams {
@@ -426,6 +484,7 @@ impl WorkerConcurrentHandler {
                 host_runner_temp_dir: host_temp.clone(),
                 host_actions_dir: host_actions.clone(),
                 stub_base_url: stub_url.clone(),
+                services: rendered_services,
             })
             .await
         {
@@ -461,28 +520,6 @@ impl WorkerConcurrentHandler {
                 },
             );
         }
-
-        let ir = match WorkflowIr::parse_yaml(&job.workflow_yaml) {
-            Ok(ir) => ir,
-            Err(e) => {
-                let _ = sandbox.destroy().await;
-                http.revoke_job_token(&jti);
-                return (
-                    JobRunStatus::Failed,
-                    BTreeMap::new(),
-                    Some(format!("workflow YAML parse error: {e}")),
-                );
-            }
-        };
-        let Some(job_spec) = ir.jobs.get(&job.logical_job_id) else {
-            let _ = sandbox.destroy().await;
-            http.revoke_job_token(&jti);
-            return (
-                JobRunStatus::Failed,
-                BTreeMap::new(),
-                Some(format!("logical job '{}' not found", job.logical_job_id)),
-            );
-        };
 
         let log_file = match OpenOptions::new().create(true).append(true).open(&log_path) {
             Ok(f) => f,
@@ -586,6 +623,7 @@ impl WorkerConcurrentHandler {
                 &job_env,
                 &steps_outputs,
                 &resolved_secrets,
+                sandbox.service_ports(),
                 job_failed,
                 job_cancelled,
             );
@@ -701,6 +739,7 @@ impl WorkerConcurrentHandler {
                 &job_env,
                 &steps_outputs,
                 &resolved_secrets,
+                sandbox.service_ports(),
                 job_failed,
                 job_cancelled,
             );
@@ -750,6 +789,7 @@ impl WorkerConcurrentHandler {
             &job_env,
             &steps_outputs,
             &resolved_secrets,
+            sandbox.service_ports(),
             job_failed,
             job_cancelled,
         );
@@ -1690,12 +1730,14 @@ impl WorkerConcurrentHandler {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_step_expr_ctx(
     job: &JobDispatchMsg,
     host_workspace: &Path,
     job_env: &BTreeMap<String, String>,
     steps_outputs: &BTreeMap<String, serde_json::Value>,
     secrets: &BTreeMap<String, String>,
+    service_ports: &BTreeMap<String, BTreeMap<String, String>>,
     job_failed: bool,
     job_cancelled: bool,
 ) -> ExprContext {
@@ -1715,11 +1757,38 @@ fn build_step_expr_ctx(
             "run_id": job.run_id,
             "run_attempt": job.run_attempt,
             "workspace": host_workspace.to_string_lossy(),
+            "environment": job.environment_name.as_deref().unwrap_or(""),
         }),
     );
     ctx.set_scope("env", map_to_json(job_env));
     ctx.set_scope("vars", map_to_json(&job.project_vars));
     ctx.set_scope("secrets", map_to_json(secrets));
+    ctx.set_scope(
+        "inputs",
+        serde_json::Value::Object(
+            job.inputs_context
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ),
+    );
+    let mut svc_map = serde_json::Map::new();
+    for (svc_name, ports) in service_ports {
+        svc_map.insert(
+            svc_name.clone(),
+            json!({
+                "id": svc_name,
+                "ports": map_to_json(ports),
+            }),
+        );
+    }
+    ctx.set_scope(
+        "job",
+        json!({
+            "status": if job_cancelled { "cancelled" } else if job_failed { "failure" } else { "success" },
+            "services": svc_map,
+        }),
+    );
     ctx.set_scope(
         "matrix",
         serde_json::Value::Object(

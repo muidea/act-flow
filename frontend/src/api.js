@@ -14,6 +14,7 @@ export const WORKFLOW_STATUS_META = Object.freeze({
 
 export const JOB_STATUS_META = Object.freeze({
   Queued: { label: '排队中', cls: 'badge-queued' },
+  WaitingApproval: { label: '待审批', cls: 'badge-waiting-approval' },
   Preparing: { label: '准备沙箱', cls: 'badge-preparing' },
   Running: { label: '运行中', cls: 'badge-running' },
   Succeeded: { label: '成功', cls: 'badge-succeeded' },
@@ -129,6 +130,20 @@ export const api = {
   getRunDetail: (runId) => apiRequest(`/api/v1/readonly/runs/${encodeURIComponent(runId)}`),
   triggerRun: (body) => apiRequest('/api/v1/admin/runs/trigger', { method: 'POST', body }),
   cancelRun: (runId) => apiRequest(`/api/v1/admin/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' }),
+  listApprovals: (status) => {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    return apiRequest(`/api/v1/readonly/approvals${qs}`);
+  },
+  approveJob: (jobRunId, note = '') =>
+    apiRequest(`/api/v1/admin/approvals/${encodeURIComponent(jobRunId)}/approve`, {
+      method: 'POST',
+      body: { note },
+    }),
+  rejectJob: (jobRunId, note = '') =>
+    apiRequest(`/api/v1/admin/approvals/${encodeURIComponent(jobRunId)}/reject`, {
+      method: 'POST',
+      body: { note },
+    }),
   getStorage: () => apiRequest('/api/v1/admin/storage'),
   pruneStorage: (body) => apiRequest('/api/v1/admin/storage/prune', { method: 'POST', body }),
   getRunnerConfig: () => apiRequest('/api/v1/admin/runner-config'),

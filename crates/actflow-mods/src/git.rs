@@ -262,6 +262,23 @@ impl GitPoolService {
         Ok(Some(paths))
     }
 
+    /// Read a single file at `<sha>:<rel_path>` directly from the shared bare repository
+    /// (used for resolving local Reusable Workflows `./.github/workflows/...` without a worktree).
+    pub fn read_file_at_sha(
+        &self,
+        repo: &str,
+        sha: &str,
+        rel_path: &str,
+    ) -> Result<String, GitError> {
+        let bare = self.bare_repo_path(repo)?;
+        let clean = rel_path.trim_start_matches("./").trim_start_matches('/');
+        let mut cmd = self.git_cmd(false);
+        cmd.arg("-C")
+            .arg(&bare)
+            .args(["show", &format!("{sha}:{clean}")]);
+        self.run_git(cmd, "git show file")
+    }
+
     /// Derive a detached transient worktree from the shared bare repository.
     pub fn checkout_worktree(&self, repo: &str, sha: &str, dest: &Path) -> Result<(), GitError> {
         let bare = self.bare_repo_path(repo)?;

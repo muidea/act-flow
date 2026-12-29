@@ -8,9 +8,9 @@ use petgraph::graph::DiGraph;
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::ir::{EventFilterSpec, StrategySpec, WorkflowIr};
+use crate::ir::{EventFilterSpec, JobSpec, StrategySpec, WorkflowIr};
 
-/// Errors during DAG validation or Matrix expansion.
+/// Errors during DAG validation, Matrix expansion, or Reusable Workflow (`workflow_call`) resolution.
 #[derive(Debug, Error)]
 pub enum PlanError {
     #[error("job '{job}' depends on unknown job '{missing}'")]
@@ -19,6 +19,8 @@ pub enum PlanError {
     CycleDetected(String),
     #[error("invalid glob pattern '{pattern}': {message}")]
     InvalidGlob { pattern: String, message: String },
+    #[error("reusable workflow error for '{uses}': {message}")]
+    ReusableWorkflow { uses: String, message: String },
 }
 
 /// Evaluate whether a list of glob patterns (supporting ordered `!negation`) matches a target string.
@@ -267,6 +269,176 @@ pub fn reduce_matrix_result(statuses: &[JobRunStatus], skipped_as_success: bool)
     "success"
 }
 
+/// Expand any Phase 2 Reusable Workflow caller jobs (`jobs.<id>.uses`) recursively
+/// into namespaced callee jobs plus a zero-cost coordinator aggregator job preserving
+/// `needs.<caller>.result` and `needs.<caller>.outputs.<k>`.
+pub fn expand_reusable_workflows<F>(
+    workflow: &WorkflowIr,
+    loader: &mut F,
+) -> Result<WorkflowIr, PlanError>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    let mut visited = Vec::new();
+    expand_reusable_inner(workflow, loader, &mut visited, 0)
+}
+
+fn expand_reusable_inner<F>(
+    workflow: &WorkflowIr,
+    loader: &mut F,
+    visited: &mut Vec<String>,
+    depth: usize,
+) -> Result<WorkflowIr, PlanError>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    if depth > 4 {
+        return Err(PlanError::ReusableWorkflow {
+            uses: visited.last().cloned().unwrap_or_default(),
+            message: "reusable workflow nesting depth exceeded limit (4)".to_string(),
+        });
+    }
+
+    let mut out = workflow.clone();
+    out.jobs = IndexMap::new();
+
+    for (caller_id, caller_spec) in &workflow.jobs {
+        let Some(uses_ref) = &caller_spec.uses else {
+            out.jobs.insert(caller_id.clone(), caller_spec.clone());
+            continue;
+        };
+
+        if visited.iter().any(|v| v == uses_ref) {
+            return Err(PlanError::ReusableWorkflow {
+                uses: uses_ref.clone(),
+                message: "reusable workflow cycle detected".to_string(),
+            });
+        }
+
+        let callee_yaml = loader(uses_ref).map_err(|e| PlanError::ReusableWorkflow {
+            uses: uses_ref.clone(),
+            message: e,
+        })?;
+        let parsed_callee =
+            WorkflowIr::parse_yaml(&callee_yaml).map_err(|e| PlanError::ReusableWorkflow {
+                uses: uses_ref.clone(),
+                message: format!("failed to parse callee YAML: {e}"),
+            })?;
+
+        let Some(call_spec) = parsed_callee.on.get("workflow_call").cloned() else {
+            return Err(PlanError::ReusableWorkflow {
+                uses: uses_ref.clone(),
+                message: "callee workflow does not declare `on: workflow_call`".to_string(),
+            });
+        };
+
+        // Resolve callee inputs (callee defaults overridden by caller `with:`)
+        let mut resolved_inputs = BTreeMap::new();
+        for (k, inp) in &call_spec.inputs {
+            if let Some(def) = &inp.default {
+                resolved_inputs.insert(k.clone(), def.clone());
+            }
+        }
+        for (k, v) in &caller_spec.with {
+            resolved_inputs.insert(k.clone(), v.clone());
+        }
+        for (k, inp) in &call_spec.inputs {
+            if inp.required && !resolved_inputs.contains_key(k) {
+                return Err(PlanError::ReusableWorkflow {
+                    uses: uses_ref.clone(),
+                    message: format!("missing required workflow_call input '{k}'"),
+                });
+            }
+        }
+
+        // Recursively expand nested reusable workflows inside callee
+        visited.push(uses_ref.clone());
+        let expanded_callee = expand_reusable_inner(&parsed_callee, loader, visited, depth + 1)?;
+        visited.pop();
+
+        let caller_label = caller_spec.name.as_deref().unwrap_or(caller_id.as_str());
+        let mut callee_ns_ids = Vec::new();
+        for (callee_job_id, callee_job) in &expanded_callee.jobs {
+            let ns_id = format!("{caller_id}__{callee_job_id}");
+            callee_ns_ids.push(ns_id.clone());
+
+            let mut job = callee_job.clone();
+            let callee_label = job.name.as_deref().unwrap_or(callee_job_id.as_str());
+            job.name = Some(format!("{caller_label} / {callee_label}"));
+
+            if job.needs.is_empty() {
+                job.needs = caller_spec.needs.clone();
+            } else {
+                job.needs = job
+                    .needs
+                    .iter()
+                    .map(|dep| format!("{caller_id}__{dep}"))
+                    .collect();
+            }
+
+            // Combine caller `if:` guard with callee `if:` guard if present
+            if let Some(caller_if) = &caller_spec.if_expr {
+                job.if_expr = match &job.if_expr {
+                    Some(callee_if) => Some(format!("({caller_if}) && ({callee_if})")),
+                    None => Some(caller_if.clone()),
+                };
+            }
+
+            // Merge callee workflow-level env (lowest precedence) + caller job env + callee job env
+            let mut merged_env = expanded_callee.env.clone();
+            for (k, v) in &caller_spec.env {
+                merged_env.insert(k.clone(), v.clone());
+            }
+            for (k, v) in &job.env {
+                merged_env.insert(k.clone(), v.clone());
+            }
+            job.env = merged_env;
+
+            if job.defaults.run.shell.is_none() {
+                job.defaults.run.shell = expanded_callee.defaults.run.shell.clone();
+            }
+            if job.defaults.run.working_directory.is_none() {
+                job.defaults.run.working_directory =
+                    expanded_callee.defaults.run.working_directory.clone();
+            }
+
+            // Inject resolved workflow_call inputs into callee job
+            let mut merged_inputs = resolved_inputs.clone();
+            for (k, v) in &job.call_inputs {
+                merged_inputs.insert(k.clone(), v.clone());
+            }
+            job.call_inputs = merged_inputs;
+
+            out.jobs.insert(ns_id, job);
+        }
+
+        // Re-map callee `on.workflow_call.outputs` from `jobs.<cid>.outputs.<k>` -> `needs.<caller>__<cid>.outputs.<k>`
+        let mut agg_outputs = BTreeMap::new();
+        for (out_key, out_spec) in &call_spec.outputs {
+            if let Some(val_tmpl) = &out_spec.value {
+                let mut rewritten = val_tmpl.clone();
+                for callee_job_id in expanded_callee.jobs.keys() {
+                    let from = format!("jobs.{callee_job_id}.");
+                    let to = format!("needs.{caller_id}__{callee_job_id}.");
+                    rewritten = rewritten.replace(&from, &to);
+                }
+                agg_outputs.insert(out_key.clone(), rewritten);
+            }
+        }
+
+        let agg_job = JobSpec {
+            name: Some(caller_label.to_string()),
+            needs: callee_ns_ids,
+            outputs: agg_outputs,
+            is_reusable_aggregator: true,
+            ..Default::default()
+        };
+        out.jobs.insert(caller_id.clone(), agg_job);
+    }
+
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,5 +548,105 @@ jobs:
             reduce_matrix_result(&[JobRunStatus::Skipped, JobRunStatus::Skipped], true),
             "success"
         );
+    }
+
+    #[test]
+    fn expands_reusable_workflow_with_inputs_outputs_and_cycle_detection() {
+        let caller_yaml = r#"
+name: Caller
+on: push
+jobs:
+  build:
+    uses: ./.github/workflows/reusable.yml
+    with:
+      target: x86_64
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://example.invalid
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+    steps:
+      - run: echo "${{ needs.build.outputs.pkg }}"
+"#;
+        let callee_yaml = r#"
+name: Reusable Build
+on:
+  workflow_call:
+    inputs:
+      target:
+        required: true
+      mode:
+        default: release
+    outputs:
+      pkg:
+        value: "${{ jobs.pkg.outputs.name }}"
+jobs:
+  pkg:
+    runs-on: ubuntu-latest
+    outputs:
+      name: "${{ steps.mk.outputs.pkg }}"
+    steps:
+      - id: mk
+        run: echo "pkg=bin-${{ inputs.target }}-${{ inputs.mode }}" >> "$GITHUB_OUTPUT"
+"#;
+        let caller = WorkflowIr::parse_yaml(caller_yaml).unwrap();
+        let mut loader = |uses: &str| -> Result<String, String> {
+            if uses == "./.github/workflows/reusable.yml" {
+                Ok(callee_yaml.to_string())
+            } else {
+                Err(format!("missing {uses}"))
+            }
+        };
+        let expanded = expand_reusable_workflows(&caller, &mut loader).unwrap();
+        assert!(expanded.jobs.contains_key("build__pkg"));
+        assert!(expanded.jobs["build"].is_reusable_aggregator);
+        assert_eq!(expanded.jobs["build"].needs, vec!["build__pkg"]);
+        assert_eq!(
+            expanded.jobs["build"]
+                .outputs
+                .get("pkg")
+                .map(String::as_str),
+            Some("${{ needs.build__pkg.outputs.name }}")
+        );
+        assert_eq!(
+            expanded.jobs["build__pkg"]
+                .call_inputs
+                .get("mode")
+                .and_then(|v| v.as_str()),
+            Some("release")
+        );
+        assert_eq!(
+            expanded.jobs["deploy"]
+                .environment
+                .as_ref()
+                .map(|e| e.name.as_str()),
+            Some("production")
+        );
+        assert_eq!(
+            expanded.jobs["deploy"]
+                .services
+                .get("redis")
+                .map(|s| s.image.as_str()),
+            Some("redis:7-alpine")
+        );
+        let order = topological_job_order(&expanded).unwrap();
+        assert_eq!(order, vec!["build__pkg", "build", "deploy"]);
+
+        // Verify cycle detection
+        let cyclic_yaml = r#"
+name: Self Cycle
+on: workflow_call
+jobs:
+  loop_job:
+    uses: ./.github/workflows/self.yml
+"#;
+        let cyclic = WorkflowIr::parse_yaml(cyclic_yaml).unwrap();
+        let mut cyclic_loader = |_: &str| Ok(cyclic_yaml.to_string());
+        assert!(expand_reusable_workflows(&cyclic, &mut cyclic_loader).is_err());
     }
 }

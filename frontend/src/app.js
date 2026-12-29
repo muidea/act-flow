@@ -26,6 +26,7 @@ const state = {
   overview: null,
   projects: [],
   runs: [],
+  approvals: [],
   storage: { caches: [], artifacts: [], orphan_repos: [] },
   runnerConfig: null,
   doctorChecks: [],
@@ -414,6 +415,40 @@ function renderRunsView() {
             .join('')}
         </tbody></table></div>`;
 
+  const pendingApprovals = (state.approvals || []).filter((a) => a.status === 'Pending');
+  const approvalsPanelHtml =
+    pendingApprovals.length === 0
+      ? ''
+      : `<section class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">待人工审批门禁 (${escapeHtml(pendingApprovals.length)})</h2>
+            <span class="cell-meta">Protected Environments 暂停放行列表</span>
+          </div>
+          <div class="table-wrap"><table class="data-table"><thead><tr><th>环境</th><th>项目 / Workflow</th><th>Job</th><th>状态</th>${
+            isWritable() ? '<th>审批操作</th>' : ''
+          }</tr></thead><tbody>
+            ${pendingApprovals
+              .map(
+                (a) => `
+              <tr>
+                <td><span class="badge badge-waiting-approval">${escapeHtml(a.environment_name)}</span></td>
+                <td><div class="mono cell-primary">${escapeHtml(a.repo)}</div><div class="cell-meta">${escapeHtml(a.workflow_name)}</div></td>
+                <td><div class="cell-primary">${escapeHtml(a.job_display_name)}</div><div class="cell-meta mono">${escapeHtml(a.job_run_id)}</div></td>
+                <td><span class="tag tag-warn">${escapeHtml(a.status)}</span></td>
+                ${
+                  isWritable()
+                    ? `<td><div class="action-group">
+                         <button type="button" class="btn btn-xs btn-primary" data-action="approve-job" data-job-id="${escapeHtml(a.job_run_id)}">批准放行</button>
+                         <button type="button" class="btn btn-xs btn-danger" data-action="reject-job" data-job-id="${escapeHtml(a.job_run_id)}">拒绝</button>
+                       </div></td>`
+                    : ''
+                }
+              </tr>`
+              )
+              .join('')}
+          </tbody></table></div>
+        </section>`;
+
   return `
     <div class="page-header">
       <div>
@@ -425,6 +460,7 @@ function renderRunsView() {
         <button type="button" class="btn" data-action="refresh-data">刷新列表</button>
       </div>
     </div>
+    ${approvalsPanelHtml}
     <section class="panel">
       <div class="toolbar">
         <select class="select" data-filter="runRepo" aria-label="仓库筛选">
@@ -921,8 +957,12 @@ async function refreshAll() {
     const ping = await api.ping();
     state.mode = ping.mode || 'readonly';
     state.readonlyEnforced = Boolean(ping.readonly_enforced);
-    const runs = await api.listRuns({ limit: 50 });
+    const [runs, approvals] = await Promise.all([
+      api.listRuns({ limit: 50 }),
+      api.listApprovals().catch(() => []),
+    ]);
     state.runs = runs || [];
+    state.approvals = approvals || [];
 
     if (isWritable()) {
       const [ov, projs, storage, runnerCfg] = await Promise.all([
@@ -1146,6 +1186,26 @@ document.addEventListener('click', async (ev) => {
       try {
         await api.cancelRun(el.dataset.runId);
         toast(`已发送取消指令：${el.dataset.runId}`);
+        await refreshAll();
+      } catch (err) {
+        toast(err.message, true);
+      }
+      break;
+    case 'approve-job':
+      if (!isWritable()) return;
+      try {
+        await api.approveJob(el.dataset.jobId, 'Approved via Web Console');
+        toast(`已批准放行 Job：${el.dataset.jobId}`);
+        await refreshAll();
+      } catch (err) {
+        toast(err.message, true);
+      }
+      break;
+    case 'reject-job':
+      if (!isWritable()) return;
+      try {
+        await api.rejectJob(el.dataset.jobId, 'Rejected via Web Console');
+        toast(`已拒绝 Job：${el.dataset.jobId}`);
         await refreshAll();
       } catch (err) {
         toast(err.message, true);

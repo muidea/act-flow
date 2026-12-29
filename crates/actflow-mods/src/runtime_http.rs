@@ -7,10 +7,11 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use actflow_proto::{
-    ApiErrorEnvelope, BackendKind, CancelRunMsg, EventName, ExecuteOnceAck, ExecuteOnceRequest,
-    HealthSnapshotDto, JobDetailDto, ManagedProjectView, PollNowMsg, ProjectsChangedMsg,
-    RunDetailDto, StorageSummaryDto, TakeoverConfig, TriggerRunRequest, TriggerSource,
-    UpsertProjectRequest, WorkflowRunStatus, component_id, topic,
+    ApiErrorEnvelope, ApprovalDecisionRequest, ApprovalStatus, BackendKind, CancelRunMsg,
+    EventName, ExecuteOnceAck, ExecuteOnceRequest, HealthSnapshotDto, JobApprovalDecidedMsg,
+    JobDetailDto, ManagedProjectView, PollNowMsg, ProjectsChangedMsg, RunDetailDto,
+    StorageSummaryDto, TakeoverConfig, TriggerRunRequest, TriggerSource, UpsertProjectRequest,
+    WorkflowRunStatus, component_id, topic,
 };
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -1664,6 +1665,7 @@ fn build_ui_router(state: UiAppState) -> Router {
         .route("/api/v1/readonly/ping", get(ui_ping))
         .route("/api/v1/readonly/runs", get(ui_list_runs))
         .route("/api/v1/readonly/runs/{run_id}", get(ui_get_run_detail))
+        .route("/api/v1/readonly/approvals", get(ui_list_approvals))
         .route(
             "/api/v1/readonly/artifacts/{artifact_id}/download",
             get(ui_download_artifact),
@@ -1698,6 +1700,14 @@ fn build_ui_router(state: UiAppState) -> Router {
         )
         .route("/api/v1/admin/runs/trigger", post(ui_trigger_run))
         .route("/api/v1/admin/runs/{run_id}/cancel", post(ui_cancel_run))
+        .route(
+            "/api/v1/admin/approvals/{job_run_id}/approve",
+            post(ui_approve_job),
+        )
+        .route(
+            "/api/v1/admin/approvals/{job_run_id}/reject",
+            post(ui_reject_job),
+        )
         .route("/api/v1/admin/storage", get(ui_get_storage))
         .route("/api/v1/admin/storage/prune", post(ui_prune_storage))
         .route("/api/v1/admin/runner-config", get(ui_runner_config))
@@ -2642,6 +2652,99 @@ async fn ui_run_doctor(State(st): State<UiAppState>, headers: HeaderMap) -> Resp
     Json(checks).into_response()
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ApprovalsQuery {
+    status: Option<String>,
+}
+
+async fn ui_list_approvals(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApprovalsQuery>,
+) -> Response {
+    if !st.config.global.ui_public_readonly && !is_authenticated_admin(&st, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let status_filter = q.status.as_deref().and_then(ApprovalStatus::parse_str);
+    match store.list_approvals(status_filter) {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => map_store_error(e),
+    }
+}
+
+async fn ui_approve_job(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath(job_run_id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    ui_decide_approval(st, headers, job_run_id, true, body).await
+}
+
+async fn ui_reject_job(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath(job_run_id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    ui_decide_approval(st, headers, job_run_id, false, body).await
+}
+
+async fn ui_decide_approval(
+    st: UiAppState,
+    headers: HeaderMap,
+    job_run_id: String,
+    approved: bool,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let req: ApprovalDecisionRequest = if body.is_empty() {
+        ApprovalDecisionRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let decision = if approved {
+        ApprovalStatus::Approved
+    } else {
+        ApprovalStatus::Rejected
+    };
+    let updated = match store.decide_approval(&job_run_id, decision, &req.note) {
+        Ok(rec) => rec,
+        Err(e) => return map_store_error(e),
+    };
+    let lane_key = store
+        .get_workflow_run(&updated.run_id)
+        .ok()
+        .flatten()
+        .map(|r| format!("{}:{}", r.repo, r.concurrency_group))
+        .unwrap_or_else(|| format!("{}:approval", updated.repo));
+    let _ = st.external_hub.command(
+        topic::JOB_APPROVAL_DECIDED,
+        Destination::Component(ComponentRef::module(component_id::COORDINATOR)),
+        JobApprovalDecidedMsg {
+            run_id: updated.run_id.clone(),
+            job_run_id: updated.job_run_id.clone(),
+            concurrency_group: lane_key.clone(),
+            approved,
+            note: req.note,
+        },
+        MessageOptions {
+            lane_key: Some(lane_key),
+            ..Default::default()
+        },
+    );
+    Json(updated).into_response()
+}
+
 fn notify_projects_changed(hub: &ExternalEventHub, repo: Option<String>, reason: &str) {
     let _ = hub.publish(
         topic::CONFIG_PROJECTS_CHANGED,
@@ -2806,6 +2909,7 @@ mod tests {
                 log_rel_path: None,
                 summary_rel_path: None,
                 error_message: None,
+                environment_name: None,
                 started_at_ms: Some(1),
                 finished_at_ms: None,
             })

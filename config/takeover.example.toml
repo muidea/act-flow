@@ -57,3 +57,11 @@ CARGO_REGISTRY_TOKEN = "env:LOCAL_CARGO_TOKEN"
 
 [projects.vars]
 CI_TAKEOVER_MODE = "true"
+
+# Phase 2: Protected deployment environment with manual approval gate & environment-scoped vars/secrets
+[projects.environments.production]
+require_approval = true
+[projects.environments.production.vars]
+DEPLOY_RING = "production"
+[projects.environments.production.secrets]
+DEPLOY_API_KEY = "env:LOCAL_PROD_DEPLOY_KEY"

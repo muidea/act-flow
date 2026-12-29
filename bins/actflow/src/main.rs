@@ -75,6 +75,22 @@ enum Commands {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Approve a job waiting on a protected Environment approval gate (Phase 2).
+    Approve {
+        job_run_id: String,
+        #[arg(long, default_value = "")]
+        note: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Reject a job waiting on a protected Environment approval gate (Phase 2).
+    Reject {
+        job_run_id: String,
+        #[arg(long, default_value = "")]
+        note: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
 }
 
 #[derive(Args)]
@@ -220,6 +236,16 @@ async fn dispatch(cli: Cli) -> Result<i32, String> {
             } => cmd_cache_prune(config.as_deref(), all, max_age_days),
         },
         Commands::Doctor { config } => cmd_doctor(config.as_deref()),
+        Commands::Approve {
+            job_run_id,
+            note,
+            config,
+        } => cmd_decide_approval(&job_run_id, true, &note, config.as_deref()),
+        Commands::Reject {
+            job_run_id,
+            note,
+            config,
+        } => cmd_decide_approval(&job_run_id, false, &note, config.as_deref()),
     }
 }
 
@@ -778,6 +804,49 @@ fn cmd_doctor(config_path: Option<&Path>) -> Result<i32, String> {
         println!("[{:4}] {} — {}", c.status, c.name, c.detail);
     }
     Ok(if any_fail { 1 } else { 0 })
+}
+
+fn cmd_decide_approval(
+    job_run_id: &str,
+    approved: bool,
+    note: &str,
+    config_path: Option<&Path>,
+) -> Result<i32, String> {
+    let cfg = load_config_or_default(config_path)?;
+    let rt_path = runtime_json_path(&cfg);
+    let raw = std::fs::read_to_string(&rt_path).map_err(|_| {
+        format!(
+            "daemon is not running (missing {}); start `actflow daemon` first",
+            rt_path.display()
+        )
+    })?;
+    let info: DaemonRuntimeInfo = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let action = if approved { "approve" } else { "reject" };
+    let url = format!(
+        "http://{}/api/v1/admin/approvals/{job_run_id}/{action}",
+        info.ui_addr
+    );
+    let mut resp = ureq::post(&url)
+        .header("Authorization", &format!("Bearer {}", info.admin_token))
+        .header("X-ActFlow-Admin", "1")
+        .config()
+        .timeout_global(Some(Duration::from_secs(5)))
+        .http_status_as_error(false)
+        .build()
+        .send_json(serde_json::json!({ "note": note }))
+        .map_err(|e| format!("failed to contact daemon: {e}"))?;
+    let status = resp.status().as_u16();
+    let body = resp.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(format!("daemon returned HTTP {status}: {body}"));
+    }
+    println!(
+        "Environment approval {} for job {}: {}",
+        if approved { "APPROVED" } else { "REJECTED" },
+        job_run_id,
+        body
+    );
+    Ok(0)
 }
 
 async fn wait_shutdown_signal() {

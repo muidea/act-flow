@@ -23,7 +23,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const frontendRoot = path.resolve(__dirname, '..');
 
-// 1. Enum isomorphism: WorkflowRun 6 states & JobRun 7 states
+// 1. Enum isomorphism: WorkflowRun 6 states & JobRun 8 states (Phase 2 adds WaitingApproval)
 assert.deepEqual(Object.keys(WORKFLOW_STATUS_META), [
   'Queued',
   'Running',
@@ -34,6 +34,7 @@ assert.deepEqual(Object.keys(WORKFLOW_STATUS_META), [
 ]);
 assert.deepEqual(Object.keys(JOB_STATUS_META), [
   'Queued',
+  'WaitingApproval',
   'Preparing',
   'Running',
   'Succeeded',
@@ -42,6 +43,7 @@ assert.deepEqual(Object.keys(JOB_STATUS_META), [
   'Skipped',
 ]);
 assert.equal(getStatusMeta('workflow', 'UnknownState').cls, 'badge-unknown');
+assert.equal(getStatusMeta('job', 'WaitingApproval').cls, 'badge-waiting-approval');
 assert.equal(getStatusMeta('job', 'Preparing').cls, 'badge-preparing');
 
 // 2. Drafts validation & security invariants (zero plaintext secret)

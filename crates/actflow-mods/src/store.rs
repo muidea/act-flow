@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use actflow_proto::{
-    ArtifactRecord, BackendKind, CacheEntryRecord, EventName, ForkPrPolicy, JobRunRecord,
-    JobRunStatus, ManagedProjectRecord, ProjectConfig, StepPhase, StepRunRecord, TakeoverConfig,
-    TriggerSource, UpsertProjectRequest, WorkflowRunRecord, WorkflowRunStatus, component_id,
-    validate_repo_slug, validate_secret_refs,
+    ApprovalStatus, ArtifactRecord, BackendKind, CacheEntryRecord, EnvironmentApprovalRecord,
+    EventName, ForkPrPolicy, JobRunRecord, JobRunStatus, ManagedProjectRecord, ProjectConfig,
+    StepPhase, StepRunRecord, TakeoverConfig, TriggerSource, UpsertProjectRequest,
+    WorkflowRunRecord, WorkflowRunStatus, component_id, validate_repo_slug, validate_secret_refs,
 };
 use modorch::prelude::*;
 use modorch::{FrameworkError, FrameworkResult, ServicePublisher};
@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS job_runs (
     log_rel_path        TEXT,
     summary_rel_path    TEXT,
     error_message       TEXT,
+    environment_name    TEXT,
     started_at_ms       INTEGER,
     finished_at_ms      INTEGER
 );
@@ -149,10 +150,26 @@ CREATE TABLE IF NOT EXISTS managed_projects (
     cancel_in_progress  INTEGER NOT NULL DEFAULT 1,
     secret_refs_json    TEXT NOT NULL DEFAULT '{}',
     vars_json           TEXT NOT NULL DEFAULT '{}',
+    environments_json   TEXT NOT NULL DEFAULT '{}',
     config_version      INTEGER NOT NULL DEFAULT 1,
     deleted_tombstone   INTEGER NOT NULL DEFAULT 0,
     updated_at_ms       INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS environment_approvals (
+    approval_id         TEXT PRIMARY KEY,
+    run_id              TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
+    job_run_id          TEXT NOT NULL UNIQUE REFERENCES job_runs(job_run_id) ON DELETE CASCADE,
+    repo                TEXT NOT NULL,
+    workflow_name       TEXT NOT NULL,
+    job_display_name    TEXT NOT NULL,
+    environment_name    TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'Pending',
+    reviewer_note       TEXT,
+    created_at_ms       INTEGER NOT NULL,
+    decided_at_ms       INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_status ON environment_approvals(status, created_at_ms DESC);
 "#;
 
 /// Cursor snapshot `(etag, last_seen_sha, updated_at_ms)`.
@@ -172,6 +189,7 @@ impl StateStoreService {
         }
         let conn = Connection::open(db_path)?;
         conn.execute_batch(SCHEMA_SQL)?;
+        run_rolling_migrations(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             db_path: db_path.to_path_buf(),
@@ -182,6 +200,7 @@ impl StateStoreService {
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA_SQL)?;
+        run_rolling_migrations(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             db_path: PathBuf::from(":memory:"),
@@ -200,6 +219,10 @@ impl StateStoreService {
         for p in projects {
             validate_repo_slug(&p.repo).map_err(|e| StoreError::Validation(e.to_string()))?;
             validate_secret_refs(&p.secrets).map_err(|e| StoreError::Validation(e.to_string()))?;
+            for env_cfg in p.environments.values() {
+                validate_secret_refs(&env_cfg.secrets)
+                    .map_err(|e| StoreError::Validation(e.to_string()))?;
+            }
             let existing: Option<i64> = conn
                 .query_row(
                     "SELECT deleted_tombstone FROM managed_projects WHERE repo = ?1",
@@ -214,8 +237,8 @@ impl StateStoreService {
                 "INSERT INTO managed_projects (
                     repo, source, enabled, branches_json, tags_json, poll_prs, fork_pr_policy,
                     workflows_json, cancel_in_progress, secret_refs_json, vars_json,
-                    config_version, deleted_tombstone, updated_at_ms
-                 ) VALUES (?1, 'bootstrap', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, 0, ?11)",
+                    environments_json, config_version, deleted_tombstone, updated_at_ms
+                 ) VALUES (?1, 'bootstrap', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, 0, ?12)",
                 params![
                     p.repo,
                     bool_to_int(p.enabled),
@@ -227,6 +250,7 @@ impl StateStoreService {
                     bool_to_int(p.cancel_in_progress),
                     serde_json::to_string(&p.secrets)?,
                     serde_json::to_string(&p.vars)?,
+                    serde_json::to_string(&p.environments)?,
                     now,
                 ],
             )?;
@@ -240,7 +264,7 @@ impl StateStoreService {
         let mut stmt = conn.prepare(
             "SELECT repo, source, enabled, branches_json, tags_json, poll_prs, fork_pr_policy,
                     workflows_json, cancel_in_progress, secret_refs_json, vars_json,
-                    config_version, deleted_tombstone, updated_at_ms
+                    environments_json, config_version, deleted_tombstone, updated_at_ms
              FROM managed_projects
              WHERE deleted_tombstone = 0
              ORDER BY repo ASC",
@@ -258,7 +282,7 @@ impl StateStoreService {
         conn.query_row(
             "SELECT repo, source, enabled, branches_json, tags_json, poll_prs, fork_pr_policy,
                     workflows_json, cancel_in_progress, secret_refs_json, vars_json,
-                    config_version, deleted_tombstone, updated_at_ms
+                    environments_json, config_version, deleted_tombstone, updated_at_ms
              FROM managed_projects
              WHERE repo = ?1 AND deleted_tombstone = 0",
             params![repo],
@@ -276,6 +300,10 @@ impl StateStoreService {
         validate_repo_slug(&req.repo).map_err(|e| StoreError::Validation(e.to_string()))?;
         validate_secret_refs(&req.secret_refs)
             .map_err(|e| StoreError::Validation(e.to_string()))?;
+        for env_cfg in req.environments.values() {
+            validate_secret_refs(&env_cfg.secrets)
+                .map_err(|e| StoreError::Validation(e.to_string()))?;
+        }
         if req.branches.is_empty() && req.tags.is_empty() && !req.poll_prs {
             return Err(StoreError::Validation(
                 "at least one of branches, tags, or poll_prs must be enabled".to_string(),
@@ -304,7 +332,8 @@ impl StateStoreService {
                      SET source = 'web', enabled = ?2, branches_json = ?3, tags_json = ?4,
                          poll_prs = ?5, fork_pr_policy = ?6, workflows_json = ?7,
                          cancel_in_progress = ?8, secret_refs_json = ?9, vars_json = ?10,
-                         config_version = ?11, deleted_tombstone = 0, updated_at_ms = ?12
+                         environments_json = ?11, config_version = ?12, deleted_tombstone = 0,
+                         updated_at_ms = ?13
                      WHERE repo = ?1",
                     params![
                         req.repo,
@@ -317,6 +346,7 @@ impl StateStoreService {
                         bool_to_int(req.cancel_in_progress),
                         serde_json::to_string(&req.secret_refs)?,
                         serde_json::to_string(&req.vars)?,
+                        serde_json::to_string(&req.environments)?,
                         next_ver,
                         now,
                     ],
@@ -327,8 +357,8 @@ impl StateStoreService {
                     "INSERT INTO managed_projects (
                         repo, source, enabled, branches_json, tags_json, poll_prs, fork_pr_policy,
                         workflows_json, cancel_in_progress, secret_refs_json, vars_json,
-                        config_version, deleted_tombstone, updated_at_ms
-                     ) VALUES (?1, 'web', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, 0, ?11)",
+                        environments_json, config_version, deleted_tombstone, updated_at_ms
+                     ) VALUES (?1, 'web', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, 0, ?12)",
                     params![
                         req.repo,
                         bool_to_int(req.enabled),
@@ -340,6 +370,7 @@ impl StateStoreService {
                         bool_to_int(req.cancel_in_progress),
                         serde_json::to_string(&req.secret_refs)?,
                         serde_json::to_string(&req.vars)?,
+                        serde_json::to_string(&req.environments)?,
                         now,
                     ],
                 )?;
@@ -358,6 +389,10 @@ impl StateStoreService {
     ) -> Result<ManagedProjectRecord, StoreError> {
         validate_secret_refs(&req.secret_refs)
             .map_err(|e| StoreError::Validation(e.to_string()))?;
+        for env_cfg in req.environments.values() {
+            validate_secret_refs(&env_cfg.secrets)
+                .map_err(|e| StoreError::Validation(e.to_string()))?;
+        }
         if req.branches.is_empty() && req.tags.is_empty() && !req.poll_prs {
             return Err(StoreError::Validation(
                 "at least one of branches, tags, or poll_prs must be enabled".to_string(),
@@ -383,7 +418,8 @@ impl StateStoreService {
             "UPDATE managed_projects
              SET enabled = ?2, branches_json = ?3, tags_json = ?4, poll_prs = ?5,
                  fork_pr_policy = ?6, workflows_json = ?7, cancel_in_progress = ?8,
-                 secret_refs_json = ?9, vars_json = ?10, config_version = ?11, updated_at_ms = ?12
+                 secret_refs_json = ?9, vars_json = ?10, environments_json = ?11,
+                 config_version = ?12, updated_at_ms = ?13
              WHERE repo = ?1 AND deleted_tombstone = 0",
             params![
                 repo,
@@ -396,6 +432,7 @@ impl StateStoreService {
                 bool_to_int(req.cancel_in_progress),
                 serde_json::to_string(&req.secret_refs)?,
                 serde_json::to_string(&req.vars)?,
+                serde_json::to_string(&req.environments)?,
                 next_ver,
                 now,
             ],
@@ -756,8 +793,8 @@ impl StateStoreService {
             "INSERT INTO job_runs (
                 job_run_id, run_id, logical_job_id, display_name, needs_json, matrix_values_json,
                 fail_fast, max_parallel, runs_on_label, resolved_backend, status, outputs_json,
-                log_rel_path, summary_rel_path, error_message, started_at_ms, finished_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                log_rel_path, summary_rel_path, error_message, environment_name, started_at_ms, finished_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 job.job_run_id,
                 job.run_id,
@@ -774,6 +811,7 @@ impl StateStoreService {
                 job.log_rel_path,
                 job.summary_rel_path,
                 job.error_message,
+                job.environment_name,
                 job.started_at_ms,
                 job.finished_at_ms,
             ],
@@ -826,7 +864,7 @@ impl StateStoreService {
         let mut stmt = conn.prepare(
             "SELECT job_run_id, run_id, logical_job_id, display_name, needs_json, matrix_values_json,
                     fail_fast, max_parallel, runs_on_label, resolved_backend, status, outputs_json,
-                    log_rel_path, summary_rel_path, error_message, started_at_ms, finished_at_ms
+                    log_rel_path, summary_rel_path, error_message, environment_name, started_at_ms, finished_at_ms
              FROM job_runs WHERE run_id = ?1 ORDER BY rowid ASC",
         )?;
         let rows = stmt.query_map(params![run_id], map_job_row)?;
@@ -835,6 +873,138 @@ impl StateStoreService {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Create or ensure a pending environment approval gate record for a job.
+    pub fn create_approval(&self, rec: &EnvironmentApprovalRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO environment_approvals (
+                approval_id, run_id, job_run_id, repo, workflow_name, job_display_name,
+                environment_name, status, reviewer_note, created_at_ms, decided_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(job_run_id) DO NOTHING",
+            params![
+                rec.approval_id,
+                rec.run_id,
+                rec.job_run_id,
+                rec.repo,
+                rec.workflow_name,
+                rec.job_display_name,
+                rec.environment_name,
+                rec.status.as_str(),
+                rec.reviewer_note,
+                rec.created_at_ms,
+                rec.decided_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_approvals(
+        &self,
+        status_filter: Option<ApprovalStatus>,
+    ) -> Result<Vec<EnvironmentApprovalRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        if let Some(st) = status_filter {
+            let mut stmt = conn.prepare(
+                "SELECT approval_id, run_id, job_run_id, repo, workflow_name, job_display_name,
+                        environment_name, status, reviewer_note, created_at_ms, decided_at_ms
+                 FROM environment_approvals WHERE status = ?1 ORDER BY created_at_ms DESC",
+            )?;
+            for r in stmt.query_map(params![st.as_str()], map_approval_row)? {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT approval_id, run_id, job_run_id, repo, workflow_name, job_display_name,
+                        environment_name, status, reviewer_note, created_at_ms, decided_at_ms
+                 FROM environment_approvals ORDER BY created_at_ms DESC LIMIT 200",
+            )?;
+            for r in stmt.query_map([], map_approval_row)? {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_approval_by_job(
+        &self,
+        job_run_id: &str,
+    ) -> Result<Option<EnvironmentApprovalRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT approval_id, run_id, job_run_id, repo, workflow_name, job_display_name,
+                    environment_name, status, reviewer_note, created_at_ms, decided_at_ms
+             FROM environment_approvals WHERE job_run_id = ?1",
+            params![job_run_id],
+            map_approval_row,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn decide_approval(
+        &self,
+        job_run_id: &str,
+        decision: ApprovalStatus,
+        note: &str,
+    ) -> Result<EnvironmentApprovalRecord, StoreError> {
+        if decision == ApprovalStatus::Pending {
+            return Err(StoreError::Validation(
+                "approval decision must be Approved or Rejected".to_string(),
+            ));
+        }
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        let current: Option<String> = conn
+            .query_row(
+                "SELECT status FROM environment_approvals WHERE job_run_id = ?1",
+                params![job_run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(cur_st) = current else {
+            return Err(StoreError::NotFound(format!(
+                "approval for job '{job_run_id}'"
+            )));
+        };
+        if cur_st != ApprovalStatus::Pending.as_str() {
+            return Err(StoreError::Validation(format!(
+                "approval for job '{job_run_id}' already decided ({cur_st})"
+            )));
+        }
+        let note_opt = if note.trim().is_empty() {
+            None
+        } else {
+            Some(note.trim().to_string())
+        };
+        conn.execute(
+            "UPDATE environment_approvals
+             SET status = ?2, reviewer_note = ?3, decided_at_ms = ?4
+             WHERE job_run_id = ?1",
+            params![job_run_id, decision.as_str(), note_opt, now],
+        )?;
+        drop(conn);
+        self.get_approval_by_job(job_run_id)?
+            .ok_or_else(|| StoreError::NotFound(job_run_id.to_string()))
+    }
+
+    pub fn cancel_pending_approvals_for_run(
+        &self,
+        run_id: &str,
+        note: &str,
+    ) -> Result<(), StoreError> {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE environment_approvals
+             SET status = 'Rejected', reviewer_note = ?2, decided_at_ms = ?3
+             WHERE run_id = ?1 AND status = 'Pending'",
+            params![run_id, note, now],
+        )?;
+        Ok(())
     }
 
     pub fn upsert_step_run(&self, step: &StepRunRecord) -> Result<(), StoreError> {
@@ -1320,6 +1490,29 @@ impl StateStoreService {
     }
 }
 
+fn run_rolling_migrations(conn: &Connection) -> Result<(), StoreError> {
+    let has_col = |table: &str, col: &str| -> Result<bool, StoreError> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for c in cols {
+            if c? == col {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    if !has_col("managed_projects", "environments_json")? {
+        conn.execute(
+            "ALTER TABLE managed_projects ADD COLUMN environments_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        )?;
+    }
+    if !has_col("job_runs", "environment_name")? {
+        conn.execute("ALTER TABLE job_runs ADD COLUMN environment_name TEXT", [])?;
+    }
+    Ok(())
+}
+
 fn map_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedProjectRecord> {
     let branches_s: String = row.get(3)?;
     let tags_s: String = row.get(4)?;
@@ -1327,6 +1520,7 @@ fn map_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedProjectRe
     let wf_s: String = row.get(7)?;
     let sec_s: String = row.get(9)?;
     let vars_s: String = row.get(10)?;
+    let envs_s: String = row.get(11)?;
     Ok(ManagedProjectRecord {
         repo: row.get(0)?,
         source: row.get(1)?,
@@ -1339,9 +1533,10 @@ fn map_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedProjectRe
         cancel_in_progress: row.get::<_, i64>(8)? != 0,
         secret_refs: serde_json::from_str(&sec_s).unwrap_or_default(),
         vars: serde_json::from_str(&vars_s).unwrap_or_default(),
-        config_version: row.get(11)?,
-        deleted_tombstone: row.get::<_, i64>(12)? != 0,
-        updated_at_ms: row.get(13)?,
+        environments: serde_json::from_str(&envs_s).unwrap_or_default(),
+        config_version: row.get(12)?,
+        deleted_tombstone: row.get::<_, i64>(13)? != 0,
+        updated_at_ms: row.get(14)?,
     })
 }
 
@@ -1403,8 +1598,26 @@ fn map_job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRunRecord> {
         log_rel_path: row.get(12)?,
         summary_rel_path: row.get(13)?,
         error_message: row.get(14)?,
-        started_at_ms: row.get(15)?,
-        finished_at_ms: row.get(16)?,
+        environment_name: row.get(15)?,
+        started_at_ms: row.get(16)?,
+        finished_at_ms: row.get(17)?,
+    })
+}
+
+fn map_approval_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EnvironmentApprovalRecord> {
+    let st_s: String = row.get(7)?;
+    Ok(EnvironmentApprovalRecord {
+        approval_id: row.get(0)?,
+        run_id: row.get(1)?,
+        job_run_id: row.get(2)?,
+        repo: row.get(3)?,
+        workflow_name: row.get(4)?,
+        job_display_name: row.get(5)?,
+        environment_name: row.get(6)?,
+        status: ApprovalStatus::parse_str(&st_s).unwrap_or(ApprovalStatus::Pending),
+        reviewer_note: row.get(8)?,
+        created_at_ms: row.get(9)?,
+        decided_at_ms: row.get(10)?,
     })
 }
 

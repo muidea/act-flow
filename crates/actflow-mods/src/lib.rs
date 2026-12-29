@@ -650,4 +650,328 @@ jobs:
             "expected clean completion after releasing task: {second:?}"
         );
     }
+
+    #[tokio::test]
+    async fn reusable_workflow_local_call_inputs_and_outputs_end_to_end() {
+        let tmp =
+            std::env::temp_dir().join(format!("actflow-reusable-e2e-{}", uuid::Uuid::new_v4()));
+        let repo_dir = tmp.join("repo");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(repo_dir.join(".github/workflows")).unwrap();
+
+        std::fs::write(
+            repo_dir.join(".github/workflows/reusable.yml"),
+            r#"
+name: Reusable Package
+on:
+  workflow_call:
+    inputs:
+      target:
+        required: true
+      channel:
+        default: stable
+    outputs:
+      pkg_tag:
+        value: "${{ jobs.pkg.outputs.tag }}"
+jobs:
+  pkg:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: "${{ steps.build.outputs.tag }}"
+    steps:
+      - id: build
+        run: |
+          echo "CALLEE_INPUT=${{ inputs.target }}-${{ inputs.channel }}"
+          echo "tag=release-${{ inputs.target }}-${{ inputs.channel }}" >> "$GITHUB_OUTPUT"
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            repo_dir.join(".github/workflows/caller.yml"),
+            r#"
+name: Caller Pipeline
+on: push
+jobs:
+  call_build:
+    uses: ./.github/workflows/reusable.yml
+    with:
+      target: linux-amd64
+  deploy:
+    needs: call_build
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "DEPLOY_GOT=${{ needs.call_build.outputs.pkg_tag }}"
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = TakeoverConfig::default();
+        cfg.global.data_dir = data_dir.to_string_lossy().to_string();
+        cfg.global.stub_bind = "127.0.0.1:0".to_string();
+        cfg.global.ui_bind = "127.0.0.1:0".to_string();
+        let cfg = Arc::new(cfg);
+
+        let host = HostHandles::new("test-token".to_string(), false);
+        let mut log_rx = host.log_hub.subscribe();
+        let mut builder = ApplicationBuilder::new("actflow-reusable-e2e");
+        register_all(&mut builder, cfg, host.clone(), AssemblyMode::RunLocal).unwrap();
+
+        let handle = builder
+            .selection(build_selection(AssemblyMode::RunLocal))
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+
+        let req = ExecuteOnceRequest {
+            repo: "local/reusable".to_string(),
+            trigger_source: TriggerSource::Local,
+            event_name: EventName::Push,
+            ref_name: "refs/heads/main".to_string(),
+            head_sha: "0000000000000000000000000000000000000000".to_string(),
+            checkout_sha: "0000000000000000000000000000000000000000".to_string(),
+            workflow_file: Some("caller.yml".to_string()),
+            job_filter: None,
+            matrix_filter: Default::default(),
+            backend_override: Some(actflow_proto::BackendKind::Host),
+            report_status: false,
+            local_repo_dir: Some(repo_dir.clone()),
+            event_payload_json: "{}".to_string(),
+            default_branch: "main".to_string(),
+        };
+
+        let ack = handle
+            .event_hub()
+            .external()
+            .request_wait::<_, ExecuteOnceAck>(
+                topic::RUN_EXECUTE_ONCE,
+                Destination::Component(ComponentRef::module(component_id::COORDINATOR)),
+                req,
+                MessageOptions {
+                    lane_key: Some("manual:local/reusable:test".to_string()),
+                    ..Default::default()
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap()
+            .wait(Duration::from_secs(10))
+            .await
+            .unwrap();
+
+        let mut rx = ack.outcome_rx.clone();
+        let outcome = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(res) = rx.borrow().clone() {
+                    break res;
+                }
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("reusable workflow run should finish");
+
+        assert_eq!(outcome.exit_code, 0, "summary: {}", outcome.summary);
+
+        let mut lines = Vec::new();
+        while let Ok(ev) = log_rx.try_recv() {
+            lines.push(ev.line);
+        }
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("CALLEE_INPUT=linux-amd64-stable")),
+            "expected callee inputs; got {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("DEPLOY_GOT=release-linux-amd64-stable")),
+            "expected caller downstream job to receive workflow_call output; got {lines:?}"
+        );
+
+        host.clear_handle();
+        let receipt = handle
+            .shutdown_checked(ShutdownOptions::graceful())
+            .await
+            .unwrap();
+        assert_eq!(receipt, ShutdownReceipt::GracefullyStopped);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn environment_approval_gate_pauses_then_resumes_on_admin_approve_e2e() {
+        let tmp =
+            std::env::temp_dir().join(format!("actflow-approval-e2e-{}", uuid::Uuid::new_v4()));
+        let repo_dir = tmp.join("repo");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(repo_dir.join(".github/workflows")).unwrap();
+        std::fs::write(
+            repo_dir.join(".github/workflows/deploy.yml"),
+            r#"
+name: Prod Deploy
+on: push
+jobs:
+  ship:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - run: |
+          echo "PROD_VAR=${{ vars.DEPLOY_TARGET }}"
+          echo "GH_ENV=${{ github.environment }}"
+"#,
+        )
+        .unwrap();
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ui_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let mut prod_env = actflow_proto::EnvironmentConfig {
+            require_approval: true,
+            ..Default::default()
+        };
+        prod_env
+            .vars
+            .insert("DEPLOY_TARGET".to_string(), "cluster-eu-1".to_string());
+        let mut proj = actflow_proto::ProjectConfig {
+            repo: "example-org/deploy-demo".to_string(),
+            enabled: false,
+            ..Default::default()
+        };
+        proj.environments.insert("production".to_string(), prod_env);
+
+        let mut cfg = TakeoverConfig::default();
+        cfg.global.data_dir = data_dir.to_string_lossy().to_string();
+        cfg.global.stub_bind = "127.0.0.1:0".to_string();
+        cfg.global.ui_bind = format!("127.0.0.1:{ui_port}");
+        cfg.global.poll_interval_secs = 3600;
+        cfg.projects.push(proj);
+        let cfg = Arc::new(cfg);
+
+        let token = "approval-e2e-admin-token".to_string();
+        let host = HostHandles::new(token.clone(), true);
+        let mut log_rx = host.log_hub.subscribe();
+        let mode = AssemblyMode::Daemon {
+            trigger_head_on_init: false,
+        };
+        let mut builder = ApplicationBuilder::new("actflow-approval-e2e");
+        register_all(&mut builder, cfg, host.clone(), mode).unwrap();
+
+        let handle = builder
+            .selection(build_selection(mode))
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        host.attach_handle(handle.clone());
+
+        let req = ExecuteOnceRequest {
+            repo: "example-org/deploy-demo".to_string(),
+            trigger_source: TriggerSource::Local,
+            event_name: EventName::Push,
+            ref_name: "refs/heads/main".to_string(),
+            head_sha: "0000000000000000000000000000000000000000".to_string(),
+            checkout_sha: "0000000000000000000000000000000000000000".to_string(),
+            workflow_file: Some("deploy.yml".to_string()),
+            job_filter: None,
+            matrix_filter: Default::default(),
+            backend_override: Some(actflow_proto::BackendKind::Host),
+            report_status: false,
+            local_repo_dir: Some(repo_dir.clone()),
+            event_payload_json: "{}".to_string(),
+            default_branch: "main".to_string(),
+        };
+
+        let ack = handle
+            .event_hub()
+            .external()
+            .request_wait::<_, ExecuteOnceAck>(
+                topic::RUN_EXECUTE_ONCE,
+                Destination::Component(ComponentRef::module(component_id::COORDINATOR)),
+                req,
+                MessageOptions {
+                    lane_key: Some("manual:example-org/deploy-demo:test".to_string()),
+                    ..Default::default()
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap()
+            .wait(Duration::from_secs(10))
+            .await
+            .unwrap();
+
+        let base = format!("http://127.0.0.1:{ui_port}");
+        let tok_clone = token.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut job_id = String::new();
+            for _ in 0..40 {
+                let mut resp =
+                    ureq::get(&format!("{base}/api/v1/readonly/approvals?status=Pending"))
+                        .call()
+                        .unwrap();
+                let list: Vec<actflow_proto::EnvironmentApprovalRecord> =
+                    serde_json::from_str(&resp.body_mut().read_to_string().unwrap()).unwrap();
+                if let Some(first) = list.first() {
+                    assert_eq!(first.environment_name, "production");
+                    job_id = first.job_run_id.clone();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                !job_id.is_empty(),
+                "expected pending approval record for production"
+            );
+
+            let approve_resp =
+                ureq::post(&format!("{base}/api/v1/admin/approvals/{job_id}/approve"))
+                    .header("Authorization", &format!("Bearer {tok_clone}"))
+                    .header("X-ActFlow-Admin", "1")
+                    .send_json(serde_json::json!({ "note": "LGTM ship it" }))
+                    .unwrap();
+            assert_eq!(approve_resp.status().as_u16(), 200);
+        })
+        .await
+        .unwrap();
+
+        let mut rx = ack.outcome_rx.clone();
+        let outcome = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(res) = rx.borrow().clone() {
+                    break res;
+                }
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("approved production job should complete");
+
+        assert_eq!(outcome.exit_code, 0, "summary: {}", outcome.summary);
+
+        let mut lines = Vec::new();
+        while let Ok(ev) = log_rx.try_recv() {
+            lines.push(ev.line);
+        }
+        assert!(
+            lines.iter().any(|l| l.contains("PROD_VAR=cluster-eu-1")),
+            "expected environment-scoped var injection; got {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("GH_ENV=production")),
+            "expected github.environment context; got {lines:?}"
+        );
+
+        host.clear_handle();
+        let receipt = handle
+            .shutdown_checked(ShutdownOptions::graceful())
+            .await
+            .unwrap();
+        assert_eq!(receipt, ShutdownReceipt::GracefullyStopped);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

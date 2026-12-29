@@ -4,14 +4,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use actflow_proto::{
-    BackendKind, CancelRunMsg, ExecuteOnceAck, ExecuteOnceRequest, JobCompletedMsg, JobDispatchMsg,
-    JobRunRecord, JobRunStatus, LabelRoute, ManagedProjectRecord, RecoveryPolicy, RunOutcome,
-    StatusReportMsg, TakeoverConfig, TriggerDetectedMsg, TriggerSource, WorkflowEnqueueMsg,
-    WorkflowRunRecord, WorkflowRunStatus, component_id, topic,
+    ApprovalStatus, BackendKind, CancelRunMsg, EnvironmentApprovalRecord, ExecuteOnceAck,
+    ExecuteOnceRequest, JobApprovalDecidedMsg, JobCompletedMsg, JobDispatchMsg, JobRunRecord,
+    JobRunStatus, LabelRoute, ManagedProjectRecord, RecoveryPolicy, RunOutcome, StatusReportMsg,
+    TakeoverConfig, TriggerDetectedMsg, TriggerSource, WorkflowEnqueueMsg, WorkflowRunRecord,
+    WorkflowRunStatus, component_id, topic,
 };
 use actflow_workflow::{
-    ExprContext, WorkflowIr, eval_if_condition, expand_matrix, interpolate_template,
-    matches_event_filter, reduce_matrix_result, topological_job_order,
+    ExprContext, WorkflowIr, eval_if_condition, expand_matrix, expand_reusable_workflows,
+    interpolate_template, matches_event_filter, reduce_matrix_result, topological_job_order,
 };
 use dashmap::DashMap;
 use modorch::prelude::*;
@@ -232,7 +233,8 @@ impl Module for CoordinatorModule {
                 SubscriptionSpec::new(102, target.clone(), topic::WORKFLOW_ENQUEUE),
                 SubscriptionSpec::new(103, target.clone(), topic::RUN_EXECUTE_ONCE),
                 SubscriptionSpec::new(104, target.clone(), topic::RUN_CANCEL),
-                SubscriptionSpec::new(105, target, topic::JOB_COMPLETED),
+                SubscriptionSpec::new(105, target.clone(), topic::JOB_COMPLETED),
+                SubscriptionSpec::new(106, target, topic::JOB_APPROVAL_DECIDED),
             ],
         }))
     }
@@ -311,6 +313,11 @@ impl SerialHandler for CoordinatorLaneHandler {
             topic::JOB_COMPLETED => {
                 let msg = message.payload::<JobCompletedMsg>()?;
                 self.handle_job_completed(ctx, &msg)?;
+                Ok(Arc::new(()))
+            }
+            topic::JOB_APPROVAL_DECIDED => {
+                let msg = message.payload::<JobApprovalDecidedMsg>()?;
+                self.handle_approval_decided(ctx, &msg)?;
                 Ok(Arc::new(()))
             }
             other => Err(FrameworkError::Unroutable(other.to_string())),
@@ -506,7 +513,7 @@ impl CoordinatorLaneHandler {
         msg: &WorkflowEnqueueMsg,
     ) -> FrameworkResult<()> {
         let store = self.store.acquire()?;
-        let ir = match WorkflowIr::parse_yaml(&msg.workflow_yaml) {
+        let parsed_ir = match WorkflowIr::parse_yaml(&msg.workflow_yaml) {
             Ok(ir) => ir,
             Err(e) => {
                 tracing::error!(run_id = %msg.run_id, error = %e, "failed to parse workflow YAML");
@@ -514,6 +521,53 @@ impl CoordinatorLaneHandler {
                 return Ok(());
             }
         };
+
+        // Phase 2: Expand local (`./.github/workflows/...`) or cross-repo (`owner/repo/path@ref`) Reusable Workflows
+        let git_lease = self.git.acquire()?;
+        let mut reusable_loader = |uses_ref: &str| -> Result<String, String> {
+            if let Some(rel) = uses_ref.strip_prefix("./") {
+                if let Some(local_dir) = &msg.local_workspace_source {
+                    std::fs::read_to_string(local_dir.join(rel))
+                        .map_err(|e| format!("failed to read local reusable workflow '{rel}': {e}"))
+                } else {
+                    git_lease
+                        .read_file_at_sha(&msg.repo, &msg.checkout_sha, rel)
+                        .map_err(|e| {
+                            format!("failed to read reusable workflow '{rel}' from bare repo: {e}")
+                        })
+                }
+            } else if let Some((coord, git_ref)) = uses_ref.split_once('@') {
+                let parts: Vec<&str> = coord.split('/').collect();
+                if parts.len() < 3 {
+                    return Err(format!(
+                        "invalid cross-repo reusable workflow reference '{uses_ref}'"
+                    ));
+                }
+                let owner_repo = format!("{}/{}", parts[0], parts[1]);
+                let wf_rel = parts[2..].join("/");
+                let (_sha, root_dir) = git_lease
+                    .resolve_remote_action(&owner_repo, git_ref)
+                    .map_err(|e| format!("failed to resolve remote workflow '{uses_ref}': {e}"))?;
+                std::fs::read_to_string(root_dir.join(&wf_rel))
+                    .map_err(|e| format!("failed to read remote workflow '{wf_rel}': {e}"))
+            } else {
+                Err(format!(
+                    "unsupported reusable workflow uses syntax '{uses_ref}'"
+                ))
+            }
+        };
+
+        let ir = match expand_reusable_workflows(&parsed_ir, &mut reusable_loader) {
+            Ok(expanded) => expanded,
+            Err(e) => {
+                tracing::error!(run_id = %msg.run_id, error = %e, "reusable workflow expansion failed");
+                self.notify_outcome(&msg.run_id, WorkflowRunStatus::Failed, 1, e.to_string());
+                return Ok(());
+            }
+        };
+        drop(git_lease);
+
+        let effective_yaml = ir.to_yaml().unwrap_or_else(|_| msg.workflow_yaml.clone());
 
         let topo = match topological_job_order(&ir) {
             Ok(order) => order,
@@ -531,6 +585,7 @@ impl CoordinatorLaneHandler {
         {
             for old_id in active_ids {
                 self.shared.cancel_run(&old_id);
+                let _ = store.cancel_pending_approvals_for_run(&old_id, "Preempted by newer run");
                 let _ = store.update_workflow_run_status(&old_id, WorkflowRunStatus::Cancelled);
             }
         }
@@ -567,7 +622,7 @@ impl CoordinatorLaneHandler {
 
         self.shared
             .workflow_yaml_cache
-            .insert(msg.run_id.clone(), msg.workflow_yaml.clone());
+            .insert(msg.run_id.clone(), effective_yaml);
         if let Some(src) = &msg.local_workspace_source {
             self.shared
                 .local_source_cache
@@ -609,15 +664,33 @@ impl CoordinatorLaneHandler {
                             .collect(),
                     ),
                 );
-                let raw_label = job_spec
-                    .runs_on
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "ubuntu-latest".to_string());
-                let resolved_label =
-                    interpolate_template(&raw_label, &label_ctx).unwrap_or(raw_label);
-                let (backend, _target) =
-                    self.resolve_label(&resolved_label, msg.backend_override, msg.is_fork_pr);
+                label_ctx.set_scope(
+                    "inputs",
+                    serde_json::Value::Object(
+                        job_spec
+                            .call_inputs
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
+                    ),
+                );
+                let (resolved_label, backend) = if job_spec.is_reusable_aggregator {
+                    ("reusable-aggregator".to_string(), BackendKind::Host)
+                } else {
+                    let raw_label = job_spec
+                        .runs_on
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "ubuntu-latest".to_string());
+                    let resolved =
+                        interpolate_template(&raw_label, &label_ctx).unwrap_or(raw_label);
+                    let (b, _target) =
+                        self.resolve_label(&resolved, msg.backend_override, msg.is_fork_pr);
+                    (resolved, b)
+                };
+                let resolved_env_name = job_spec.environment.as_ref().map(|e| {
+                    interpolate_template(&e.name, &label_ctx).unwrap_or_else(|_| e.name.clone())
+                });
 
                 let display_name = if matrix_row.is_empty() {
                     job_spec.name.clone().unwrap_or_else(|| logical_id.clone())
@@ -659,6 +732,7 @@ impl CoordinatorLaneHandler {
                     } else {
                         None
                     },
+                    environment_name: resolved_env_name,
                     started_at_ms: None,
                     finished_at_ms: if init_status.is_terminal() {
                         Some(now_ms())
@@ -697,6 +771,7 @@ impl CoordinatorLaneHandler {
     fn handle_cancel_run(&self, ctx: &HandlerContext, msg: &CancelRunMsg) -> FrameworkResult<()> {
         let store = self.store.acquire()?;
         self.shared.cancel_run(&msg.run_id);
+        let _ = store.cancel_pending_approvals_for_run(&msg.run_id, &msg.reason);
         let _ = store.update_workflow_run_status(&msg.run_id, WorkflowRunStatus::Cancelled);
         if let Some(run) = store.get_workflow_run(&msg.run_id).ok().flatten()
             && let Ok(jobs) = store.list_job_runs_for_run(&msg.run_id)
@@ -798,6 +873,64 @@ impl CoordinatorLaneHandler {
         Ok(())
     }
 
+    fn handle_approval_decided(
+        &self,
+        ctx: &HandlerContext,
+        msg: &JobApprovalDecidedMsg,
+    ) -> FrameworkResult<()> {
+        let store = self.store.acquire()?;
+        let Some(run) = store.get_workflow_run(&msg.run_id).ok().flatten() else {
+            return Ok(());
+        };
+        if msg.approved {
+            let _ = store.update_job_run_status(&msg.job_run_id, JobRunStatus::Queued, None, None);
+        } else {
+            let reason = if msg.note.trim().is_empty() {
+                "Environment approval rejected".to_string()
+            } else {
+                format!("Environment approval rejected: {}", msg.note.trim())
+            };
+            let _ = store.update_job_run_status(
+                &msg.job_run_id,
+                JobRunStatus::Cancelled,
+                None,
+                Some(&reason),
+            );
+            if run.report_status
+                && let Ok(jobs) = store.list_job_runs_for_run(&msg.run_id)
+                && let Some(job) = jobs.into_iter().find(|j| j.job_run_id == msg.job_run_id)
+            {
+                publish_status_best_effort(
+                    ctx,
+                    StatusReportMsg {
+                        repo: run.repo.clone(),
+                        run_id: run.run_id.clone(),
+                        job_run_id: job.job_run_id,
+                        status_target_sha: run.head_sha.clone(),
+                        workflow_name: run.workflow_name.clone(),
+                        job_display_name: job.display_name,
+                        state: JobRunStatus::Cancelled,
+                        description: reason,
+                    },
+                );
+            }
+        }
+
+        let cached_yaml = self
+            .shared
+            .workflow_yaml_cache
+            .get(&msg.run_id)
+            .map(|v| v.clone());
+        if let Some(yaml) = cached_yaml
+            && let Ok(ir) = WorkflowIr::parse_yaml(&yaml)
+        {
+            self.schedule_ready_jobs(ctx, &store, &run, &ir, "refs/heads/main", false)?;
+        } else {
+            self.finalize_if_all_terminal(&store, &run);
+        }
+        Ok(())
+    }
+
     fn schedule_ready_jobs(
         &self,
         ctx: &HandlerContext,
@@ -807,200 +940,341 @@ impl CoordinatorLaneHandler {
         default_branch: &str,
         is_fork_pr: bool,
     ) -> FrameworkResult<()> {
-        let jobs = store.list_job_runs_for_run(&run.run_id).unwrap_or_default();
         let project = store.get_project(&run.repo).ok().flatten();
         let mut any_dispatched = false;
 
-        // Track active count per logical_job_id for `strategy.max-parallel`
-        let mut active_per_logical: BTreeMap<String, usize> = BTreeMap::new();
-        for j in &jobs {
-            if matches!(j.status, JobRunStatus::Preparing | JobRunStatus::Running) {
-                *active_per_logical
-                    .entry(j.logical_job_id.clone())
-                    .or_default() += 1;
-            }
-        }
+        loop {
+            let mut progressed = false;
+            let jobs = store.list_job_runs_for_run(&run.run_id).unwrap_or_default();
 
-        for j in &jobs {
-            if j.status != JobRunStatus::Queued {
-                continue;
-            }
-            // Check all `needs` logical jobs have reached terminal states
-            let mut all_needs_done = true;
-            let mut needs_map = BTreeMap::new();
-            let mut any_need_failed = false;
-
-            for dep in &j.needs {
-                let dep_instances: Vec<&JobRunRecord> =
-                    jobs.iter().filter(|x| x.logical_job_id == *dep).collect();
-                if dep_instances.is_empty() || dep_instances.iter().any(|x| !x.status.is_terminal())
-                {
-                    all_needs_done = false;
-                    break;
+            // Track active count per logical_job_id for `strategy.max-parallel`
+            let mut active_per_logical: BTreeMap<String, usize> = BTreeMap::new();
+            for j in &jobs {
+                if matches!(j.status, JobRunStatus::Preparing | JobRunStatus::Running) {
+                    *active_per_logical
+                        .entry(j.logical_job_id.clone())
+                        .or_default() += 1;
                 }
-                let statuses: Vec<JobRunStatus> = dep_instances.iter().map(|x| x.status).collect();
-                let skipped_as_ok = dep_instances.iter().all(|x| {
-                    matches!(
-                        self.config.runner.labels.get(&x.runs_on_label),
-                        Some(LabelRoute::Skip {
-                            skipped_as_success: true
-                        })
-                    )
-                });
-                let result_str = reduce_matrix_result(&statuses, skipped_as_ok);
-                if result_str == "failure" || result_str == "cancelled" {
-                    any_need_failed = true;
-                }
-                let mut merged_outputs = serde_json::Map::new();
-                for inst in dep_instances {
-                    for (ok, ov) in &inst.outputs {
-                        merged_outputs.insert(ok.clone(), serde_json::Value::String(ov.clone()));
-                    }
-                }
-                needs_map.insert(
-                    dep.clone(),
-                    json!({ "result": result_str, "outputs": merged_outputs }),
-                );
             }
 
-            if !all_needs_done {
-                continue;
-            }
-
-            // Evaluate job `if:` condition
-            let job_spec = ir.jobs.get(&j.logical_job_id);
-            let mut expr_ctx = ExprContext {
-                job_failed: any_need_failed,
-                job_cancelled: run.status == WorkflowRunStatus::Cancelled,
-                ..Default::default()
-            };
-            expr_ctx.set_scope(
-                "github",
-                json!({
-                    "event_name": run.event_name.as_str(),
-                    "ref": run.ref_name,
-                    "sha": run.checkout_sha,
-                    "repository": run.repo,
-                }),
-            );
-            expr_ctx.set_scope(
-                "needs",
-                serde_json::Value::Object(needs_map.clone().into_iter().collect()),
-            );
-            expr_ctx.set_scope(
-                "matrix",
-                serde_json::Value::Object(
-                    j.matrix_values
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect(),
-                ),
-            );
-
-            let should_run =
-                eval_if_condition(job_spec.and_then(|s| s.if_expr.as_deref()), &expr_ctx)
-                    .unwrap_or(!any_need_failed);
-
-            if !should_run {
-                let _ = store.update_job_run_status(
-                    &j.job_run_id,
-                    JobRunStatus::Skipped,
-                    None,
-                    Some("Job condition evaluated to false"),
-                );
-                continue;
-            }
-
-            // Enforce `strategy.max-parallel`
-            if let Some(limit) = j.max_parallel {
-                let cur = active_per_logical
-                    .get(&j.logical_job_id)
-                    .copied()
-                    .unwrap_or(0);
-                if cur >= limit {
+            for j in &jobs {
+                if j.status != JobRunStatus::Queued {
                     continue;
                 }
-                *active_per_logical
-                    .entry(j.logical_job_id.clone())
-                    .or_default() += 1;
-            }
+                // Check all `needs` logical jobs have reached terminal states
+                let mut all_needs_done = true;
+                let mut needs_map = BTreeMap::new();
+                let mut any_need_failed = false;
+                let mut any_need_cancelled = false;
 
-            let (backend, profile_or_image) =
-                self.resolve_label(&j.runs_on_label, Some(j.resolved_backend), is_fork_pr);
-            let _ = store.update_job_run_status(&j.job_run_id, JobRunStatus::Preparing, None, None);
+                for dep in &j.needs {
+                    let dep_instances: Vec<&JobRunRecord> =
+                        jobs.iter().filter(|x| x.logical_job_id == *dep).collect();
+                    if dep_instances.is_empty()
+                        || dep_instances.iter().any(|x| !x.status.is_terminal())
+                    {
+                        all_needs_done = false;
+                        break;
+                    }
+                    let statuses: Vec<JobRunStatus> =
+                        dep_instances.iter().map(|x| x.status).collect();
+                    let skipped_as_ok = dep_instances.iter().all(|x| {
+                        matches!(
+                            self.config.runner.labels.get(&x.runs_on_label),
+                            Some(LabelRoute::Skip {
+                                skipped_as_success: true
+                            })
+                        )
+                    });
+                    let result_str = reduce_matrix_result(&statuses, skipped_as_ok);
+                    if result_str == "failure" {
+                        any_need_failed = true;
+                    } else if result_str == "cancelled" {
+                        any_need_cancelled = true;
+                    }
+                    let mut merged_outputs = serde_json::Map::new();
+                    for inst in dep_instances {
+                        for (ok, ov) in &inst.outputs {
+                            merged_outputs
+                                .insert(ok.clone(), serde_json::Value::String(ov.clone()));
+                        }
+                    }
+                    needs_map.insert(
+                        dep.clone(),
+                        json!({ "result": result_str, "outputs": merged_outputs }),
+                    );
+                }
 
-            let run_tok = self.shared.token_for_run(&run.run_id);
-            let job_tok = run_tok.child_token();
-            self.shared
-                .job_cancels
-                .insert(j.job_run_id.clone(), job_tok);
+                if !all_needs_done {
+                    continue;
+                }
 
-            if run.report_status {
-                publish_status_best_effort(
-                    ctx,
-                    StatusReportMsg {
-                        repo: run.repo.clone(),
-                        run_id: run.run_id.clone(),
-                        job_run_id: j.job_run_id.clone(),
-                        status_target_sha: run.head_sha.clone(),
-                        workflow_name: run.workflow_name.clone(),
-                        job_display_name: j.display_name.clone(),
-                        state: JobRunStatus::Preparing,
-                        description: format!("Preparing on {}", backend.as_str()),
-                    },
+                // Evaluate job `if:` condition
+                let job_spec = ir.jobs.get(&j.logical_job_id);
+                let mut expr_ctx = ExprContext {
+                    job_failed: any_need_failed || any_need_cancelled,
+                    job_cancelled: run.status == WorkflowRunStatus::Cancelled,
+                    ..Default::default()
+                };
+                expr_ctx.set_scope(
+                    "github",
+                    json!({
+                        "event_name": run.event_name.as_str(),
+                        "ref": run.ref_name,
+                        "sha": run.checkout_sha,
+                        "repository": run.repo,
+                    }),
                 );
-            }
+                expr_ctx.set_scope(
+                    "needs",
+                    serde_json::Value::Object(needs_map.clone().into_iter().collect()),
+                );
+                expr_ctx.set_scope(
+                    "matrix",
+                    serde_json::Value::Object(
+                        j.matrix_values
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
+                    ),
+                );
+                if let Some(spec) = job_spec
+                    && !spec.call_inputs.is_empty()
+                {
+                    expr_ctx.set_scope(
+                        "inputs",
+                        serde_json::Value::Object(
+                            spec.call_inputs
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect(),
+                        ),
+                    );
+                }
 
-            let dispatch = JobDispatchMsg {
-                run_id: run.run_id.clone(),
-                job_run_id: j.job_run_id.clone(),
-                repo: run.repo.clone(),
-                workflow_name: run.workflow_name.clone(),
-                logical_job_id: j.logical_job_id.clone(),
-                display_name: j.display_name.clone(),
-                concurrency_group: run.concurrency_group.clone(),
-                event_name: run.event_name,
-                ref_name: run.ref_name.clone(),
-                head_sha: run.head_sha.clone(),
-                checkout_sha: run.checkout_sha.clone(),
-                default_branch: default_branch.to_string(),
-                run_attempt: run.run_attempt,
-                backend,
-                profile_or_image,
-                report_status: run.report_status,
-                is_fork_pr,
-                local_workspace_source: self
-                    .shared
-                    .local_source_cache
-                    .get(&run.run_id)
-                    .map(|v| v.clone()),
-                event_payload_json: run.event_payload_json.clone(),
-                workflow_yaml: self
-                    .shared
-                    .workflow_yaml_cache
-                    .get(&run.run_id)
-                    .map(|v| v.clone())
-                    .unwrap_or_default(),
-                matrix_values: j.matrix_values.clone(),
-                needs_context: needs_map,
-                project_vars: project.as_ref().map(|p| p.vars.clone()).unwrap_or_default(),
-                project_secret_refs: if is_fork_pr {
+                // Phase 2: Zero-cost coordinator aggregator for Reusable Workflow caller job
+                if job_spec.is_some_and(|s| s.is_reusable_aggregator) {
+                    let agg_status = if any_need_failed {
+                        JobRunStatus::Failed
+                    } else if any_need_cancelled {
+                        JobRunStatus::Cancelled
+                    } else {
+                        JobRunStatus::Succeeded
+                    };
+                    let mut agg_outputs = BTreeMap::new();
+                    if let Some(spec) = job_spec {
+                        for (ok, tmpl) in &spec.outputs {
+                            let val = interpolate_template(tmpl, &expr_ctx)
+                                .unwrap_or_else(|_| tmpl.clone());
+                            agg_outputs.insert(ok.clone(), val);
+                        }
+                    }
+                    let _ = store.update_job_run_status(
+                        &j.job_run_id,
+                        agg_status,
+                        Some(&agg_outputs),
+                        None,
+                    );
+                    progressed = true;
+                    continue;
+                }
+
+                let should_run =
+                    eval_if_condition(job_spec.and_then(|s| s.if_expr.as_deref()), &expr_ctx)
+                        .unwrap_or(!(any_need_failed || any_need_cancelled));
+
+                if !should_run {
+                    let _ = store.update_job_run_status(
+                        &j.job_run_id,
+                        JobRunStatus::Skipped,
+                        None,
+                        Some("Job condition evaluated to false"),
+                    );
+                    progressed = true;
+                    continue;
+                }
+
+                // Phase 2: Environments manual approval gate check
+                let env_cfg = j
+                    .environment_name
+                    .as_deref()
+                    .and_then(|en| project.as_ref().and_then(|p| p.environments.get(en)));
+                if let Some(env_name) = j.environment_name.as_deref()
+                    && env_cfg.is_some_and(|c| c.require_approval)
+                {
+                    match store.get_approval_by_job(&j.job_run_id).ok().flatten() {
+                        Some(rec) if rec.status == ApprovalStatus::Approved => {}
+                        Some(rec) if rec.status == ApprovalStatus::Rejected => {
+                            let _ = store.update_job_run_status(
+                                &j.job_run_id,
+                                JobRunStatus::Cancelled,
+                                None,
+                                rec.reviewer_note.as_deref().or(Some("Approval rejected")),
+                            );
+                            progressed = true;
+                            continue;
+                        }
+                        Some(_) => {
+                            // Still pending
+                            continue;
+                        }
+                        None => {
+                            let approval = EnvironmentApprovalRecord {
+                                approval_id: Uuid::now_v7().to_string(),
+                                run_id: run.run_id.clone(),
+                                job_run_id: j.job_run_id.clone(),
+                                repo: run.repo.clone(),
+                                workflow_name: run.workflow_name.clone(),
+                                job_display_name: j.display_name.clone(),
+                                environment_name: env_name.to_string(),
+                                status: ApprovalStatus::Pending,
+                                reviewer_note: None,
+                                created_at_ms: now_ms(),
+                                decided_at_ms: None,
+                            };
+                            let _ = store.create_approval(&approval);
+                            let _ = store.update_job_run_status(
+                                &j.job_run_id,
+                                JobRunStatus::WaitingApproval,
+                                None,
+                                Some(&format!(
+                                    "Waiting for manual approval on environment '{env_name}'"
+                                )),
+                            );
+                            if run.report_status {
+                                publish_status_best_effort(
+                                    ctx,
+                                    StatusReportMsg {
+                                        repo: run.repo.clone(),
+                                        run_id: run.run_id.clone(),
+                                        job_run_id: j.job_run_id.clone(),
+                                        status_target_sha: run.head_sha.clone(),
+                                        workflow_name: run.workflow_name.clone(),
+                                        job_display_name: j.display_name.clone(),
+                                        state: JobRunStatus::WaitingApproval,
+                                        description: format!(
+                                            "Waiting approval for environment '{env_name}'"
+                                        ),
+                                    },
+                                );
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                // Enforce `strategy.max-parallel`
+                if let Some(limit) = j.max_parallel {
+                    let cur = active_per_logical
+                        .get(&j.logical_job_id)
+                        .copied()
+                        .unwrap_or(0);
+                    if cur >= limit {
+                        continue;
+                    }
+                    *active_per_logical
+                        .entry(j.logical_job_id.clone())
+                        .or_default() += 1;
+                }
+
+                let (backend, profile_or_image) =
+                    self.resolve_label(&j.runs_on_label, Some(j.resolved_backend), is_fork_pr);
+                let _ =
+                    store.update_job_run_status(&j.job_run_id, JobRunStatus::Preparing, None, None);
+
+                let run_tok = self.shared.token_for_run(&run.run_id);
+                let job_tok = run_tok.child_token();
+                self.shared
+                    .job_cancels
+                    .insert(j.job_run_id.clone(), job_tok);
+
+                if run.report_status {
+                    publish_status_best_effort(
+                        ctx,
+                        StatusReportMsg {
+                            repo: run.repo.clone(),
+                            run_id: run.run_id.clone(),
+                            job_run_id: j.job_run_id.clone(),
+                            status_target_sha: run.head_sha.clone(),
+                            workflow_name: run.workflow_name.clone(),
+                            job_display_name: j.display_name.clone(),
+                            state: JobRunStatus::Preparing,
+                            description: format!("Preparing on {}", backend.as_str()),
+                        },
+                    );
+                }
+
+                // Merge project vars/secrets with environment-scoped overrides (never leak secrets on Fork PRs)
+                let mut merged_vars = project.as_ref().map(|p| p.vars.clone()).unwrap_or_default();
+                let mut merged_secrets = if is_fork_pr {
                     BTreeMap::new()
                 } else {
                     project
                         .as_ref()
                         .map(|p| p.secret_refs.clone())
                         .unwrap_or_default()
-                },
-            };
+                };
+                if let Some(ec) = env_cfg {
+                    for (k, v) in &ec.vars {
+                        merged_vars.insert(k.clone(), v.clone());
+                    }
+                    if !is_fork_pr {
+                        for (k, v) in &ec.secrets {
+                            merged_secrets.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
 
-            let _ = ctx.event_hub.command(
-                topic::JOB_DISPATCH,
-                Destination::Component(ComponentRef::module(component_id::WORKER)),
-                dispatch,
-                MessageOptions::default(),
-            );
-            any_dispatched = true;
+                let dispatch = JobDispatchMsg {
+                    run_id: run.run_id.clone(),
+                    job_run_id: j.job_run_id.clone(),
+                    repo: run.repo.clone(),
+                    workflow_name: run.workflow_name.clone(),
+                    logical_job_id: j.logical_job_id.clone(),
+                    display_name: j.display_name.clone(),
+                    concurrency_group: run.concurrency_group.clone(),
+                    event_name: run.event_name,
+                    ref_name: run.ref_name.clone(),
+                    head_sha: run.head_sha.clone(),
+                    checkout_sha: run.checkout_sha.clone(),
+                    default_branch: default_branch.to_string(),
+                    run_attempt: run.run_attempt,
+                    backend,
+                    profile_or_image,
+                    report_status: run.report_status,
+                    is_fork_pr,
+                    local_workspace_source: self
+                        .shared
+                        .local_source_cache
+                        .get(&run.run_id)
+                        .map(|v| v.clone()),
+                    event_payload_json: run.event_payload_json.clone(),
+                    workflow_yaml: self
+                        .shared
+                        .workflow_yaml_cache
+                        .get(&run.run_id)
+                        .map(|v| v.clone())
+                        .unwrap_or_default(),
+                    matrix_values: j.matrix_values.clone(),
+                    needs_context: needs_map,
+                    project_vars: merged_vars,
+                    project_secret_refs: merged_secrets,
+                    environment_name: j.environment_name.clone(),
+                    inputs_context: job_spec.map(|s| s.call_inputs.clone()).unwrap_or_default(),
+                };
+
+                let _ = ctx.event_hub.command(
+                    topic::JOB_DISPATCH,
+                    Destination::Component(ComponentRef::module(component_id::WORKER)),
+                    dispatch,
+                    MessageOptions::default(),
+                );
+                any_dispatched = true;
+            }
+
+            if !progressed {
+                break;
+            }
         }
 
         if any_dispatched && run.status == WorkflowRunStatus::Queued {

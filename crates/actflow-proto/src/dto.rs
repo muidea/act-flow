@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::ForkPrPolicy;
+use crate::config::{EnvironmentConfig, ForkPrPolicy};
 use crate::state::{
-    BackendKind, EventName, JobRunStatus, StepPhase, TriggerSource, WorkflowRunStatus,
+    ApprovalStatus, BackendKind, EventName, JobRunStatus, StepPhase, TriggerSource,
+    WorkflowRunStatus,
 };
 
 /// Unified JSON error payload returned by HTTP endpoints.
@@ -60,6 +61,7 @@ pub struct ManagedProjectRecord {
     pub cancel_in_progress: bool,
     pub secret_refs: BTreeMap<String, String>,
     pub vars: BTreeMap<String, String>,
+    pub environments: BTreeMap<String, EnvironmentConfig>,
     pub config_version: i64,
     pub deleted_tombstone: bool,
     pub updated_at_ms: i64,
@@ -92,7 +94,32 @@ pub struct UpsertProjectRequest {
     pub cancel_in_progress: bool,
     pub secret_refs: BTreeMap<String, String>,
     pub vars: BTreeMap<String, String>,
+    pub environments: BTreeMap<String, EnvironmentConfig>,
     pub config_version: i64,
+}
+
+/// Phase 2 SQLite `environment_approvals` record & Web/CLI approval DTO.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EnvironmentApprovalRecord {
+    pub approval_id: String,
+    pub run_id: String,
+    pub job_run_id: String,
+    pub repo: String,
+    pub workflow_name: String,
+    pub job_display_name: String,
+    pub environment_name: String,
+    pub status: ApprovalStatus,
+    pub reviewer_note: Option<String>,
+    pub created_at_ms: i64,
+    pub decided_at_ms: Option<i64>,
+}
+
+/// Request payload for `POST /api/v1/admin/approvals/{job_run_id}/approve|reject`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApprovalDecisionRequest {
+    pub note: String,
 }
 
 /// Request payload for `POST /api/v1/admin/runs/trigger`.
@@ -151,6 +178,7 @@ pub struct JobRunRecord {
     pub log_rel_path: Option<String>,
     pub summary_rel_path: Option<String>,
     pub error_message: Option<String>,
+    pub environment_name: Option<String>,
     pub started_at_ms: Option<i64>,
     pub finished_at_ms: Option<i64>,
 }

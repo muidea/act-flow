@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use actflow_proto::{BackendKind, HostProfile, TakeoverConfig, component_id, expand_env_path};
+use actflow_workflow::ServiceContainerSpec;
 use modorch::prelude::*;
 use modorch::{FrameworkError, FrameworkResult, ServicePublisher};
 use thiserror::Error;
@@ -55,6 +56,8 @@ pub trait JobSandbox: Send + Sync {
     fn sandbox_runner_temp_dir(&self) -> &str;
     fn sandbox_actions_dir(&self) -> &str;
     fn runtime_stub_base_url(&self) -> &str;
+    /// Phase 2: Published port mappings for job-level `services:` containers (`service_name -> container_port -> host_port`).
+    fn service_ports(&self) -> &BTreeMap<String, BTreeMap<String, String>>;
 
     async fn exec(
         &self,
@@ -77,6 +80,8 @@ pub struct SandboxCreateParams {
     pub host_runner_temp_dir: PathBuf,
     pub host_actions_dir: PathBuf,
     pub stub_base_url: String,
+    /// Phase 2: Job-level `services:` containers to attach to this job's network / host ports.
+    pub services: BTreeMap<String, ServiceContainerSpec>,
 }
 
 /// Shared service exported by `ci.sandbox`.
@@ -107,6 +112,7 @@ impl SandboxService {
                     .get(&params.profile_or_image)
                     .cloned()
                     .unwrap_or_default();
+                let services_rt = start_service_containers(&params, false).await?;
                 Ok(Box::new(HostSandbox {
                     profile,
                     workspace_dir: params.host_workspace_dir.to_string_lossy().to_string(),
@@ -114,16 +120,30 @@ impl SandboxService {
                     runner_temp_dir: params.host_runner_temp_dir.to_string_lossy().to_string(),
                     actions_dir: params.host_actions_dir.to_string_lossy().to_string(),
                     stub_base_url: params.stub_base_url,
+                    services_rt,
                 }))
             }
             BackendKind::Docker => {
-                let container_id = start_docker_container(&params).await?;
+                let services_rt = start_service_containers(&params, true).await?;
+                let container_id = match start_docker_container(
+                    &params,
+                    services_rt.network_name.as_deref(),
+                )
+                .await
+                {
+                    Ok(cid) => cid,
+                    Err(e) => {
+                        services_rt.destroy().await;
+                        return Err(e);
+                    }
+                };
                 Ok(Box::new(DockerSandbox {
                     container_id,
                     host_workspace_dir: params.host_workspace_dir,
                     host_scratch_dir: params.host_scratch_dir,
                     host_runner_temp_dir: params.host_runner_temp_dir,
                     stub_base_url: params.stub_base_url,
+                    services_rt,
                 }))
             }
             BackendKind::Skip => Err(SandboxError::InvalidConfig(
@@ -132,7 +152,8 @@ impl SandboxService {
         }
     }
 
-    /// Clean up any lingering Docker containers carrying `actflow.run_id=<run_id>` (crash recovery).
+    /// Clean up any lingering Docker containers and per-job service networks carrying
+    /// `actflow.run_id=<run_id>` (crash recovery).
     pub async fn cleanup_orphan_containers(&self, run_id: &str) -> Result<usize, SandboxError> {
         let output = Command::new("docker")
             .args([
@@ -161,8 +182,238 @@ impl SandboxService {
                 .output()
                 .await;
         }
+        // Clean up any orphan per-job Docker bridge networks created for `services:`
+        if let Ok(net_out) = Command::new("docker")
+            .args([
+                "network",
+                "ls",
+                "-q",
+                "--filter",
+                &format!("label=actflow.run_id={run_id}"),
+            ])
+            .output()
+            .await
+            && net_out.status.success()
+        {
+            for net_id in String::from_utf8_lossy(&net_out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let _ = Command::new("docker")
+                    .args(["network", "rm", net_id])
+                    .output()
+                    .await;
+            }
+        }
         Ok(ids.len())
     }
+}
+
+#[derive(Default)]
+struct ServiceNetworkRuntime {
+    network_name: Option<String>,
+    container_ids: Vec<String>,
+    service_ports: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl ServiceNetworkRuntime {
+    async fn destroy(&self) {
+        for cid in &self.container_ids {
+            let _ = Command::new("docker")
+                .args(["rm", "-f", "-v", cid])
+                .output()
+                .await;
+        }
+        if let Some(net) = &self.network_name {
+            let _ = Command::new("docker")
+                .args(["network", "rm", net])
+                .output()
+                .await;
+        }
+    }
+}
+
+async fn start_service_containers(
+    params: &SandboxCreateParams,
+    create_bridge_network: bool,
+) -> Result<ServiceNetworkRuntime, SandboxError> {
+    if params.services.is_empty() {
+        return Ok(ServiceNetworkRuntime::default());
+    }
+
+    let mut rt = ServiceNetworkRuntime::default();
+    if create_bridge_network {
+        let short_id = &params.job_run_id[..params.job_run_id.len().min(12)];
+        let net_name = format!("actflow-net-{short_id}");
+        let out = Command::new("docker")
+            .args([
+                "network",
+                "create",
+                "--label",
+                &format!("actflow.run_id={}", params.run_id),
+                "--label",
+                &format!("actflow.job_run_id={}", params.job_run_id),
+                &net_name,
+            ])
+            .output()
+            .await?;
+        if !out.status.success() {
+            return Err(SandboxError::Docker(format!(
+                "docker network create failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        rt.network_name = Some(net_name);
+    }
+
+    for (svc_name, spec) in &params.services {
+        let mut cmd = Command::new("docker");
+        cmd.args([
+            "run",
+            "-d",
+            "--label",
+            &format!("actflow.run_id={}", params.run_id),
+            "--label",
+            &format!("actflow.job_run_id={}", params.job_run_id),
+            "--label",
+            &format!("actflow.service={svc_name}"),
+        ]);
+        if let Some(net) = &rt.network_name {
+            cmd.args(["--network", net, "--network-alias", svc_name]);
+        }
+        for (k, v) in &spec.env {
+            cmd.args(["-e", &format!("{k}={v}")]);
+        }
+        for port in &spec.ports {
+            let trimmed = port.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !create_bridge_network && !trimmed.contains(':') {
+                cmd.args(["-p", &format!("127.0.0.1::{trimmed}")]);
+            } else {
+                cmd.args(["-p", trimmed]);
+            }
+        }
+        for vol in &spec.volumes {
+            if !vol.trim().is_empty() {
+                cmd.args(["-v", vol.trim()]);
+            }
+        }
+        if let Some(opts) = &spec.options {
+            for tok in split_docker_options(opts) {
+                cmd.arg(tok);
+            }
+        }
+        cmd.arg(&spec.image);
+
+        let out = cmd.output().await?;
+        if !out.status.success() {
+            rt.destroy().await;
+            return Err(SandboxError::Docker(format!(
+                "failed to start service '{svc_name}' ({}): {}",
+                spec.image,
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        let cid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        rt.container_ids.push(cid.clone());
+
+        if let Err(e) = wait_service_healthy(&cid, svc_name).await {
+            rt.destroy().await;
+            return Err(e);
+        }
+
+        if let Ok(port_out) = Command::new("docker").args(["port", &cid]).output().await
+            && port_out.status.success()
+        {
+            let parsed = parse_docker_port_output(&String::from_utf8_lossy(&port_out.stdout));
+            rt.service_ports.insert(svc_name.clone(), parsed);
+        } else {
+            rt.service_ports.insert(svc_name.clone(), BTreeMap::new());
+        }
+    }
+
+    Ok(rt)
+}
+
+async fn wait_service_healthy(cid: &str, svc_name: &str) -> Result<(), SandboxError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let out = Command::new("docker")
+            .args([
+                "inspect",
+                "--format",
+                "{{if .State.Health}}{{.State.Health.Status}}{{else if .State.Running}}running{{else}}stopped{{end}}",
+                cid,
+            ])
+            .output()
+            .await?;
+        let status = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        match status.as_str() {
+            "healthy" | "running" => return Ok(()),
+            "unhealthy" | "stopped" => {
+                return Err(SandboxError::Docker(format!(
+                    "service '{svc_name}' entered unhealthy/stopped state ({status})"
+                )));
+            }
+            _ => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(SandboxError::Docker(format!(
+                        "timed out waiting for service '{svc_name}' healthcheck (last: {status})"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+}
+
+/// Split shell-style `services.<id>.options` string into argv tokens respecting quotes.
+fn split_docker_options(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '\\' if in_double => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
+/// Parse `docker port <cid>` lines (`5432/tcp -> 127.0.0.1:32768`) into `container_port -> host_port`.
+fn parse_docker_port_output(stdout: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in stdout.lines() {
+        let Some((lhs, rhs)) = line.split_once("->") else {
+            continue;
+        };
+        let container_port = lhs.trim().split('/').next().unwrap_or("").trim();
+        let host_port = rhs.trim().rsplit(':').next().unwrap_or("").trim();
+        if !container_port.is_empty() && !host_port.is_empty() {
+            map.insert(container_port.to_string(), host_port.to_string());
+        }
+    }
+    map
 }
 
 struct HostSandbox {
@@ -172,6 +423,7 @@ struct HostSandbox {
     runner_temp_dir: String,
     actions_dir: String,
     stub_base_url: String,
+    services_rt: ServiceNetworkRuntime,
 }
 
 impl HostSandbox {
@@ -225,6 +477,10 @@ impl JobSandbox for HostSandbox {
 
     fn runtime_stub_base_url(&self) -> &str {
         &self.stub_base_url
+    }
+
+    fn service_ports(&self) -> &BTreeMap<String, BTreeMap<String, String>> {
+        &self.services_rt.service_ports
     }
 
     async fn exec(
@@ -332,6 +588,7 @@ impl JobSandbox for HostSandbox {
     }
 
     async fn destroy(self: Box<Self>) -> Result<(), SandboxError> {
+        self.services_rt.destroy().await;
         for dir in [
             &self.workspace_dir,
             &self.scratch_dir,
@@ -391,18 +648,28 @@ struct DockerSandbox {
     host_scratch_dir: PathBuf,
     host_runner_temp_dir: PathBuf,
     stub_base_url: String,
+    services_rt: ServiceNetworkRuntime,
 }
 
-async fn start_docker_container(params: &SandboxCreateParams) -> Result<String, SandboxError> {
-    let out = Command::new("docker")
+async fn start_docker_container(
+    params: &SandboxCreateParams,
+    network_name: Option<&str>,
+) -> Result<String, SandboxError> {
+    let mut cmd = Command::new("docker");
+    cmd.args([
+        "run",
+        "-d",
+        "--label",
+        &format!("actflow.run_id={}", params.run_id),
+        "--label",
+        &format!("actflow.job_run_id={}", params.job_run_id),
+        "--add-host=host.docker.internal:host-gateway",
+    ]);
+    if let Some(net) = network_name {
+        cmd.args(["--network", net]);
+    }
+    let out = cmd
         .args([
-            "run",
-            "-d",
-            "--label",
-            &format!("actflow.run_id={}", params.run_id),
-            "--label",
-            &format!("actflow.job_run_id={}", params.job_run_id),
-            "--add-host=host.docker.internal:host-gateway",
             "-v",
             &format!("{}:/github/workspace", params.host_workspace_dir.display()),
             "-v",
@@ -454,6 +721,10 @@ impl JobSandbox for DockerSandbox {
 
     fn runtime_stub_base_url(&self) -> &str {
         &self.stub_base_url
+    }
+
+    fn service_ports(&self) -> &BTreeMap<String, BTreeMap<String, String>> {
+        &self.services_rt.service_ports
     }
 
     async fn exec(
@@ -566,6 +837,7 @@ impl JobSandbox for DockerSandbox {
             .args(["rm", "-f", "-v", &self.container_id])
             .output()
             .await;
+        self.services_rt.destroy().await;
         for dir in [
             &self.host_workspace_dir,
             &self.host_scratch_dir,
@@ -633,5 +905,33 @@ impl Initiator for SandboxInitiator {
             .clone()
             .ok_or_else(|| FrameworkError::ServiceUnavailable(SERVICE_NAME.to_string()))?;
         publisher.publish(SERVICE_NAME, svc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_quoted_docker_service_options_and_parses_ports() {
+        let opts = split_docker_options(
+            r#"--health-cmd "pg_isready -U postgres" --health-interval 10s --health-retries 5"#,
+        );
+        assert_eq!(
+            opts,
+            vec![
+                "--health-cmd",
+                "pg_isready -U postgres",
+                "--health-interval",
+                "10s",
+                "--health-retries",
+                "5"
+            ]
+        );
+
+        let ports =
+            parse_docker_port_output("5432/tcp -> 127.0.0.1:32771\n6379/tcp -> 0.0.0.0:6379\n");
+        assert_eq!(ports.get("5432").map(String::as_str), Some("32771"));
+        assert_eq!(ports.get("6379").map(String::as_str), Some("6379"));
     }
 }

@@ -62,12 +62,13 @@ impl WorkflowRunStatus {
     }
 }
 
-/// 7-state controlled state machine for a `JobRun`.
+/// 8-state controlled state machine for a `JobRun` (Phase 2 adds `WaitingApproval` for Environments gate).
 /// Strictly isomorphic with frontend `JOB_STATUS_META`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum JobRunStatus {
     #[default]
     Queued,
+    WaitingApproval,
     Preparing,
     Running,
     Succeeded,
@@ -80,6 +81,7 @@ impl JobRunStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Queued => "Queued",
+            Self::WaitingApproval => "WaitingApproval",
             Self::Preparing => "Preparing",
             Self::Running => "Running",
             Self::Succeeded => "Succeeded",
@@ -92,6 +94,7 @@ impl JobRunStatus {
     pub fn parse_str(s: &str) -> Option<Self> {
         match s {
             "Queued" => Some(Self::Queued),
+            "WaitingApproval" => Some(Self::WaitingApproval),
             "Preparing" => Some(Self::Preparing),
             "Running" => Some(Self::Running),
             "Succeeded" => Some(Self::Succeeded),
@@ -112,7 +115,7 @@ impl JobRunStatus {
     /// Map job state to GitHub Commit Status API `state` value.
     pub fn to_github_status_state(&self) -> &'static str {
         match self {
-            Self::Queued | Self::Preparing | Self::Running => "pending",
+            Self::Queued | Self::WaitingApproval | Self::Preparing | Self::Running => "pending",
             Self::Succeeded | Self::Skipped => "success",
             Self::Failed => "failure",
             Self::Cancelled => "error",
@@ -126,7 +129,7 @@ impl JobRunStatus {
             Self::Failed => "failure",
             Self::Cancelled => "cancelled",
             Self::Skipped => "skipped",
-            Self::Queued | Self::Preparing | Self::Running => "pending",
+            Self::Queued | Self::WaitingApproval | Self::Preparing | Self::Running => "pending",
         }
     }
 
@@ -139,7 +142,10 @@ impl JobRunStatus {
             (self, next),
             (
                 Self::Queued,
-                Self::Preparing | Self::Skipped | Self::Cancelled
+                Self::WaitingApproval | Self::Preparing | Self::Skipped | Self::Cancelled
+            ) | (
+                Self::WaitingApproval,
+                Self::Queued | Self::Preparing | Self::Failed | Self::Cancelled
             ) | (
                 Self::Preparing,
                 Self::Running | Self::Failed | Self::Cancelled
@@ -148,6 +154,34 @@ impl JobRunStatus {
                 Self::Succeeded | Self::Failed | Self::Cancelled
             )
         )
+    }
+}
+
+/// Decision state for an Environment manual approval gate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ApprovalStatus {
+    #[default]
+    Pending,
+    Approved,
+    Rejected,
+}
+
+impl ApprovalStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Approved => "Approved",
+            Self::Rejected => "Rejected",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "Pending" => Some(Self::Pending),
+            "Approved" => Some(Self::Approved),
+            "Rejected" => Some(Self::Rejected),
+            _ => None,
+        }
     }
 }
 
@@ -191,7 +225,7 @@ impl TriggerSource {
     }
 }
 
-/// Standard GitHub Actions event names supported in Phase 1.
+/// Standard GitHub Actions event names supported across Phase 1 & Phase 2.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventName {
@@ -199,6 +233,7 @@ pub enum EventName {
     Push,
     PullRequest,
     WorkflowDispatch,
+    WorkflowCall,
 }
 
 impl EventName {
@@ -207,6 +242,7 @@ impl EventName {
             Self::Push => "push",
             Self::PullRequest => "pull_request",
             Self::WorkflowDispatch => "workflow_dispatch",
+            Self::WorkflowCall => "workflow_call",
         }
     }
 
@@ -215,6 +251,7 @@ impl EventName {
             "push" => Some(Self::Push),
             "pull_request" => Some(Self::PullRequest),
             "workflow_dispatch" => Some(Self::WorkflowDispatch),
+            "workflow_call" => Some(Self::WorkflowCall),
             _ => None,
         }
     }

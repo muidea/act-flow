@@ -713,6 +713,7 @@ pre {
 }
 
 .badge-queued { background: var(--st-queued-bg); color: var(--st-queued-fg); }
+.badge-waiting-approval { background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; }
 .badge-preparing { background: var(--st-preparing-bg); color: var(--st-preparing-fg); }
 .badge-running { background: var(--st-running-bg); color: var(--st-running-fg); }
 .badge-succeeded { background: var(--st-succeeded-bg); color: var(--st-succeeded-fg); }
