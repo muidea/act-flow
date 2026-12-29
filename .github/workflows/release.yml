@@ -146,9 +146,11 @@ jobs:
           strip "${BIN_PATH}" || true
           "${BIN_PATH}" --version
           "${BIN_PATH}" --help >/dev/null
-          mkdir -p "dist/${PKG_DIR}/config"
+          mkdir -p "dist/${PKG_DIR}/config" "dist/${PKG_DIR}/scripts"
           cp "${BIN_PATH}" "dist/${PKG_DIR}/"
           cp config/takeover.example.toml "dist/${PKG_DIR}/config/"
+          cp scripts/install.sh "dist/${PKG_DIR}/scripts/"
+          chmod +x "dist/${PKG_DIR}/scripts/install.sh"
           cp README.md "dist/${PKG_DIR}/"
           tar -C dist -czf "dist/${PKG_DIR}.tar.gz" "${PKG_DIR}"
           rm -rf "dist/${PKG_DIR}"
@@ -165,8 +167,10 @@ jobs:
           & $BinPath --version
           & $BinPath --help | Out-Null
           New-Item -ItemType Directory -Force -Path "dist\$PkgDir\config" | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist\$PkgDir\scripts" | Out-Null
           Copy-Item $BinPath "dist\$PkgDir\"
           Copy-Item "config\takeover.example.toml" "dist\$PkgDir\config\"
+          Copy-Item "scripts\install.ps1" "dist\$PkgDir\scripts\"
           Copy-Item "README.md" "dist\$PkgDir\"
           Compress-Archive -Path "dist\$PkgDir" -DestinationPath "dist\$PkgDir.zip" -Force
           Remove-Item -Recurse -Force "dist\$PkgDir"
