@@ -29,6 +29,7 @@ param(
     [string]$ChecksumFile = "",
     [switch]$NoPathUpdate,
     [switch]$StopRunning,
+    [switch]$Prerelease,
     [switch]$Force,
     [switch]$Uninstall,
     [switch]$DryRun
@@ -104,12 +105,36 @@ function Resolve-ReleaseTag {
         if ($Version.StartsWith("v")) { return $Version }
         return "v$Version"
     }
-    $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
-    $resp = Invoke-RestMethod -Uri $apiUrl -Headers (Get-GitHubHeaders) -UseBasicParsing
-    if (-not $resp.tag_name) {
-        throw "Unable to parse tag_name from $apiUrl. Specify -Version vX.Y.Z or set GITHUB_TOKEN."
+    if (-not $Prerelease) {
+        $latestUrl = "https://api.github.com/repos/$Repo/releases/latest"
+        try {
+            $resp = Invoke-RestMethod -Uri $latestUrl -Headers (Get-GitHubHeaders) -UseBasicParsing
+            if ($resp.tag_name) {
+                return [string]$resp.tag_name
+            }
+        } catch {
+            $statusCode = $null
+            if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+                $statusCode = [int]$_.Exception.Response.StatusCode
+            }
+            if ($statusCode -eq 404) {
+                Write-Warn "No stable release found for $Repo; checking latest pre-release..."
+            } else {
+                throw "Failed to query $latestUrl ($($_.Exception.Message)). Specify -Version vX.Y.Z or set GITHUB_TOKEN."
+            }
+        }
     }
-    return [string]$resp.tag_name
+
+    $listUrl = "https://api.github.com/repos/$Repo/releases?per_page=10"
+    $releases = Invoke-RestMethod -Uri $listUrl -Headers (Get-GitHubHeaders) -UseBasicParsing
+    $chosen = @($releases) | Where-Object { $_ -and (-not $_.draft) -and $_.tag_name } | Select-Object -First 1
+    if (-not $chosen) {
+        throw "No published releases found at $listUrl. Specify -Version vX.Y.Z or set GITHUB_TOKEN."
+    }
+    if (-not $Prerelease) {
+        Write-Warn "Using latest pre-release: $($chosen.tag_name)"
+    }
+    return [string]$chosen.tag_name
 }
 
 function Test-Sha256Match([string]$ArchivePath, [string]$SumsPath) {

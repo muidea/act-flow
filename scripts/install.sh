@@ -22,6 +22,7 @@ CHECKSUM_FILE=""
 ENABLE_SYSTEMD=0
 SYSTEM_WIDE=0
 FORCE=0
+INCLUDE_PRERELEASE=0
 UNINSTALL=0
 DRY_RUN=0
 
@@ -33,7 +34,8 @@ Usage:
   install.sh [OPTIONS]
 
 Options:
-  --version <vX.Y.Z|latest>  Release tag to install (default: latest)
+  --version <vX.Y.Z|latest>  Release tag to install (default: latest; falls back to pre-release if no stable release exists)
+  --prerelease               Include pre-releases when resolving latest version
   --repo <owner/repo>        GitHub repository (default: muidea/act-flow)
   --install-dir <dir>        Binary install directory (default: /usr/local/bin if writable, else ~/.local/bin)
   --config-dir <dir>         Configuration directory (default: ~/.config/actflow or /etc/actflow with --system)
@@ -59,6 +61,7 @@ die() { printf '[actflow-install] ERROR: %s\n' "$*" >&2; exit 1; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --version) VERSION="${2:?missing value for --version}"; shift 2 ;;
+    --prerelease) INCLUDE_PRERELEASE=1; shift ;;
     --repo) REPO="${2:?missing value for --repo}"; shift 2 ;;
     --install-dir) INSTALL_DIR="${2:?missing value for --install-dir}"; shift 2 ;;
     --config-dir) CONFIG_DIR="${2:?missing value for --config-dir}"; shift 2 ;;
@@ -167,6 +170,40 @@ curl_github() {
   curl "${args[@]}" -o "${out}" "${url}"
 }
 
+curl_github_status() {
+  local url="$1"
+  local out="$2"
+  local args=(-sSL --retry 2 --retry-delay 1 -w '%{http_code}')
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    args+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+  fi
+  args+=(-H "User-Agent: actflow-installer/1.0" -H "Accept: application/vnd.github+json")
+  curl "${args[@]}" -o "${out}" "${url}"
+}
+
+parse_release_tag() {
+  local json_file="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$json_file" <<'PY'
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+if isinstance(data, dict):
+    if not data.get("draft") and data.get("tag_name"):
+        print(data["tag_name"])
+elif isinstance(data, list):
+    for item in data:
+        if isinstance(item, dict) and not item.get("draft") and item.get("tag_name"):
+            print(item["tag_name"])
+            break
+PY
+    return 0
+  fi
+  grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' "${json_file}" | head -n 1 | sed -E 's/.*"([^"]+)"$/\1/'
+}
+
 resolve_release_tag() {
   if [[ -n "${FROM_FILE}" ]]; then
     local base
@@ -188,17 +225,40 @@ resolve_release_tag() {
     fi
     return 0
   fi
-  local api_url="https://api.github.com/repos/${REPO}/releases/latest"
-  local tmp_json
+
+  local tmp_json http_code tag
   tmp_json="$(mktemp)"
-  curl_github "${api_url}" "${tmp_json}" || {
+
+  if [[ "${INCLUDE_PRERELEASE}" -eq 0 ]]; then
+    local latest_url="https://api.github.com/repos/${REPO}/releases/latest"
+    http_code="$(curl_github_status "${latest_url}" "${tmp_json}" || printf '000')"
+    if [[ "${http_code}" == "200" ]]; then
+      tag="$(parse_release_tag "${tmp_json}")"
+      if [[ -n "${tag}" ]]; then
+        rm -f "${tmp_json}"
+        printf '%s\n' "${tag}"
+        return 0
+      fi
+    elif [[ "${http_code}" == "404" ]]; then
+      warn "No stable release found for ${REPO}; checking latest pre-release..."
+    else
+      rm -f "${tmp_json}"
+      die "Failed to query ${latest_url} (HTTP ${http_code}). Set --version vX.Y.Z or GITHUB_TOKEN if needed."
+    fi
+  fi
+
+  local list_url="https://api.github.com/repos/${REPO}/releases?per_page=10"
+  http_code="$(curl_github_status "${list_url}" "${tmp_json}" || printf '000')"
+  if [[ "${http_code}" != "200" ]]; then
     rm -f "${tmp_json}"
-    die "Failed to query latest release from ${api_url}. Set --version vX.Y.Z or GITHUB_TOKEN if needed."
-  }
-  local tag
-  tag="$(sed -n 's/^[[:space:]]*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${tmp_json}" | head -n 1)"
+    die "Failed to query releases from ${list_url} (HTTP ${http_code}). Set --version vX.Y.Z or GITHUB_TOKEN if needed."
+  fi
+  tag="$(parse_release_tag "${tmp_json}")"
   rm -f "${tmp_json}"
-  [[ -n "${tag}" ]] || die "Unable to parse tag_name from GitHub Releases API response."
+  [[ -n "${tag}" ]] || die "No published releases found for ${REPO}. Specify --version vX.Y.Z or check GitHub Releases."
+  if [[ "${INCLUDE_PRERELEASE}" -eq 0 ]]; then
+    warn "Using latest pre-release: ${tag}"
+  fi
   printf '%s\n' "${tag}"
 }
 

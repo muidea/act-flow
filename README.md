@@ -33,7 +33,7 @@ curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/inst
 ./scripts/install.sh --uninstall
 ```
 
-> Set `GITHUB_TOKEN` in the environment when downloading from a private repository or to avoid unauthenticated GitHub API rate limits. Pass `--force` to reinstall the same version, or `--dry-run` to preview actions.
+> Set `GITHUB_TOKEN` in the environment when downloading from a private repository or to avoid unauthenticated GitHub API rate limits. By default `latest` prefers stable releases and automatically falls back to the newest pre-release if no stable release exists yet; pass `--prerelease` to explicitly opt into pre-releases, `--force` to reinstall, or `--dry-run` to preview actions.
 
 ### Windows (`scripts/install.ps1`)
 
@@ -51,7 +51,7 @@ irm https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.ps1
 .\scripts\install.ps1 -Uninstall -StopRunning
 ```
 
-> Set `$env:GITHUB_TOKEN` when downloading from a private repository. Pass `-Force` to reinstall the same version, `-NoPathUpdate` to skip modifying User `PATH`, or `-DryRun` to preview actions.
+> Set `$env:GITHUB_TOKEN` when downloading from a private repository. By default `latest` prefers stable releases and falls back to the newest pre-release when no stable release exists yet; pass `-Prerelease` to opt into pre-releases, `-Force` to reinstall, `-NoPathUpdate` to skip modifying User `PATH`, or `-DryRun` to preview actions.
 
 ## Build & Run from Source
 
