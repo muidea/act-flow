@@ -35,8 +35,9 @@ struct Cli {
 enum Commands {
     /// Start persistent failover daemon with ETag polling, execution, Commit Status reporting & Web UI.
     Daemon {
-        #[arg(long, default_value = "takeover.toml")]
-        config: PathBuf,
+        /// Path to `takeover.toml` (auto-discovers `./takeover.toml`, user config dir, or `/etc/actflow/takeover.toml` when omitted).
+        #[arg(long)]
+        config: Option<PathBuf>,
         #[arg(long)]
         trigger_head_on_init: bool,
         /// Optional local `frontend/` directory for hot-reading Web UI assets during development.
@@ -163,18 +164,77 @@ fn init_tracing() {
         .init();
 }
 
-fn load_config_or_default(path: Option<&Path>) -> Result<TakeoverConfig, String> {
-    match path {
-        Some(p) if p.exists() => TakeoverConfig::load_from_path(p).map_err(|e| e.to_string()),
-        Some(p) => Err(format!("config file not found: {}", p.display())),
-        None => {
-            let default_path = Path::new("takeover.toml");
-            if default_path.exists() {
-                TakeoverConfig::load_from_path(default_path).map_err(|e| e.to_string())
-            } else {
-                Ok(TakeoverConfig::default())
-            }
+fn default_config_candidates() -> Vec<PathBuf> {
+    let mut candidates = vec![PathBuf::from("takeover.toml")];
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA")
+            && !appdata.trim().is_empty()
+        {
+            candidates.push(PathBuf::from(appdata).join("ActFlow").join("takeover.toml"));
         }
+        if let Ok(progdata) = std::env::var("ProgramData")
+            && !progdata.trim().is_empty()
+        {
+            candidates.push(
+                PathBuf::from(progdata)
+                    .join("ActFlow")
+                    .join("takeover.toml"),
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            candidates.push(PathBuf::from(xdg).join("actflow").join("takeover.toml"));
+        } else if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            candidates.push(
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("actflow")
+                    .join("takeover.toml"),
+            );
+        }
+        candidates.push(PathBuf::from("/etc/actflow/takeover.toml"));
+    }
+    candidates
+}
+
+fn discover_config_path(explicit: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    if let Some(p) = explicit {
+        if p.exists() {
+            return Ok(Some(p.to_path_buf()));
+        }
+        return Err(format!("config file not found: {}", p.display()));
+    }
+    if let Ok(env_path) = std::env::var("ACTFLOW_CONFIG")
+        && !env_path.trim().is_empty()
+    {
+        let p = PathBuf::from(env_path.trim());
+        if p.exists() {
+            return Ok(Some(p));
+        }
+        return Err(format!(
+            "config file from ACTFLOW_CONFIG not found: {}",
+            p.display()
+        ));
+    }
+    for candidate in default_config_candidates() {
+        if candidate.exists() {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+fn load_config_or_default(path: Option<&Path>) -> Result<TakeoverConfig, String> {
+    match discover_config_path(path)? {
+        Some(p) => TakeoverConfig::load_from_path(&p).map_err(|e| e.to_string()),
+        None => Ok(TakeoverConfig::default()),
     }
 }
 
@@ -215,7 +275,7 @@ async fn dispatch(cli: Cli) -> Result<i32, String> {
             config,
             trigger_head_on_init,
             ui_dev_dir,
-        } => cmd_daemon(&config, trigger_head_on_init, ui_dev_dir).await,
+        } => cmd_daemon(config.as_deref(), trigger_head_on_init, ui_dev_dir).await,
         Commands::Run(args) => cmd_run(args).await,
         Commands::Status {
             config,
@@ -250,11 +310,19 @@ async fn dispatch(cli: Cli) -> Result<i32, String> {
 }
 
 async fn cmd_daemon(
-    config_path: &Path,
+    config_path: Option<&Path>,
     trigger_head_on_init: bool,
     ui_dev_dir: Option<PathBuf>,
 ) -> Result<i32, String> {
-    let cfg = Arc::new(TakeoverConfig::load_from_path(config_path).map_err(|e| e.to_string())?);
+    let resolved_path = discover_config_path(config_path)?.ok_or_else(|| {
+        let searched = default_config_candidates()
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("no takeover.toml found (searched: {searched}); pass --config <path>")
+    })?;
+    let cfg = Arc::new(TakeoverConfig::load_from_path(&resolved_path).map_err(|e| e.to_string())?);
     let admin_token = resolve_admin_token(&cfg);
     let host = HostHandles::new(admin_token.clone(), true).with_ui_dev_dir(ui_dev_dir);
     let mode = AssemblyMode::Daemon {

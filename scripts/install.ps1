@@ -1,32 +1,41 @@
 <#
 .SYNOPSIS
-  ActFlow Windows One-Click Installer & Upgrader
+  ActFlow Windows One-Click Installer, Upgrader & Automatic Background Service Deployment
 
 .DESCRIPTION
   Downloads a GitHub Release archive (x86_64-pc-windows-msvc) or installs from a local .zip archive,
-  verifies SHA-256 integrity, installs/upgrades actflow.exe atomically without overwriting existing
-  takeover.toml, and optionally adds the install directory to User PATH.
+  verifies SHA-256 integrity, installs/upgrades actflow.exe without overwriting existing takeover.toml
+  or actflow.env, adds the install directory to PATH, and automatically registers & starts ActFlow
+  as a background Windows Scheduled Task service (user AtLogOn by default, or SYSTEM AtStartup with -System).
 
 .EXAMPLE
-  # One-liner (latest release):
+  # One-liner (latest release + auto background service):
   irm https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.ps1 | iex
 
 .EXAMPLE
-  # Install specific version:
-  .\scripts\install.ps1 -Version v0.1.0
+  # Install specific version system-wide (run as Administrator):
+  .\scripts\install.ps1 -Version v0.1.0-rc.1 -System
+
+.EXAMPLE
+  # Binary-only install without registering background service:
+  .\scripts\install.ps1 -NoService
 
 .EXAMPLE
   # Offline / air-gapped upgrade from downloaded zip:
-  .\scripts\install.ps1 -FromFile .\actflow-v0.1.0-x86_64-pc-windows-msvc.zip -ChecksumFile .\SHA256SUMS.txt
+  .\scripts\install.ps1 -FromFile .\actflow-v0.1.0-rc.1-x86_64-pc-windows-msvc.zip -ChecksumFile .\SHA256SUMS.txt
 #>
 [CmdletBinding()]
 param(
     [string]$Version = "latest",
     [string]$Repo = $(if ($env:ACTFLOW_REPO) { $env:ACTFLOW_REPO } else { "muidea/act-flow" }),
-    [string]$InstallDir = $(Join-Path $env:LOCALAPPDATA "ActFlow\bin"),
-    [string]$ConfigDir = $(Join-Path $env:APPDATA "ActFlow"),
+    [string]$InstallDir = "",
+    [string]$ConfigDir = "",
+    [string]$DataDir = "",
+    [string]$TaskName = "ActFlow",
     [string]$FromFile = "",
     [string]$ChecksumFile = "",
+    [switch]$System,
+    [switch]$NoService,
     [switch]$NoPathUpdate,
     [switch]$StopRunning,
     [switch]$Prerelease,
@@ -46,44 +55,95 @@ try {
 function Write-Info([string]$Msg) { Write-Host "[actflow-install] $Msg" }
 function Write-Warn([string]$Msg) { Write-Warning "[actflow-install] $Msg" }
 
+function Test-IsAdministrator {
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
+    }
+}
+
+if ($System -and (-not (Test-IsAdministrator))) {
+    throw "-System requires an elevated Administrator PowerShell session."
+}
+
+if (-not $InstallDir) {
+    $InstallDir = if ($System) { Join-Path $env:ProgramFiles "ActFlow\bin" } else { Join-Path $env:LOCALAPPDATA "ActFlow\bin" }
+}
+if (-not $ConfigDir) {
+    $ConfigDir = if ($System) { Join-Path $env:ProgramData "ActFlow" } else { Join-Path $env:APPDATA "ActFlow" }
+}
+if (-not $DataDir) {
+    $DataDir = if ($System) { Join-Path $env:ProgramData "ActFlow\data" } else { Join-Path $env:LOCALAPPDATA "ActFlow\data" }
+}
+
 $Target = "x86_64-pc-windows-msvc"
 $BinPath = Join-Path $InstallDir "actflow.exe"
+$ConfigFile = Join-Path $ConfigDir "takeover.toml"
+$EnvFile = Join-Path $ConfigDir "actflow.env"
+$RunnerScript = Join-Path $ConfigDir "run-actflow-service.ps1"
+$PathScope = if ($System) { "Machine" } else { "User" }
 
 if ([Environment]::Is64BitOperatingSystem -eq $false) {
     throw "Unsupported Windows architecture. Official Windows release target: $Target (64-bit)."
 }
 
-if ($Uninstall) {
-    Write-Info "Uninstalling ActFlow..."
-    if ($DryRun) {
-        Write-Info "[dry-run] would remove $BinPath and remove $InstallDir from User PATH (preserving $ConfigDir)"
-        return
+function Stop-ActFlowServiceIfRunning([bool]$ForceKill) {
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($task) {
+        if ($task.State -eq "Running") {
+            Write-Info "Stopping scheduled task '$TaskName'..."
+            Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 800
+        }
     }
     $running = Get-Process -Name "actflow" -ErrorAction SilentlyContinue
     if ($running) {
-        if ($StopRunning) {
-            Write-Info "Stopping running actflow process(es)..."
-            $running | Stop-Process -Force
-            Start-Sleep -Milliseconds 500
+        if ($ForceKill -or $task) {
+            Write-Info "Stopping running actflow.exe process(es)..."
+            $running | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 600
         } else {
-            throw "actflow.exe is currently running. Stop it first or pass -StopRunning."
+            throw "actflow.exe is currently running. Stop it gracefully (Ctrl+C) or re-run with -StopRunning."
         }
+    }
+}
+
+if ($Uninstall) {
+    Write-Info "Uninstalling ActFlow..."
+    if ($DryRun) {
+        Write-Info "[dry-run] would stop/unregister Scheduled Task '$TaskName', remove $BinPath and $RunnerScript, and remove $InstallDir from $PathScope PATH (preserving $ConfigDir and $DataDir)"
+        return
+    }
+    Stop-ActFlowServiceIfRunning -ForceKill ([bool]$StopRunning)
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($task) {
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+        Write-Info "Removed Scheduled Task: $TaskName"
+    }
+    if (Test-Path $RunnerScript) {
+        Remove-Item -Force $RunnerScript
     }
     if (Test-Path $BinPath) {
         Remove-Item -Force $BinPath
         Write-Info "Removed binary: $BinPath"
     }
-    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    if ($userPath) {
-        $parts = $userPath -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ine $InstallDir.TrimEnd('\')) }
-        [Environment]::SetEnvironmentVariable("Path", ($parts -join ';'), "User")
+    $curPath = [Environment]::GetEnvironmentVariable("Path", $PathScope)
+    if ($curPath) {
+        $parts = $curPath -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ine $InstallDir.TrimEnd('\')) }
+        [Environment]::SetEnvironmentVariable("Path", ($parts -join ';'), $PathScope)
     }
-    Write-Info "Uninstall complete. Preserved config directory: $ConfigDir"
+    Write-Info "Uninstall complete. Preserved config ($ConfigDir) and data ($DataDir)."
     return
 }
 
 function Get-GitHubHeaders {
-    $headers = @{ "User-Agent" = "actflow-installer/1.0" }
+    $headers = @{
+        "User-Agent" = "actflow-installer/1.0"
+        "Accept"     = "application/vnd.github+json"
+    }
     if ($env:GITHUB_TOKEN) {
         $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)"
     }
@@ -158,6 +218,159 @@ function Test-Sha256Match([string]$ArchivePath, [string]$SumsPath) {
     Write-Info "SHA-256 verified ($($actual.Substring(0,16))...)"
 }
 
+function Initialize-ConfigFiles([string]$ExampleSource) {
+    New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+
+    if ($ExampleSource -and (Test-Path $ExampleSource)) {
+        Copy-Item -Force $ExampleSource (Join-Path $ConfigDir "takeover.example.toml")
+    }
+
+    if (-not (Test-Path $ConfigFile)) {
+        $escapedDataDir = $DataDir.Replace('\', '\\').Replace('"', '\"')
+        $defaultShell = if (Get-Command pwsh -ErrorAction SilentlyContinue) { "pwsh" } else { "powershell" }
+        $initialToml = @"
+# ActFlow Service Configuration (generated by install.ps1)
+# See takeover.example.toml for full project/environment examples,
+# or add and manage GitHub repositories directly in the Web Management Console.
+
+[global]
+data_dir = "$escapedDataDir"
+max_concurrent_jobs = 4
+poll_interval_secs = 20
+stub_bind = "127.0.0.1:0"
+ui_bind = "127.0.0.1:9420"
+public_base_url = "http://127.0.0.1:9420"
+admin_token_env = "ACTFLOW_ADMIN_TOKEN"
+ui_readonly = false
+ui_public_readonly = true
+cache_max_bytes = 21474836480
+action_ref_ttl_secs = 3600
+recovery_policy = "mark_failed"
+
+[github]
+api_base = "https://api.github.com"
+token_env = "ACTFLOW_GITHUB_TOKEN"
+status_context_prefix = "actflow"
+
+[shims]
+native_checkout = true
+
+[runner.labels]
+"windows-latest" = { backend = "host", profile = "default" }
+"ubuntu-latest"  = { backend = "skip", skipped_as_success = true }
+"macos-latest"   = { backend = "skip", skipped_as_success = true }
+
+[runner.host_profiles.default]
+shell = "$defaultShell"
+extra_path = []
+inherit_host_env = true
+allow_env_keys = ["USERPROFILE", "USERNAME", "SystemRoot", "TEMP", "TMP", "CARGO_HOME", "RUSTUP_HOME"]
+"@
+        Set-Content -Path $ConfigFile -Value $initialToml -Encoding UTF8
+        Write-Info "Created initial service config: $ConfigFile"
+    } else {
+        Write-Info "Preserved existing config: $ConfigFile"
+    }
+
+    if (-not (Test-Path $EnvFile)) {
+        $envTemplate = @"
+# ActFlow Service Environment Variables (loaded automatically by run-actflow-service.ps1)
+# Uncomment and set your GitHub PAT (requires repo / statuses:write permissions):
+# ACTFLOW_GITHUB_TOKEN=ghp_replace_with_your_token
+#
+# Optional fixed Web Console admin token (leave unset to auto-generate into daemon.runtime.json):
+# ACTFLOW_ADMIN_TOKEN=
+"@
+        Set-Content -Path $EnvFile -Value $envTemplate -Encoding UTF8
+        Write-Info "Created service env template: $EnvFile"
+    }
+}
+
+function Install-ActFlowService([bool]$BinaryUpdated) {
+    $escapedBin = $BinPath.Replace("'", "''")
+    $escapedCfg = $ConfigFile.Replace("'", "''")
+    $escapedEnv = $EnvFile.Replace("'", "''")
+    $escapedData = $DataDir.Replace("'", "''")
+
+    $runnerBody = @"
+# Auto-generated by ActFlow install.ps1; loads actflow.env and launches actflow daemon
+`$ErrorActionPreference = 'Stop'
+`$envFile = '$escapedEnv'
+if (Test-Path `$envFile) {
+    foreach (`$raw in Get-Content -Path `$envFile) {
+        `$line = `$raw.Trim()
+        if (-not `$line -or `$line.StartsWith('#')) { continue }
+        `$idx = `$line.IndexOf('=')
+        if (`$idx -gt 0) {
+            `$key = `$line.Substring(0, `$idx).Trim()
+            `$val = `$line.Substring(`$idx + 1).Trim()
+            if ((`$val.StartsWith('"') -and `$val.EndsWith('"')) -or (`$val.StartsWith("'") -and `$val.EndsWith("'"))) {
+                `$val = `$val.Substring(1, `$val.Length - 2)
+            }
+            if (`$key) { [Environment]::SetEnvironmentVariable(`$key, `$val, 'Process') }
+        }
+    }
+}
+Set-Location -Path '$escapedData'
+& '$escapedBin' daemon --config '$escapedCfg'
+"@
+    Set-Content -Path $RunnerScript -Value $runnerBody -Encoding UTF8
+
+    $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+    $action = New-ScheduledTaskAction -Execute $psExe `
+        -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$RunnerScript`"" `
+        -WorkingDirectory $DataDir
+
+    $settings = New-ScheduledTaskSettingsSet `
+        -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable `
+        -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
+        -RestartCount 3 `
+        -RestartInterval (New-TimeSpan -Minutes 1) `
+        -MultipleInstances IgnoreNew
+
+    if ($System) {
+        $trigger = New-ScheduledTaskTrigger -AtStartup
+        $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    } else {
+        $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
+        $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
+    }
+
+    $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($existing) {
+        if ($existing.State -eq "Running" -and $BinaryUpdated) {
+            Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 600
+        }
+        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description "ActFlow Zero-Intrusion GitHub Actions Failover Runner" -Force | Out-Null
+        Write-Info "Updated Scheduled Task service: $TaskName"
+    } else {
+        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description "ActFlow Zero-Intrusion GitHub Actions Failover Runner" -Force | Out-Null
+        Write-Info "Registered Scheduled Task service: $TaskName"
+    }
+
+    $taskNow = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($taskNow -and ($taskNow.State -ne "Running" -or $BinaryUpdated)) {
+        Write-Info "Starting background service '$TaskName'..."
+        Start-ScheduledTask -TaskName $TaskName
+    }
+
+    Start-Sleep -Seconds 2
+    $taskCheck = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($taskCheck -and $taskCheck.State -eq "Running") {
+        Write-Info "Background service '$TaskName' is Running."
+        try {
+            & $BinPath status --show-url --config $ConfigFile | ForEach-Object { Write-Info "  $_" }
+        } catch { }
+    } else {
+        Write-Warn "Scheduled Task '$TaskName' is registered but did not enter Running state immediately. Inspect with: Get-ScheduledTaskInfo -TaskName $TaskName"
+    }
+}
+
 $InstalledVer = ""
 if (Test-Path $BinPath) {
     try {
@@ -172,112 +385,116 @@ if (Test-Path $BinPath) {
 $Tag = Resolve-ReleaseTag
 $ArchiveName = "actflow-$Tag-$Target.zip"
 
-if ($InstalledVer -and ($Tag -eq "v$InstalledVer") -and (-not $Force)) {
-    Write-Info "ActFlow $Tag is already installed at $BinPath. Pass -Force to reinstall."
-    return
-}
-
 if ($DryRun) {
     Write-Info "[dry-run] Target tag     : $Tag"
     Write-Info "[dry-run] Target triple  : $Target"
     Write-Info "[dry-run] Install binary : $BinPath"
-    Write-Info "[dry-run] Config dir     : $ConfigDir"
+    Write-Info "[dry-run] Config file    : $ConfigFile"
+    Write-Info "[dry-run] Env file       : $EnvFile"
+    Write-Info "[dry-run] Data dir       : $DataDir"
+    if (-not $NoService) {
+        Write-Info "[dry-run] Service task   : $TaskName (Scheduled Task, auto-register & start)"
+    } else {
+        Write-Info "[dry-run] Service task   : skipped (-NoService)"
+    }
     return
 }
 
+$BinaryUpdated = $false
+$ExampleSource = ""
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("actflow-install-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 
 try {
-    $ArchivePath = Join-Path $TmpDir $ArchiveName
-    if ($FromFile) {
-        if (-not (Test-Path $FromFile)) { throw "Local archive not found: $FromFile" }
-        $ArchivePath = (Resolve-Path $FromFile).Path
-        if ($ChecksumFile) {
-            if (-not (Test-Path $ChecksumFile)) { throw "Checksum file not found: $ChecksumFile" }
-            Test-Sha256Match -ArchivePath $ArchivePath -SumsPath $ChecksumFile
-        } else {
-            Write-Warn "Offline -FromFile mode without -ChecksumFile; skipping SHA-256 check."
-        }
+    if ($InstalledVer -and ($Tag -eq "v$InstalledVer") -and (-not $Force)) {
+        Write-Info "ActFlow $Tag is already installed at $BinPath; skipping binary download (pass -Force to reinstall)."
     } else {
-        $baseUrl = "https://github.com/$Repo/releases/download/$Tag"
-        $headers = Get-GitHubHeaders
-        Write-Info "Downloading $ArchiveName from $Repo ($Tag)..."
-        Invoke-WebRequest -Uri "$baseUrl/$ArchiveName" -Headers $headers -OutFile $ArchivePath -UseBasicParsing
-        $sumsPath = Join-Path $TmpDir "SHA256SUMS.txt"
-        Write-Info "Downloading SHA256SUMS.txt..."
-        Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -Headers $headers -OutFile $sumsPath -UseBasicParsing
-        Test-Sha256Match -ArchivePath $ArchivePath -SumsPath $sumsPath
-    }
-
-    $ExtractDir = Join-Path $TmpDir "extract"
-    Expand-Archive -Path $ArchivePath -DestinationPath $ExtractDir -Force
-
-    $NewBin = Get-ChildItem -Path $ExtractDir -Recurse -Filter "actflow.exe" | Select-Object -First 1
-    if (-not $NewBin) {
-        throw "Archive did not contain actflow.exe"
-    }
-
-    $running = Get-Process -Name "actflow" -ErrorAction SilentlyContinue
-    if ($running) {
-        if ($StopRunning) {
-            Write-Info "Stopping running actflow process(es) for upgrade..."
-            $running | Stop-Process -Force
-            Start-Sleep -Milliseconds 500
+        $ArchivePath = Join-Path $TmpDir $ArchiveName
+        if ($FromFile) {
+            if (-not (Test-Path $FromFile)) { throw "Local archive not found: $FromFile" }
+            $ArchivePath = (Resolve-Path $FromFile).Path
+            if ($ChecksumFile) {
+                if (-not (Test-Path $ChecksumFile)) { throw "Checksum file not found: $ChecksumFile" }
+                Test-Sha256Match -ArchivePath $ArchivePath -SumsPath $ChecksumFile
+            } else {
+                Write-Warn "Offline -FromFile mode without -ChecksumFile; skipping SHA-256 check."
+            }
         } else {
-            throw "actflow.exe is currently running. Stop it gracefully (Ctrl+C) or re-run with -StopRunning."
+            $baseUrl = "https://github.com/$Repo/releases/download/$Tag"
+            $headers = Get-GitHubHeaders
+            Write-Info "Downloading $ArchiveName from $Repo ($Tag)..."
+            Invoke-WebRequest -Uri "$baseUrl/$ArchiveName" -Headers $headers -OutFile $ArchivePath -UseBasicParsing
+            $sumsPath = Join-Path $TmpDir "SHA256SUMS.txt"
+            Write-Info "Downloading SHA256SUMS.txt..."
+            Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -Headers $headers -OutFile $sumsPath -UseBasicParsing
+            Test-Sha256Match -ArchivePath $ArchivePath -SumsPath $sumsPath
         }
-    }
 
-    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
+        $ExtractDir = Join-Path $TmpDir "extract"
+        Expand-Archive -Path $ArchivePath -DestinationPath $ExtractDir -Force
 
-    $BackupPath = "$BinPath.bak"
-    if (Test-Path $BackupPath) { Remove-Item -Force $BackupPath }
-    if (Test-Path $BinPath) { Move-Item -Force $BinPath $BackupPath }
-    try {
-        Copy-Item -Force $NewBin.FullName $BinPath
+        $NewBin = Get-ChildItem -Path $ExtractDir -Recurse -Filter "actflow.exe" | Select-Object -First 1
+        if (-not $NewBin) {
+            throw "Archive did not contain actflow.exe"
+        }
+
+        Stop-ActFlowServiceIfRunning -ForceKill ([bool]$StopRunning)
+
+        New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+
+        $BackupPath = "$BinPath.bak"
         if (Test-Path $BackupPath) { Remove-Item -Force $BackupPath }
-    } catch {
-        if (Test-Path $BackupPath) { Move-Item -Force $BackupPath $BinPath }
-        throw
-    }
+        if (Test-Path $BinPath) { Move-Item -Force $BinPath $BackupPath }
+        try {
+            Copy-Item -Force $NewBin.FullName $BinPath
+            if (Test-Path $BackupPath) { Remove-Item -Force $BackupPath }
+        } catch {
+            if (Test-Path $BackupPath) { Move-Item -Force $BackupPath $BinPath }
+            throw
+        }
+        $BinaryUpdated = $true
 
-    $ExampleToml = Get-ChildItem -Path $ExtractDir -Recurse -Filter "takeover.example.toml" | Select-Object -First 1
-    if ($ExampleToml) {
-        Copy-Item -Force $ExampleToml.FullName (Join-Path $ConfigDir "takeover.example.toml")
-        $UserToml = Join-Path $ConfigDir "takeover.toml"
-        if (-not (Test-Path $UserToml)) {
-            Copy-Item -Force $ExampleToml.FullName $UserToml
-            Write-Info "Created initial config: $UserToml"
+        $ExampleToml = Get-ChildItem -Path $ExtractDir -Recurse -Filter "takeover.example.toml" | Select-Object -First 1
+        if ($ExampleToml) { $ExampleSource = $ExampleToml.FullName }
+
+        $NewVerOut = (& $BinPath --version | Select-Object -First 1)
+        if ($InstalledVer) {
+            Write-Info "Upgraded ActFlow: v$InstalledVer -> $NewVerOut ($BinPath)"
         } else {
-            Write-Info "Preserved existing config: $UserToml (updated takeover.example.toml)"
+            Write-Info "Installed ActFlow: $NewVerOut ($BinPath)"
         }
     }
+
+    Initialize-ConfigFiles -ExampleSource $ExampleSource
 
     if (-not $NoPathUpdate) {
-        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+        $curPath = [Environment]::GetEnvironmentVariable("Path", $PathScope)
         $parts = @()
-        if ($userPath) { $parts = $userPath -split ';' | Where-Object { $_ } }
+        if ($curPath) { $parts = $curPath -split ';' | Where-Object { $_ } }
         $exists = $parts | Where-Object { $_.TrimEnd('\') -ieq $InstallDir.TrimEnd('\') }
         if (-not $exists) {
             $newPath = (($parts + $InstallDir) -join ';')
-            [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-            Write-Info "Added $InstallDir to User PATH (open a new terminal to take effect)."
+            [Environment]::SetEnvironmentVariable("Path", $newPath, $PathScope)
+            Write-Info "Added $InstallDir to $PathScope PATH (open a new terminal to take effect)."
         }
     }
 
-    $NewVerOut = (& $BinPath --version | Select-Object -First 1)
-    if ($InstalledVer) {
-        Write-Info "Upgraded ActFlow: v$InstalledVer -> $NewVerOut ($BinPath)"
+    if (-not $NoService) {
+        Install-ActFlowService -BinaryUpdated $BinaryUpdated
     } else {
-        Write-Info "Installed ActFlow: $NewVerOut ($BinPath)"
+        Write-Info "Skipped background service setup (-NoService)."
     }
 
     Write-Info "Next steps:"
-    Write-Info "  1. Edit $(Join-Path $ConfigDir 'takeover.toml') and set `$env:ACTFLOW_GITHUB_TOKEN"
-    Write-Info "  2. Verify environment: $BinPath doctor --config `"$(Join-Path $ConfigDir 'takeover.toml')`""
-    Write-Info "  3. Start daemon:       $BinPath daemon --config `"$(Join-Path $ConfigDir 'takeover.toml')`""
+    if (-not $NoService) {
+        Write-Info "  1. Configure ACTFLOW_GITHUB_TOKEN in $EnvFile, then restart: Stop-ScheduledTask -TaskName $TaskName; Start-ScheduledTask -TaskName $TaskName"
+        Write-Info "  2. Check health & Web UI URL: $BinPath status --config `"$ConfigFile`""
+        Write-Info "  3. Inspect service status:    Get-ScheduledTask -TaskName $TaskName"
+    } else {
+        Write-Info "  1. Edit $ConfigFile and set `$env:ACTFLOW_GITHUB_TOKEN"
+        Write-Info "  2. Verify environment: $BinPath doctor --config `"$ConfigFile`""
+        Write-Info "  3. Start daemon:       $BinPath daemon --config `"$ConfigFile`""
+    }
 } finally {
     if (Test-Path $TmpDir) {
         Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue

@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# ActFlow Linux One-Click Installer, Upgrader & Optional Systemd Service Setup
+# ActFlow Linux One-Click Installer, Upgrader & Automatic Systemd Service Deployment
 #
-# Quick install / upgrade (latest GitHub Release):
+# Quick install / upgrade (downloads latest release & auto-deploys actflow.service):
 #   curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.sh | bash
 #
-# Pin version & install user systemd service:
-#   curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.sh | bash -s -- --version v0.1.0 --systemd
+# Pin version & deploy system-wide service:
+#   curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.sh | sudo bash -s -- --version v0.1.0-rc.1 --system
+#
+# Binary-only install without registering systemd service:
+#   curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.sh | bash -s -- --no-service
 #
 # Offline / air-gapped install from downloaded archive:
-#   ./scripts/install.sh --from-file ./actflow-v0.1.0-x86_64-unknown-linux-gnu.tar.gz --checksum-file ./SHA256SUMS.txt
+#   ./scripts/install.sh --from-file ./actflow-v0.1.0-rc.1-x86_64-unknown-linux-gnu.tar.gz --checksum-file ./SHA256SUMS.txt
 
 set -euo pipefail
 
@@ -19,7 +22,7 @@ CONFIG_DIR=""
 DATA_DIR=""
 FROM_FILE=""
 CHECKSUM_FILE=""
-ENABLE_SYSTEMD=0
+ENABLE_SERVICE=1
 SYSTEM_WIDE=0
 FORCE=0
 INCLUDE_PRERELEASE=0
@@ -28,7 +31,7 @@ DRY_RUN=0
 
 usage() {
   cat <<'EOF'
-ActFlow Linux One-Click Deployment & Upgrade Script
+ActFlow Linux One-Click Deployment, Service Setup & Upgrade Script
 
 Usage:
   install.sh [OPTIONS]
@@ -39,13 +42,14 @@ Options:
   --repo <owner/repo>        GitHub repository (default: muidea/act-flow)
   --install-dir <dir>        Binary install directory (default: /usr/local/bin if writable, else ~/.local/bin)
   --config-dir <dir>         Configuration directory (default: ~/.config/actflow or /etc/actflow with --system)
-  --data-dir <dir>           Runtime data directory for systemd unit (default: ~/.local/share/actflow)
+  --data-dir <dir>           Runtime data directory (default: ~/.local/share/actflow or /var/lib/actflow with --system)
   --from-file <tar.gz>       Install/upgrade offline from a local release tar.gz archive
   --checksum-file <file>     Optional SHA256SUMS.txt for offline --from-file verification
-  --systemd                  Install/update systemd service unit and restart if active
-  --system                   Install system-wide (/usr/local/bin, /etc/actflow, /etc/systemd/system)
-  --force                    Reinstall even when target version is already installed
-  --uninstall                Remove actflow binary and systemd unit (preserves config & data)
+  --systemd                  Enable automatic systemd service setup (default behavior; kept for compatibility)
+  --no-service               Install/upgrade binary and config only; skip systemd service setup
+  --system                   Install system-wide (/usr/local/bin, /etc/actflow, /var/lib/actflow, /etc/systemd/system)
+  --force                    Reinstall binary even when target version is already installed
+  --uninstall                Stop/remove systemd service and actflow binary (preserves config & data)
   --dry-run                  Print planned steps without modifying the system
   -h, --help                 Show this help message
 
@@ -68,7 +72,8 @@ while [[ $# -gt 0 ]]; do
     --data-dir) DATA_DIR="${2:?missing value for --data-dir}"; shift 2 ;;
     --from-file) FROM_FILE="${2:?missing value for --from-file}"; shift 2 ;;
     --checksum-file) CHECKSUM_FILE="${2:?missing value for --checksum-file}"; shift 2 ;;
-    --systemd) ENABLE_SYSTEMD=1; shift ;;
+    --systemd) ENABLE_SERVICE=1; shift ;;
+    --no-service) ENABLE_SERVICE=0; shift ;;
     --system) SYSTEM_WIDE=1; shift ;;
     --force) FORCE=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
@@ -80,7 +85,7 @@ done
 
 # Resolve default paths
 if [[ -z "${INSTALL_DIR}" ]]; then
-  if [[ "${SYSTEM_WIDE}" -eq 1 || ( "$(id -u)" -eq 0 ) ]]; then
+  if [[ "${SYSTEM_WIDE}" -eq 1 || "$(id -u)" -eq 0 ]]; then
     INSTALL_DIR="/usr/local/bin"
   elif [[ -w "/usr/local/bin" ]]; then
     INSTALL_DIR="/usr/local/bin"
@@ -90,7 +95,7 @@ if [[ -z "${INSTALL_DIR}" ]]; then
 fi
 
 if [[ -z "${CONFIG_DIR}" ]]; then
-  if [[ "${SYSTEM_WIDE}" -eq 1 || ( "$(id -u)" -eq 0 ) ]]; then
+  if [[ "${SYSTEM_WIDE}" -eq 1 || "$(id -u)" -eq 0 ]]; then
     CONFIG_DIR="/etc/actflow"
   else
     CONFIG_DIR="${HOME}/.config/actflow"
@@ -98,7 +103,7 @@ if [[ -z "${CONFIG_DIR}" ]]; then
 fi
 
 if [[ -z "${DATA_DIR}" ]]; then
-  if [[ "${SYSTEM_WIDE}" -eq 1 || ( "$(id -u)" -eq 0 ) ]]; then
+  if [[ "${SYSTEM_WIDE}" -eq 1 || "$(id -u)" -eq 0 ]]; then
     DATA_DIR="/var/lib/actflow"
   else
     DATA_DIR="${HOME}/.local/share/actflow"
@@ -106,13 +111,19 @@ if [[ -z "${DATA_DIR}" ]]; then
 fi
 
 BIN_PATH="${INSTALL_DIR}/actflow"
+CONFIG_FILE="${CONFIG_DIR}/takeover.toml"
+ENV_FILE="${CONFIG_DIR}/actflow.env"
 
-if [[ "${SYSTEM_WIDE}" -eq 1 || ( "$(id -u)" -eq 0 ) ]]; then
+if [[ "${SYSTEM_WIDE}" -eq 1 || "$(id -u)" -eq 0 ]]; then
   UNIT_PATH="/etc/systemd/system/actflow.service"
   SYSTEMCTL_ARGS=()
+  SYSTEMCTL_CMD="systemctl"
+  JOURNALCTL_CMD="journalctl -u actflow.service -n 50 --no-pager"
 else
   UNIT_PATH="${HOME}/.config/systemd/user/actflow.service"
   SYSTEMCTL_ARGS=(--user)
+  SYSTEMCTL_CMD="systemctl --user"
+  JOURNALCTL_CMD="journalctl --user -u actflow.service -n 50 --no-pager"
 fi
 
 if [[ "${UNINSTALL}" -eq 1 ]]; then
@@ -127,6 +138,9 @@ if [[ "${UNINSTALL}" -eq 1 ]]; then
     systemctl "${SYSTEMCTL_ARGS[@]}" disable actflow.service 2>/dev/null || true
     rm -f "${UNIT_PATH}"
     systemctl "${SYSTEMCTL_ARGS[@]}" daemon-reload 2>/dev/null || true
+    log "Stopped and removed systemd unit: ${UNIT_PATH}"
+  elif [[ -f "${UNIT_PATH}" ]]; then
+    rm -f "${UNIT_PATH}"
     log "Removed systemd unit: ${UNIT_PATH}"
   fi
   if [[ -f "${BIN_PATH}" ]]; then
@@ -286,91 +300,100 @@ verify_sha256() {
   log "SHA-256 verified (${actual:0:16}...)"
 }
 
-TAG="$(resolve_release_tag)"
-ARCHIVE_NAME="actflow-${TAG}-${TARGET}.tar.gz"
+toml_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '%s' "$s"
+}
 
-if [[ -n "${INSTALLED_VER}" && "${TAG}" == "v${INSTALLED_VER}" && "${FORCE}" -eq 0 ]]; then
-  log "ActFlow ${TAG} is already installed at ${BIN_PATH}. Use --force to reinstall."
-  exit 0
-fi
+seed_config_files() {
+  local example_src="${1:-}"
+  mkdir -p "${CONFIG_DIR}" "${DATA_DIR}"
 
-if [[ "${DRY_RUN}" -eq 1 ]]; then
-  log "[dry-run] Target tag     : ${TAG}"
-  log "[dry-run] Target triple  : ${TARGET}"
-  log "[dry-run] Install binary : ${BIN_PATH}"
-  log "[dry-run] Config dir     : ${CONFIG_DIR}"
-  log "[dry-run] Data dir       : ${DATA_DIR}"
-  if [[ "${ENABLE_SYSTEMD}" -eq 1 ]]; then
-    log "[dry-run] Systemd unit   : ${UNIT_PATH}"
+  if [[ -n "${example_src}" && -f "${example_src}" ]]; then
+    cp "${example_src}" "${CONFIG_DIR}/takeover.example.toml"
   fi
-  exit 0
-fi
 
-TMP_DIR="$(mktemp -d)"
-cleanup() { rm -rf "${TMP_DIR}"; }
-trap cleanup EXIT
+  if [[ ! -f "${CONFIG_FILE}" ]]; then
+    local escaped_data_dir
+    escaped_data_dir="$(toml_escape "${DATA_DIR}")"
+    cat > "${CONFIG_FILE}" <<EOF
+# ActFlow Service Configuration (generated by install.sh)
+# See ${CONFIG_DIR}/takeover.example.toml for full project/environment examples,
+# or add and manage GitHub repositories directly in the Web Management Console.
 
-ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE_NAME}"
-if [[ -n "${FROM_FILE}" ]]; then
-  [[ -f "${FROM_FILE}" ]] || die "Local archive not found: ${FROM_FILE}"
-  ARCHIVE_PATH="${FROM_FILE}"
-  if [[ -n "${CHECKSUM_FILE}" ]]; then
-    [[ -f "${CHECKSUM_FILE}" ]] || die "Checksum file not found: ${CHECKSUM_FILE}"
-    verify_sha256 "${ARCHIVE_PATH}" "${CHECKSUM_FILE}"
+[global]
+data_dir = "${escaped_data_dir}"
+max_concurrent_jobs = 4
+poll_interval_secs = 20
+stub_bind = "127.0.0.1:0"
+ui_bind = "127.0.0.1:9420"
+public_base_url = "http://127.0.0.1:9420"
+admin_token_env = "ACTFLOW_ADMIN_TOKEN"
+ui_readonly = false
+ui_public_readonly = true
+cache_max_bytes = 21474836480
+action_ref_ttl_secs = 3600
+recovery_policy = "mark_failed"
+
+[github]
+api_base = "https://api.github.com"
+token_env = "ACTFLOW_GITHUB_TOKEN"
+status_context_prefix = "actflow"
+
+[shims]
+native_checkout = true
+
+[runner.labels]
+"ubuntu-latest"  = { backend = "host", profile = "default" }
+"ubuntu-24.04"   = { backend = "docker", image = "catthehacker/ubuntu:act-24.04" }
+"windows-latest" = { backend = "skip", skipped_as_success = true }
+"macos-latest"   = { backend = "skip", skipped_as_success = true }
+
+[runner.host_profiles.default]
+shell = "bash"
+extra_path = ["\$HOME/.cargo/bin", "/usr/local/go/bin"]
+inherit_host_env = false
+allow_env_keys = ["HOME", "USER", "LANG", "LC_ALL", "RUSTUP_HOME", "CARGO_HOME", "GOPATH"]
+EOF
+    log "Created initial service config: ${CONFIG_FILE}"
   else
-    warn "Offline --from-file mode without --checksum-file; skipping SHA-256 check."
+    log "Preserved existing config: ${CONFIG_FILE}"
   fi
-else
-  command -v curl >/dev/null 2>&1 || die "curl is required for online installation."
-  BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
-  log "Downloading ${ARCHIVE_NAME} from ${REPO} (${TAG})..."
-  curl_github "${BASE_URL}/${ARCHIVE_NAME}" "${ARCHIVE_PATH}"
-  log "Downloading SHA256SUMS.txt..."
-  curl_github "${BASE_URL}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt"
-  verify_sha256 "${ARCHIVE_PATH}" "${TMP_DIR}/SHA256SUMS.txt"
-fi
 
-EXTRACT_DIR="${TMP_DIR}/extract"
-mkdir -p "${EXTRACT_DIR}"
-tar -xzf "${ARCHIVE_PATH}" -C "${EXTRACT_DIR}"
-
-NEW_BIN="$(find "${EXTRACT_DIR}" -maxdepth 3 -type f -name actflow | head -n 1)"
-[[ -n "${NEW_BIN}" && -f "${NEW_BIN}" ]] || die "Archive did not contain an 'actflow' executable."
-
-mkdir -p "${INSTALL_DIR}" "${CONFIG_DIR}" "${DATA_DIR}"
-
-# Atomic binary install/upgrade (safe even while a running daemon holds old inode)
-STAGE_BIN="${INSTALL_DIR}/.actflow.new.$$"
-cp "${NEW_BIN}" "${STAGE_BIN}"
-chmod 0755 "${STAGE_BIN}"
-mv -f "${STAGE_BIN}" "${BIN_PATH}"
-
-# Seed configuration without overwriting existing user takeover.toml
-EXAMPLE_TOML="$(find "${EXTRACT_DIR}" -maxdepth 4 -type f -name 'takeover.example.toml' | head -n 1 || true)"
-if [[ -n "${EXAMPLE_TOML}" && -f "${EXAMPLE_TOML}" ]]; then
-  cp "${EXAMPLE_TOML}" "${CONFIG_DIR}/takeover.example.toml"
-  if [[ ! -f "${CONFIG_DIR}/takeover.toml" ]]; then
-    cp "${EXAMPLE_TOML}" "${CONFIG_DIR}/takeover.toml"
-    log "Created initial config: ${CONFIG_DIR}/takeover.toml"
-  else
-    log "Preserved existing config: ${CONFIG_DIR}/takeover.toml (updated takeover.example.toml)"
+  if [[ ! -f "${ENV_FILE}" ]]; then
+    (
+      umask 077
+      cat > "${ENV_FILE}" <<'EOF'
+# ActFlow Service Environment Variables (loaded by systemd EnvironmentFile)
+# Uncomment and set your GitHub PAT (requires repo / statuses:write permissions):
+# ACTFLOW_GITHUB_TOKEN=ghp_replace_with_your_token
+#
+# Optional fixed Web Console admin token (leave unset to auto-generate into 0600 daemon.runtime.json):
+# ACTFLOW_ADMIN_TOKEN=
+EOF
+    )
+    chmod 0600 "${ENV_FILE}" 2>/dev/null || true
+    log "Created service env template (0600): ${ENV_FILE}"
   fi
-fi
+}
 
-INSTALLED_NEW="$("${BIN_PATH}" --version 2>/dev/null || true)"
-if [[ -n "${INSTALLED_VER}" ]]; then
-  log "Upgraded ActFlow: v${INSTALLED_VER} -> ${INSTALLED_NEW} (${BIN_PATH})"
-else
-  log "Installed ActFlow: ${INSTALLED_NEW} (${BIN_PATH})"
-fi
-
-# Optional systemd service setup / seamless restart on upgrade
-if [[ "${ENABLE_SYSTEMD}" -eq 1 ]]; then
+deploy_systemd_service() {
+  local binary_updated="$1"
   if ! command -v systemctl >/dev/null 2>&1; then
-    warn "systemctl not found; skipping systemd service setup."
-  else
-    mkdir -p "$(dirname "${UNIT_PATH}")"
-    cat > "${UNIT_PATH}" <<EOF
+    warn "systemctl not found; skipped automatic systemd service setup. Start manually with: ${BIN_PATH} daemon --config ${CONFIG_FILE}"
+    return 0
+  fi
+
+  local wanted_by="default.target"
+  if [[ "${SYSTEM_WIDE}" -eq 1 || "$(id -u)" -eq 0 ]]; then
+    wanted_by="multi-user.target"
+  fi
+
+  local unit_tmp
+  unit_tmp="$(mktemp)"
+  cat > "${unit_tmp}" <<EOF
 [Unit]
 Description=ActFlow Zero-Intrusion GitHub Actions Failover Runner
 After=network-online.target docker.service
@@ -379,33 +402,154 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=${DATA_DIR}
-ExecStart=${BIN_PATH} daemon --config ${CONFIG_DIR}/takeover.toml
+ExecStart=${BIN_PATH} daemon --config ${CONFIG_FILE}
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGTERM
 TimeoutStopSec=35
-EnvironmentFile=-${CONFIG_DIR}/actflow.env
+EnvironmentFile=-${ENV_FILE}
 
 [Install]
-WantedBy=$( [[ "${SYSTEM_WIDE}" -eq 1 || "$(id -u)" -eq 0 ]] && echo "multi-user.target" || echo "default.target" )
+WantedBy=${wanted_by}
 EOF
+
+  local unit_changed=0
+  mkdir -p "$(dirname "${UNIT_PATH}")"
+  if [[ ! -f "${UNIT_PATH}" ]] || ! cmp -s "${unit_tmp}" "${UNIT_PATH}"; then
+    mv -f "${unit_tmp}" "${UNIT_PATH}"
+    unit_changed=1
     log "Wrote systemd unit: ${UNIT_PATH}"
-    if systemctl "${SYSTEMCTL_ARGS[@]}" daemon-reload 2>/dev/null; then
-      if systemctl "${SYSTEMCTL_ARGS[@]}" is-active --quiet actflow.service 2>/dev/null; then
-        log "Restarting active actflow.service to apply upgrade..."
-        systemctl "${SYSTEMCTL_ARGS[@]}" restart actflow.service
-      else
-        log "Service installed. Enable and start with:"
-        if [[ ${#SYSTEMCTL_ARGS[@]} -gt 0 ]]; then
-          log "  systemctl ${SYSTEMCTL_ARGS[*]} enable --now actflow.service"
-        else
-          log "  systemctl enable --now actflow.service"
-        fi
-      fi
+  else
+    rm -f "${unit_tmp}"
+    log "Systemd unit already up to date: ${UNIT_PATH}"
+  fi
+
+  if ! systemctl "${SYSTEMCTL_ARGS[@]}" daemon-reload 2>/dev/null; then
+    warn "systemd session bus unavailable; unit written to ${UNIT_PATH}."
+    warn "Enable & start once systemd is active: ${SYSTEMCTL_CMD} enable --now actflow.service"
+    return 0
+  fi
+
+  if systemctl "${SYSTEMCTL_ARGS[@]}" is-active --quiet actflow.service 2>/dev/null; then
+    systemctl "${SYSTEMCTL_ARGS[@]}" enable actflow.service >/dev/null 2>&1 || true
+    if [[ "${binary_updated}" -eq 1 || "${unit_changed}" -eq 1 ]]; then
+      log "Restarting active actflow.service to apply update..."
+      systemctl "${SYSTEMCTL_ARGS[@]}" restart actflow.service
     else
-      warn "systemd session bus unavailable; unit written to ${UNIT_PATH} for manual activation."
+      log "Service actflow.service is already active and up to date."
+    fi
+  else
+    log "Enabling and starting actflow.service..."
+    systemctl "${SYSTEMCTL_ARGS[@]}" enable --now actflow.service
+  fi
+
+  # Brief readiness probe
+  local ready=0
+  for _ in 1 2 3 4 5 6; do
+    if systemctl "${SYSTEMCTL_ARGS[@]}" is-active --quiet actflow.service 2>/dev/null; then
+      ready=1
+      break
+    fi
+    sleep 0.5
+  done
+
+  if [[ "${ready}" -eq 1 ]]; then
+    log "Service actflow.service is active (running)."
+    "${BIN_PATH}" status --show-url --config "${CONFIG_FILE}" 2>/dev/null | while IFS= read -r line; do
+      log "  ${line}"
+    done || true
+  else
+    warn "actflow.service did not report active state immediately. Inspect logs with: ${JOURNALCTL_CMD}"
+  fi
+
+  if [[ ${#SYSTEMCTL_ARGS[@]} -gt 0 ]] && command -v loginctl >/dev/null 2>&1; then
+    local linger
+    linger="$(loginctl show-user "${USER:-$(id -un)}" -p Linger --value 2>/dev/null || true)"
+    if [[ "${linger}" == "no" ]]; then
+      log "Tip: to keep user service running after SSH logout, run: sudo loginctl enable-linger ${USER:-$(id -un)}"
     fi
   fi
+}
+
+TAG="$(resolve_release_tag)"
+ARCHIVE_NAME="actflow-${TAG}-${TARGET}.tar.gz"
+
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+  log "[dry-run] Target tag     : ${TAG}"
+  log "[dry-run] Target triple  : ${TARGET}"
+  log "[dry-run] Install binary : ${BIN_PATH}"
+  log "[dry-run] Config file    : ${CONFIG_FILE}"
+  log "[dry-run] Env file       : ${ENV_FILE}"
+  log "[dry-run] Data dir       : ${DATA_DIR}"
+  if [[ "${ENABLE_SERVICE}" -eq 1 ]]; then
+    log "[dry-run] Systemd unit   : ${UNIT_PATH} (auto enable & start)"
+  else
+    log "[dry-run] Systemd unit   : skipped (--no-service)"
+  fi
+  exit 0
+fi
+
+BINARY_UPDATED=0
+EXAMPLE_TOML=""
+TMP_DIR="$(mktemp -d)"
+cleanup() { rm -rf "${TMP_DIR}"; }
+trap cleanup EXIT
+
+if [[ -n "${INSTALLED_VER}" && "${TAG}" == "v${INSTALLED_VER}" && "${FORCE}" -eq 0 ]]; then
+  log "ActFlow ${TAG} is already installed at ${BIN_PATH}; skipping binary download (use --force to reinstall)."
+else
+  ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE_NAME}"
+  if [[ -n "${FROM_FILE}" ]]; then
+    [[ -f "${FROM_FILE}" ]] || die "Local archive not found: ${FROM_FILE}"
+    ARCHIVE_PATH="${FROM_FILE}"
+    if [[ -n "${CHECKSUM_FILE}" ]]; then
+      [[ -f "${CHECKSUM_FILE}" ]] || die "Checksum file not found: ${CHECKSUM_FILE}"
+      verify_sha256 "${ARCHIVE_PATH}" "${CHECKSUM_FILE}"
+    else
+      warn "Offline --from-file mode without --checksum-file; skipping SHA-256 check."
+    fi
+  else
+    command -v curl >/dev/null 2>&1 || die "curl is required for online installation."
+    BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+    log "Downloading ${ARCHIVE_NAME} from ${REPO} (${TAG})..."
+    curl_github "${BASE_URL}/${ARCHIVE_NAME}" "${ARCHIVE_PATH}"
+    log "Downloading SHA256SUMS.txt..."
+    curl_github "${BASE_URL}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt"
+    verify_sha256 "${ARCHIVE_PATH}" "${TMP_DIR}/SHA256SUMS.txt"
+  fi
+
+  EXTRACT_DIR="${TMP_DIR}/extract"
+  mkdir -p "${EXTRACT_DIR}"
+  tar -xzf "${ARCHIVE_PATH}" -C "${EXTRACT_DIR}"
+
+  NEW_BIN="$(find "${EXTRACT_DIR}" -maxdepth 3 -type f -name actflow | head -n 1)"
+  [[ -n "${NEW_BIN}" && -f "${NEW_BIN}" ]] || die "Archive did not contain an 'actflow' executable."
+
+  mkdir -p "${INSTALL_DIR}"
+
+  # Atomic binary install/upgrade (safe even while a running daemon holds old inode)
+  STAGE_BIN="${INSTALL_DIR}/.actflow.new.$$"
+  cp "${NEW_BIN}" "${STAGE_BIN}"
+  chmod 0755 "${STAGE_BIN}"
+  mv -f "${STAGE_BIN}" "${BIN_PATH}"
+  BINARY_UPDATED=1
+
+  EXAMPLE_TOML="$(find "${EXTRACT_DIR}" -maxdepth 4 -type f -name 'takeover.example.toml' | head -n 1 || true)"
+
+  INSTALLED_NEW="$("${BIN_PATH}" --version 2>/dev/null || true)"
+  if [[ -n "${INSTALLED_VER}" ]]; then
+    log "Upgraded ActFlow: v${INSTALLED_VER} -> ${INSTALLED_NEW} (${BIN_PATH})"
+  else
+    log "Installed ActFlow: ${INSTALLED_NEW} (${BIN_PATH})"
+  fi
+fi
+
+seed_config_files "${EXAMPLE_TOML}"
+
+if [[ "${ENABLE_SERVICE}" -eq 1 ]]; then
+  deploy_systemd_service "${BINARY_UPDATED}"
+else
+  log "Skipped systemd service setup (--no-service)."
 fi
 
 # PATH hint if install dir is not in current PATH
@@ -415,6 +559,12 @@ case ":${PATH}:" in
 esac
 
 log "Next steps:"
-log "  1. Edit ${CONFIG_DIR}/takeover.toml and set ACTFLOW_GITHUB_TOKEN"
-log "  2. Verify environment: ${BIN_PATH} doctor --config ${CONFIG_DIR}/takeover.toml"
-log "  3. Start daemon:       ${BIN_PATH} daemon --config ${CONFIG_DIR}/takeover.toml"
+if [[ "${ENABLE_SERVICE}" -eq 1 ]]; then
+  log "  1. Configure ACTFLOW_GITHUB_TOKEN in ${ENV_FILE} and restart: ${SYSTEMCTL_CMD} restart actflow.service"
+  log "  2. Check health & Web UI URL: ${BIN_PATH} status --config ${CONFIG_FILE}"
+  log "  3. View service logs:         ${JOURNALCTL_CMD}"
+else
+  log "  1. Edit ${CONFIG_FILE} and export ACTFLOW_GITHUB_TOKEN"
+  log "  2. Verify environment: ${BIN_PATH} doctor --config ${CONFIG_FILE}"
+  log "  3. Start daemon:       ${BIN_PATH} daemon --config ${CONFIG_FILE}"
+fi

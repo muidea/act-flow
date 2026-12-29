@@ -413,18 +413,32 @@ pub fn is_valid_env_ident(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Expand leading `~` and `$HOME` in configured filesystem paths.
+/// Expand leading `~`, `$HOME`, `%USERPROFILE%`, `%LOCALAPPDATA%`, `%APPDATA%`, and `%ProgramData%` in paths.
 pub fn expand_env_path(raw: &str) -> PathBuf {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
-    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+    let mut expanded = if let Some(rest) = raw.strip_prefix("~/") {
         format!("{home}/{rest}")
     } else if raw == "~" {
-        home
+        home.clone()
     } else {
         raw.replace("$HOME", &home).replace("%USERPROFILE%", &home)
     };
+    for (token, env_key) in [
+        ("$XDG_DATA_HOME", "XDG_DATA_HOME"),
+        ("$XDG_CONFIG_HOME", "XDG_CONFIG_HOME"),
+        ("%LOCALAPPDATA%", "LOCALAPPDATA"),
+        ("%APPDATA%", "APPDATA"),
+        ("%ProgramData%", "ProgramData"),
+    ] {
+        if expanded.contains(token)
+            && let Ok(val) = std::env::var(env_key)
+            && !val.trim().is_empty()
+        {
+            expanded = expanded.replace(token, &val);
+        }
+    }
     PathBuf::from(expanded)
 }
 
@@ -464,5 +478,12 @@ CARGO_TOKEN = "env:LOCAL_CARGO_TOKEN"
         secrets.insert("TOKEN".to_string(), "ghp_plaintext_12345".to_string());
         let err = validate_secret_refs(&secrets).unwrap_err();
         assert!(err.to_string().contains("env:HOST_ENV_NAME"));
+    }
+
+    #[test]
+    fn expands_home_and_xdg_env_paths() {
+        let p = expand_env_path("~/actflow-data");
+        assert!(p.to_string_lossy().ends_with("actflow-data"));
+        assert!(!p.to_string_lossy().starts_with('~'));
     }
 }
