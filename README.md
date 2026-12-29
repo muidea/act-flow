@@ -8,7 +8,7 @@ Zero-intrusion lightweight GitHub Actions failover runner built in pure Rust on 
 - `crates/actflow-workflow`: Pure deterministic GitHub Actions YAML IR (including Reusable Workflows `workflow_call` with secrets isolation/mapping and Job-level `services:`), ordered glob/negation trigger filters, Matrix expander & `needs` reducer, DAG topological validator, `${{ ... }}` expression evaluator (with `hashFiles`), Workflow Commands, and cross-chunk sliding-window `SecretMasker`.
 - `crates/actflow-mods`: 5 `modorch` Initiators (`ci.store`, `ci.git`, `ci.sandbox`, `ci.github`, `ci.runtime_http`) + 4 Modules (`ci.coordinator`, `ci.worker`, `ci.reporter`, `ci.poller`), including HS256 JWT Cache V2/V1 + Artifact V4 stub, multi-container Docker service networking, Environments manual approval gates, and embedded Web Management Console.
 - `frontend/`: Zero-build vanilla ES-module Web Management Console (`zero-inline CSP`, fixed-size modals, strictly read-only context drawer, Environments approval console, dual responsive breakpoints).
-- `bins/actflow`: Single-binary CLI host (`daemon`, `run --local`, `run --repo`, `status`, `logs`, `approve`, `reject`, `cache prune`, `doctor`) with automatic `takeover.toml` discovery (`--config` -> `ACTFLOW_CONFIG` -> `./takeover.toml` -> user config dir -> system config dir).
+- `bins/actflow`: Single-binary CLI host (`daemon`, `service run` for native Windows SCM, `run --local`, `run --repo`, `status`, `logs`, `approve`, `reject`, `cache prune`, `doctor`) with `--env-file` loading and automatic `takeover.toml` discovery (`--config` -> `ACTFLOW_CONFIG` -> `./takeover.toml` -> user config dir -> system config dir).
 
 ## One-Click Install, Auto-Service Deployment & Upgrade
 
@@ -53,42 +53,42 @@ actflow status --show-url
 
 > Set `GITHUB_TOKEN` in the environment when downloading from a private repository or to avoid unauthenticated GitHub API rate limits. By default `latest` prefers stable releases and automatically falls back to the newest pre-release if no stable release exists yet; pass `--prerelease` to explicitly opt into pre-releases, `--force` to reinstall, or `--dry-run` to preview actions.
 
-### Windows (`scripts/install.ps1` — auto Scheduled Task background service)
+### Windows (`scripts/install.ps1` — auto native Windows Service)
 
 ```powershell
-# Install or upgrade to the latest release and auto-register/start background service (current user AtLogOn, no UAC needed)
+# Run in Administrator PowerShell: install/upgrade latest release & auto-register/start native Windows Service (SCM)
 irm https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.ps1 | iex
 
-# System-wide install & boot service as NT AUTHORITY\SYSTEM (run in elevated Administrator PowerShell)
-.\scripts\install.ps1 -System
+# Pin a specific version with Manual startup type
+.\scripts\install.ps1 -Version v0.1.0-rc.1 -StartupType Manual
 
-# Pin a specific version
-.\scripts\install.ps1 -Version v0.1.0-rc.1
-
-# Binary-only install (skip background service registration)
+# Non-admin binary-only install (skip Windows Service registration; uses %LOCALAPPDATA%\ActFlow & %APPDATA%\ActFlow)
 .\scripts\install.ps1 -NoService
 
 # Offline / air-gapped install or upgrade from a downloaded release zip
 .\scripts\install.ps1 -FromFile .\actflow-v0.1.0-rc.1-x86_64-pc-windows-msvc.zip -ChecksumFile .\SHA256SUMS.txt
 
-# Uninstall background service, binary, and PATH entry (preserves %APPDATA%\ActFlow and data directory)
+# Uninstall Windows Service, binary, and Machine PATH entry (preserves C:\ProgramData\ActFlow and data directory)
 .\scripts\install.ps1 -Uninstall
 ```
+
+Default paths for Windows Service mode: `C:\Program Files\ActFlow\bin\actflow.exe`, `C:\ProgramData\ActFlow\takeover.toml`, `C:\ProgramData\ActFlow\actflow.env`, and `C:\ProgramData\ActFlow\data\logs\service.log`.
 
 Service management after installation:
 
 ```powershell
-# Configure ACTFLOW_GITHUB_TOKEN in %APPDATA%\ActFlow\actflow.env (or %ProgramData%\ActFlow\actflow.env with -System), then restart:
-Stop-ScheduledTask -TaskName ActFlow
-Start-ScheduledTask -TaskName ActFlow
-Get-ScheduledTask -TaskName ActFlow
+# Configure ACTFLOW_GITHUB_TOKEN in C:\ProgramData\ActFlow\actflow.env, then restart:
+Restart-Service -Name ActFlow
+Get-Service -Name ActFlow
+Stop-Service -Name ActFlow
+Get-Content C:\ProgramData\ActFlow\data\logs\service.log -Tail 50
 
 # CLI auto-discovers %APPDATA%\ActFlow\takeover.toml or %ProgramData%\ActFlow\takeover.toml:
 actflow status
 actflow status --show-url
 ```
 
-> Set `$env:GITHUB_TOKEN` when downloading from a private repository. By default `latest` prefers stable releases and falls back to the newest pre-release when no stable release exists yet; pass `-Prerelease` to opt into pre-releases, `-Force` to reinstall, `-NoPathUpdate` to skip modifying `PATH`, or `-DryRun` to preview actions.
+> Set `$env:GITHUB_TOKEN` when downloading from a private repository. By default `latest` prefers stable releases and falls back to the newest pre-release when no stable release exists yet; pass `-Prerelease` to opt into pre-releases, `-Force` to reinstall, `-NoPathUpdate` to skip modifying `PATH`, or `-DryRun` to preview actions. Existing legacy Scheduled Task installations are automatically migrated and removed during service installation or uninstall.
 
 ## Build & Run from Source
 

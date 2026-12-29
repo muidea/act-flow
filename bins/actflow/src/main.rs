@@ -2,9 +2,13 @@
 //! OS signals, `ComponentSelection`, `daemon.runtime.json`, and checked graceful shutdown.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+#[cfg(windows)]
+mod win_service;
 
 use actflow_mods::git::GitPoolService;
 use actflow_mods::store::{StateStoreService, now_ms};
@@ -38,11 +42,19 @@ enum Commands {
         /// Path to `takeover.toml` (auto-discovers `./takeover.toml`, user config dir, or `/etc/actflow/takeover.toml` when omitted).
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Optional `actflow.env` file with `KEY=VALUE` lines loaded before startup.
+        #[arg(long)]
+        env_file: Option<PathBuf>,
         #[arg(long)]
         trigger_head_on_init: bool,
         /// Optional local `frontend/` directory for hot-reading Web UI assets during development.
         #[arg(long)]
         ui_dev_dir: Option<PathBuf>,
+    },
+    /// Manage OS service execution (Windows Service Control Manager).
+    Service {
+        #[command(subcommand)]
+        action: ServiceSubcommand,
     },
     /// Execute a single local or targeted remote workflow run and exit.
     Run(RunArgs),
@@ -128,6 +140,24 @@ struct RunArgs {
 }
 
 #[derive(Subcommand)]
+enum ServiceSubcommand {
+    /// Run ActFlow under the Windows Service Control Manager (SCM).
+    Run {
+        /// Path to `takeover.toml` (auto-discovers when omitted).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Optional `actflow.env` file with `KEY=VALUE` lines loaded before startup.
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+        /// Registered Windows Service name.
+        #[arg(long, default_value = "ActFlow")]
+        service_name: String,
+        #[arg(long)]
+        trigger_head_on_init: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum CacheSubcommand {
     Prune {
         #[arg(long)]
@@ -139,11 +169,72 @@ enum CacheSubcommand {
     },
 }
 
-#[tokio::main]
-async fn main() {
-    init_tracing();
+fn main() {
     let cli = Cli::parse();
-    let exit_code = match dispatch(cli).await {
+
+    // Load optional env_file on the single main thread before creating Tokio or SCM threads.
+    let env_file = match &cli.command {
+        Commands::Daemon { env_file, .. } => env_file.as_deref(),
+        Commands::Service {
+            action: ServiceSubcommand::Run { env_file, .. },
+        } => env_file.as_deref(),
+        _ => None,
+    };
+    if let Some(path) = env_file
+        && let Err(err) = load_env_file(path)
+    {
+        eprintln!("actflow error: {err}");
+        std::process::exit(1);
+    }
+
+    if let Commands::Service {
+        action:
+            ServiceSubcommand::Run {
+                config,
+                service_name,
+                trigger_head_on_init,
+                ..
+            },
+    } = cli.command
+    {
+        let exit_code = {
+            #[cfg(windows)]
+            {
+                match win_service::run_windows_service(service_name, config, trigger_head_on_init) {
+                    Ok(code) => code,
+                    Err(err) => {
+                        eprintln!("actflow error: {err}");
+                        1
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (config, service_name, trigger_head_on_init);
+                eprintln!(
+                    "actflow error: `actflow service run` is only supported on Windows (use systemd with `actflow daemon` on Linux)"
+                );
+                1
+            }
+        };
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        return;
+    }
+
+    init_tracing(None);
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("actflow error: failed to initialize Tokio runtime: {err}");
+            std::process::exit(1);
+        }
+    };
+    let exit_code = match rt.block_on(dispatch(cli)) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("actflow error: {err}");
@@ -155,13 +246,104 @@ async fn main() {
     }
 }
 
-fn init_tracing() {
+struct SharedFileWriter(Arc<Mutex<std::fs::File>>);
+
+impl Write for SharedFileWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.flush()
+    }
+}
+
+pub(crate) fn init_tracing(log_file: Option<&Path>) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt()
+    if let Some(path) = log_file {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            Ok(file) => {
+                let shared = Arc::new(Mutex::new(file));
+                let _ = tracing_subscriber::fmt()
+                    .with_env_filter(filter)
+                    .with_target(false)
+                    .with_ansi(false)
+                    .with_writer(move || SharedFileWriter(shared.clone()))
+                    .try_init();
+                return;
+            }
+            Err(err) => {
+                eprintln!(
+                    "warning: failed to open service log {}: {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+    let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
-        .init();
+        .try_init();
+}
+
+fn parse_env_line(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let body = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+    let (raw_key, raw_val) = body.split_once('=')?;
+    let key = raw_key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let val_trimmed = raw_val.trim();
+    let value = if val_trimmed.len() >= 2
+        && ((val_trimmed.starts_with('"') && val_trimmed.ends_with('"'))
+            || (val_trimmed.starts_with('\'') && val_trimmed.ends_with('\'')))
+    {
+        &val_trimmed[1..val_trimmed.len() - 1]
+    } else {
+        val_trimmed
+    };
+    Some((key.to_string(), value.to_string()))
+}
+
+fn load_env_file(path: &Path) -> Result<usize, String> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => {
+            return Err(format!("failed to read env file {}: {err}", path.display()));
+        }
+    };
+    let mut loaded = 0usize;
+    for line in content.lines() {
+        if let Some((key, value)) = parse_env_line(line) {
+            // SAFETY: called on the single main thread before creating the Tokio runtime or SCM threads.
+            unsafe {
+                std::env::set_var(&key, &value);
+            }
+            loaded += 1;
+        }
+    }
+    Ok(loaded)
 }
 
 fn default_config_candidates() -> Vec<PathBuf> {
@@ -275,7 +457,9 @@ async fn dispatch(cli: Cli) -> Result<i32, String> {
             config,
             trigger_head_on_init,
             ui_dev_dir,
+            ..
         } => cmd_daemon(config.as_deref(), trigger_head_on_init, ui_dev_dir).await,
+        Commands::Service { .. } => unreachable!("handled before Tokio runtime initialization"),
         Commands::Run(args) => cmd_run(args).await,
         Commands::Status {
             config,
@@ -309,11 +493,9 @@ async fn dispatch(cli: Cli) -> Result<i32, String> {
     }
 }
 
-async fn cmd_daemon(
+pub(crate) fn load_daemon_config(
     config_path: Option<&Path>,
-    trigger_head_on_init: bool,
-    ui_dev_dir: Option<PathBuf>,
-) -> Result<i32, String> {
+) -> Result<(PathBuf, Arc<TakeoverConfig>), String> {
     let resolved_path = discover_config_path(config_path)?.ok_or_else(|| {
         let searched = default_config_candidates()
             .iter()
@@ -323,6 +505,36 @@ async fn cmd_daemon(
         format!("no takeover.toml found (searched: {searched}); pass --config <path>")
     })?;
     let cfg = Arc::new(TakeoverConfig::load_from_path(&resolved_path).map_err(|e| e.to_string())?);
+    Ok((resolved_path, cfg))
+}
+
+async fn cmd_daemon(
+    config_path: Option<&Path>,
+    trigger_head_on_init: bool,
+    ui_dev_dir: Option<PathBuf>,
+) -> Result<i32, String> {
+    let (_resolved_path, cfg) = load_daemon_config(config_path)?;
+    run_daemon_with_shutdown(
+        cfg,
+        trigger_head_on_init,
+        ui_dev_dir,
+        || {},
+        wait_shutdown_signal(),
+    )
+    .await
+}
+
+pub(crate) async fn run_daemon_with_shutdown<F, Fut>(
+    cfg: Arc<TakeoverConfig>,
+    trigger_head_on_init: bool,
+    ui_dev_dir: Option<PathBuf>,
+    on_ready: F,
+    shutdown_future: Fut,
+) -> Result<i32, String>
+where
+    F: FnOnce(),
+    Fut: std::future::Future<Output = ()>,
+{
     let admin_token = resolve_admin_token(&cfg);
     let host = HostHandles::new(admin_token.clone(), true).with_ui_dev_dir(ui_dev_dir);
     let mode = AssemblyMode::Daemon {
@@ -359,8 +571,9 @@ async fn cmd_daemon(
         runtime_file = %rt_path.display(),
         "actflow daemon Ready (press Ctrl+C to shut down gracefully)"
     );
+    on_ready();
 
-    wait_shutdown_signal().await;
+    shutdown_future.await;
     tracing::info!("shutdown signal received; draining in-flight jobs");
 
     // Clear ApplicationHandle before checked shutdown & remove discovery file
@@ -935,5 +1148,35 @@ async fn wait_shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_env_line_handles_comments_quotes_export_and_equals() {
+        assert_eq!(parse_env_line(""), None);
+        assert_eq!(parse_env_line("   # comment"), None);
+        assert_eq!(
+            parse_env_line("ACTFLOW_GITHUB_TOKEN=ghp_abc"),
+            Some(("ACTFLOW_GITHUB_TOKEN".to_string(), "ghp_abc".to_string()))
+        );
+        assert_eq!(
+            parse_env_line("export TOKEN=\"a=b=c\""),
+            Some(("TOKEN".to_string(), "a=b=c".to_string()))
+        );
+        assert_eq!(
+            parse_env_line("  SINGLE = 'hello world'  "),
+            Some(("SINGLE".to_string(), "hello world".to_string()))
+        );
+        assert_eq!(parse_env_line("=novalue"), None);
+    }
+
+    #[test]
+    fn load_env_file_ignores_missing_file() {
+        let missing = std::env::temp_dir().join("actflow-nonexistent-env-file-test.env");
+        assert_eq!(load_env_file(&missing).unwrap(), 0);
     }
 }

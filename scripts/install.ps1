@@ -1,23 +1,23 @@
 <#
 .SYNOPSIS
-  ActFlow Windows One-Click Installer, Upgrader & Automatic Background Service Deployment
+  ActFlow Windows One-Click Installer, Upgrader & Native Windows Service Deployment
 
 .DESCRIPTION
   Downloads a GitHub Release archive (x86_64-pc-windows-msvc) or installs from a local .zip archive,
   verifies SHA-256 integrity, installs/upgrades actflow.exe without overwriting existing takeover.toml
   or actflow.env, adds the install directory to PATH, and automatically registers & starts ActFlow
-  as a background Windows Scheduled Task service (user AtLogOn by default, or SYSTEM AtStartup with -System).
+  as a native Windows Service (SCM) with automatic crash recovery.
 
 .EXAMPLE
-  # One-liner (latest release + auto background service):
+  # One-liner in Administrator PowerShell (latest release + native Windows Service):
   irm https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.ps1 | iex
 
 .EXAMPLE
-  # Install specific version system-wide (run as Administrator):
-  .\scripts\install.ps1 -Version v0.1.0-rc.1 -System
+  # Install specific version as Manual-start Windows Service:
+  .\scripts\install.ps1 -Version v0.1.0-rc.1 -StartupType Manual
 
 .EXAMPLE
-  # Binary-only install without registering background service:
+  # Non-admin binary-only install (skip Windows Service registration):
   .\scripts\install.ps1 -NoService
 
 .EXAMPLE
@@ -31,10 +31,11 @@ param(
     [string]$InstallDir = "",
     [string]$ConfigDir = "",
     [string]$DataDir = "",
-    [string]$TaskName = "ActFlow",
+    [string]$ServiceName = "ActFlow",
+    [ValidateSet("Automatic", "Manual")]
+    [string]$StartupType = "Automatic",
     [string]$FromFile = "",
     [string]$ChecksumFile = "",
-    [switch]$System,
     [switch]$NoService,
     [switch]$NoPathUpdate,
     [switch]$StopRunning,
@@ -65,43 +66,87 @@ function Test-IsAdministrator {
     }
 }
 
-if ($System -and (-not (Test-IsAdministrator))) {
-    throw "-System requires an elevated Administrator PowerShell session."
+$IsAdmin = Test-IsAdministrator
+if ((-not $NoService) -and (-not $DryRun) -and (-not $Uninstall) -and (-not $IsAdmin)) {
+    throw "Installing/updating the native Windows Service '$ServiceName' requires an elevated Administrator PowerShell session. Right-click PowerShell -> 'Run as administrator', or pass -NoService for a user-level binary-only install."
 }
 
 if (-not $InstallDir) {
-    $InstallDir = if ($System) { Join-Path $env:ProgramFiles "ActFlow\bin" } else { Join-Path $env:LOCALAPPDATA "ActFlow\bin" }
+    $InstallDir = if ($NoService) { Join-Path $env:LOCALAPPDATA "ActFlow\bin" } else { Join-Path $env:ProgramFiles "ActFlow\bin" }
 }
 if (-not $ConfigDir) {
-    $ConfigDir = if ($System) { Join-Path $env:ProgramData "ActFlow" } else { Join-Path $env:APPDATA "ActFlow" }
+    $ConfigDir = if ($NoService) { Join-Path $env:APPDATA "ActFlow" } else { Join-Path $env:ProgramData "ActFlow" }
 }
 if (-not $DataDir) {
-    $DataDir = if ($System) { Join-Path $env:ProgramData "ActFlow\data" } else { Join-Path $env:LOCALAPPDATA "ActFlow\data" }
+    $DataDir = if ($NoService) { Join-Path $env:LOCALAPPDATA "ActFlow\data" } else { Join-Path $env:ProgramData "ActFlow\data" }
 }
 
 $Target = "x86_64-pc-windows-msvc"
 $BinPath = Join-Path $InstallDir "actflow.exe"
 $ConfigFile = Join-Path $ConfigDir "takeover.toml"
 $EnvFile = Join-Path $ConfigDir "actflow.env"
-$RunnerScript = Join-Path $ConfigDir "run-actflow-service.ps1"
-$PathScope = if ($System) { "Machine" } else { "User" }
+$LegacyRunnerScript = Join-Path $ConfigDir "run-actflow-service.ps1"
+$LogFile = Join-Path $DataDir "logs\service.log"
+$PathScope = if ((-not $NoService) -or ($env:ProgramFiles -and $InstallDir.StartsWith($env:ProgramFiles, [StringComparison]::OrdinalIgnoreCase))) { "Machine" } else { "User" }
 
 if ([Environment]::Is64BitOperatingSystem -eq $false) {
     throw "Unsupported Windows architecture. Official Windows release target: $Target (64-bit)."
 }
 
-function Stop-ActFlowServiceIfRunning([bool]$ForceKill) {
-    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    if ($task) {
-        if ($task.State -eq "Running") {
-            Write-Info "Stopping scheduled task '$TaskName'..."
-            Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-            Start-Sleep -Milliseconds 800
+function Stop-LegacyScheduledTaskIfPresent([bool]$RemoveTask) {
+    if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) {
+        return
+    }
+    $task = Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
+    if (-not $task) {
+        return
+    }
+    if ($task.State -eq "Running") {
+        Write-Info "Stopping legacy Scheduled Task '$ServiceName'..."
+        Stop-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 800
+    }
+    if ($RemoveTask) {
+        Unregister-ScheduledTask -TaskName $ServiceName -Confirm:$false -ErrorAction SilentlyContinue
+        Write-Info "Removed legacy Scheduled Task: $ServiceName"
+    }
+}
+
+function Wait-ServiceStatus([string]$DesiredStatus, [int]$TimeoutSeconds) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+        if (-not $svc) {
+            return ($DesiredStatus -eq "Deleted")
+        }
+        if ([string]$svc.Status -eq $DesiredStatus) {
+            return $true
+        }
+        Start-Sleep -Milliseconds 400
+    }
+    return $false
+}
+
+function Stop-ActFlowWindowsService([bool]$ForceKill, [bool]$RemoveLegacyTask) {
+    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    $managed = $false
+    if ($svc) {
+        $managed = $true
+        if ([string]$svc.Status -ne "Stopped") {
+            Write-Info "Stopping Windows Service '$ServiceName'..."
+            Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+            if (-not (Wait-ServiceStatus -DesiredStatus "Stopped" -TimeoutSeconds 35)) {
+                Write-Warn "Timed out waiting for Windows Service '$ServiceName' to reach Stopped state."
+            }
+            Start-Sleep -Milliseconds 500
         }
     }
+
+    Stop-LegacyScheduledTaskIfPresent -RemoveTask $RemoveLegacyTask
+
     $running = Get-Process -Name "actflow" -ErrorAction SilentlyContinue
     if ($running) {
-        if ($ForceKill -or $task) {
+        if ($ForceKill -or $managed) {
             Write-Info "Stopping running actflow.exe process(es)..."
             $running | Stop-Process -Force -ErrorAction SilentlyContinue
             Start-Sleep -Milliseconds 600
@@ -114,17 +159,24 @@ function Stop-ActFlowServiceIfRunning([bool]$ForceKill) {
 if ($Uninstall) {
     Write-Info "Uninstalling ActFlow..."
     if ($DryRun) {
-        Write-Info "[dry-run] would stop/unregister Scheduled Task '$TaskName', remove $BinPath and $RunnerScript, and remove $InstallDir from $PathScope PATH (preserving $ConfigDir and $DataDir)"
+        Write-Info "[dry-run] would stop/delete Windows Service '$ServiceName', remove $BinPath, and remove $InstallDir from $PathScope PATH (preserving $ConfigDir and $DataDir)"
         return
     }
-    Stop-ActFlowServiceIfRunning -ForceKill ([bool]$StopRunning)
-    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    if ($task) {
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-        Write-Info "Removed Scheduled Task: $TaskName"
+    $existingSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($existingSvc -and (-not $IsAdmin)) {
+        throw "Removing Windows Service '$ServiceName' requires an elevated Administrator PowerShell session."
     }
-    if (Test-Path $RunnerScript) {
-        Remove-Item -Force $RunnerScript
+    Stop-ActFlowWindowsService -ForceKill ([bool]$StopRunning) -RemoveLegacyTask $true
+    if ($existingSvc) {
+        & sc.exe delete $ServiceName | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to delete Windows Service '$ServiceName' (sc.exe exit code: $LASTEXITCODE)."
+        }
+        [void](Wait-ServiceStatus -DesiredStatus "Deleted" -TimeoutSeconds 10)
+        Write-Info "Deleted Windows Service: $ServiceName"
+    }
+    if (Test-Path $LegacyRunnerScript) {
+        Remove-Item -Force $LegacyRunnerScript
     }
     if (Test-Path $BinPath) {
         Remove-Item -Force $BinPath
@@ -221,6 +273,7 @@ function Test-Sha256Match([string]$ArchivePath, [string]$SumsPath) {
 function Initialize-ConfigFiles([string]$ExampleSource) {
     New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
     New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $DataDir "logs") | Out-Null
 
     if ($ExampleSource -and (Test-Path $ExampleSource)) {
         Copy-Item -Force $ExampleSource (Join-Path $ConfigDir "takeover.example.toml")
@@ -275,7 +328,7 @@ allow_env_keys = ["USERPROFILE", "USERNAME", "SystemRoot", "TEMP", "TMP", "CARGO
 
     if (-not (Test-Path $EnvFile)) {
         $envTemplate = @"
-# ActFlow Service Environment Variables (loaded automatically by run-actflow-service.ps1)
+# ActFlow Service Environment Variables (loaded natively by actflow service run --env-file)
 # Uncomment and set your GitHub PAT (requires repo / statuses:write permissions):
 # ACTFLOW_GITHUB_TOKEN=ghp_replace_with_your_token
 #
@@ -287,87 +340,61 @@ allow_env_keys = ["USERPROFILE", "USERNAME", "SystemRoot", "TEMP", "TMP", "CARGO
     }
 }
 
-function Install-ActFlowService([bool]$BinaryUpdated) {
-    $escapedBin = $BinPath.Replace("'", "''")
-    $escapedCfg = $ConfigFile.Replace("'", "''")
-    $escapedEnv = $EnvFile.Replace("'", "''")
-    $escapedData = $DataDir.Replace("'", "''")
-
-    $runnerBody = @"
-# Auto-generated by ActFlow install.ps1; loads actflow.env and launches actflow daemon
-`$ErrorActionPreference = 'Stop'
-`$envFile = '$escapedEnv'
-if (Test-Path `$envFile) {
-    foreach (`$raw in Get-Content -Path `$envFile) {
-        `$line = `$raw.Trim()
-        if (-not `$line -or `$line.StartsWith('#')) { continue }
-        `$idx = `$line.IndexOf('=')
-        if (`$idx -gt 0) {
-            `$key = `$line.Substring(0, `$idx).Trim()
-            `$val = `$line.Substring(`$idx + 1).Trim()
-            if ((`$val.StartsWith('"') -and `$val.EndsWith('"')) -or (`$val.StartsWith("'") -and `$val.EndsWith("'"))) {
-                `$val = `$val.Substring(1, `$val.Length - 2)
-            }
-            if (`$key) { [Environment]::SetEnvironmentVariable(`$key, `$val, 'Process') }
-        }
+function Install-ActFlowWindowsService([bool]$BinaryUpdated) {
+    Stop-LegacyScheduledTaskIfPresent -RemoveTask $true
+    if (Test-Path $LegacyRunnerScript) {
+        Remove-Item -Force $LegacyRunnerScript -ErrorAction SilentlyContinue
     }
-}
-Set-Location -Path '$escapedData'
-& '$escapedBin' daemon --config '$escapedCfg'
-"@
-    Set-Content -Path $RunnerScript -Value $runnerBody -Encoding UTF8
 
-    $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
-    $action = New-ScheduledTaskAction -Execute $psExe `
-        -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$RunnerScript`"" `
-        -WorkingDirectory $DataDir
+    $binCmd = "`"$BinPath`" service run --service-name `"$ServiceName`" --config `"$ConfigFile`" --env-file `"$EnvFile`""
+    $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 
-    $settings = New-ScheduledTaskSettingsSet `
-        -AllowStartIfOnBatteries `
-        -DontStopIfGoingOnBatteries `
-        -StartWhenAvailable `
-        -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
-        -RestartCount 3 `
-        -RestartInterval (New-TimeSpan -Minutes 1) `
-        -MultipleInstances IgnoreNew
-
-    if ($System) {
-        $trigger = New-ScheduledTaskTrigger -AtStartup
-        $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    if (-not $existing) {
+        New-Service `
+            -Name $ServiceName `
+            -BinaryPathName $binCmd `
+            -DisplayName "ActFlow CI Failover Runner" `
+            -Description "ActFlow Zero-Intrusion GitHub Actions Failover Runner" `
+            -StartupType $StartupType | Out-Null
+        Write-Info "Registered Windows Service: $ServiceName (StartupType=$StartupType)"
     } else {
-        $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
-        $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
-    }
-
-    $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    if ($existing) {
-        if ($existing.State -eq "Running" -and $BinaryUpdated) {
-            Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-            Start-Sleep -Milliseconds 600
+        $escapedName = $ServiceName.Replace("'", "''")
+        $cimSvc = Get-CimInstance -ClassName Win32_Service -Filter "Name='$escapedName'"
+        if (-not $cimSvc) {
+            throw "Windows Service '$ServiceName' found via Get-Service but missing in Win32_Service CIM."
         }
-        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description "ActFlow Zero-Intrusion GitHub Actions Failover Runner" -Force | Out-Null
-        Write-Info "Updated Scheduled Task service: $TaskName"
-    } else {
-        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description "ActFlow Zero-Intrusion GitHub Actions Failover Runner" -Force | Out-Null
-        Write-Info "Registered Scheduled Task service: $TaskName"
+        $cimStartMode = if ($StartupType -eq "Automatic") { "Automatic" } else { "Manual" }
+        $res = $cimSvc | Invoke-CimMethod -MethodName Change -Arguments @{
+            PathName  = $binCmd
+            StartMode = $cimStartMode
+        }
+        if ($res.ReturnValue -ne 0) {
+            throw "Failed to update Windows Service '$ServiceName' configuration (Win32_Service.Change ReturnValue=$($res.ReturnValue))."
+        }
+        Write-Info "Updated Windows Service: $ServiceName (StartupType=$StartupType)"
     }
 
-    $taskNow = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    if ($taskNow -and ($taskNow.State -ne "Running" -or $BinaryUpdated)) {
-        Write-Info "Starting background service '$TaskName'..."
-        Start-ScheduledTask -TaskName $TaskName
+    # Configure automatic crash recovery with SCM
+    & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/15000/restart/30000 | Out-Null
+    & sc.exe failureflag $ServiceName 1 | Out-Null
+
+    $svcNow = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($svcNow -and [string]$svcNow.Status -ne "Running") {
+        Write-Info "Starting Windows Service '$ServiceName'..."
+        Start-Service -Name $ServiceName
+    } elseif ($svcNow -and $BinaryUpdated) {
+        Write-Info "Restarting Windows Service '$ServiceName' to apply upgrade..."
+        Restart-Service -Name $ServiceName -Force
     }
 
-    Start-Sleep -Seconds 2
-    $taskCheck = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    if ($taskCheck -and $taskCheck.State -eq "Running") {
-        Write-Info "Background service '$TaskName' is Running."
+    if (Wait-ServiceStatus -DesiredStatus "Running" -TimeoutSeconds 10) {
+        Write-Info "Windows Service '$ServiceName' is Running."
         try {
             & $BinPath status --show-url --config $ConfigFile | ForEach-Object { Write-Info "  $_" }
         } catch { }
+        Write-Info "  Service log: $LogFile"
     } else {
-        Write-Warn "Scheduled Task '$TaskName' is registered but did not enter Running state immediately. Inspect with: Get-ScheduledTaskInfo -TaskName $TaskName"
+        Write-Warn "Windows Service '$ServiceName' did not enter Running state within 10s. Inspect: Get-Service -Name $ServiceName; Get-Content `"$LogFile`" -Tail 50"
     }
 }
 
@@ -392,10 +419,11 @@ if ($DryRun) {
     Write-Info "[dry-run] Config file    : $ConfigFile"
     Write-Info "[dry-run] Env file       : $EnvFile"
     Write-Info "[dry-run] Data dir       : $DataDir"
+    Write-Info "[dry-run] Service log    : $LogFile"
     if (-not $NoService) {
-        Write-Info "[dry-run] Service task   : $TaskName (Scheduled Task, auto-register & start)"
+        Write-Info "[dry-run] Windows Service: $ServiceName (StartupType=$StartupType, auto-register & start via SCM)"
     } else {
-        Write-Info "[dry-run] Service task   : skipped (-NoService)"
+        Write-Info "[dry-run] Windows Service: skipped (-NoService)"
     }
     return
 }
@@ -438,7 +466,7 @@ try {
             throw "Archive did not contain actflow.exe"
         }
 
-        Stop-ActFlowServiceIfRunning -ForceKill ([bool]$StopRunning)
+        Stop-ActFlowWindowsService -ForceKill ([bool]$StopRunning) -RemoveLegacyTask (-not $NoService)
 
         New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
@@ -480,16 +508,16 @@ try {
     }
 
     if (-not $NoService) {
-        Install-ActFlowService -BinaryUpdated $BinaryUpdated
+        Install-ActFlowWindowsService -BinaryUpdated $BinaryUpdated
     } else {
-        Write-Info "Skipped background service setup (-NoService)."
+        Write-Info "Skipped Windows Service setup (-NoService)."
     }
 
     Write-Info "Next steps:"
     if (-not $NoService) {
-        Write-Info "  1. Configure ACTFLOW_GITHUB_TOKEN in $EnvFile, then restart: Stop-ScheduledTask -TaskName $TaskName; Start-ScheduledTask -TaskName $TaskName"
+        Write-Info "  1. Configure ACTFLOW_GITHUB_TOKEN in $EnvFile, then restart: Restart-Service -Name $ServiceName"
         Write-Info "  2. Check health & Web UI URL: $BinPath status --config `"$ConfigFile`""
-        Write-Info "  3. Inspect service status:    Get-ScheduledTask -TaskName $TaskName"
+        Write-Info "  3. Inspect service & logs:    Get-Service -Name $ServiceName ; Get-Content `"$LogFile`" -Tail 50"
     } else {
         Write-Info "  1. Edit $ConfigFile and set `$env:ACTFLOW_GITHUB_TOKEN"
         Write-Info "  2. Verify environment: $BinPath doctor --config `"$ConfigFile`""
