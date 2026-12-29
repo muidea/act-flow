@@ -1356,35 +1356,57 @@ impl CoordinatorLaneHandler {
         override_backend: Option<BackendKind>,
         is_fork_pr: bool,
     ) -> (BackendKind, String) {
-        if is_fork_pr {
-            let docker_img = self
-                .config
-                .runner
-                .labels
-                .values()
-                .find_map(|r| match r {
-                    LabelRoute::Docker { image } => Some(image.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "catthehacker/ubuntu:act-24.04".to_string());
-            return (BackendKind::Docker, docker_img);
-        }
-        if let Some(ov) = override_backend {
-            return match ov {
-                BackendKind::Host => (BackendKind::Host, "default".to_string()),
-                BackendKind::Docker => (
-                    BackendKind::Docker,
-                    "catthehacker/ubuntu:act-24.04".to_string(),
-                ),
-                BackendKind::Skip => (BackendKind::Skip, String::new()),
-            };
-        }
-        match self.config.runner.labels.get(label) {
-            Some(LabelRoute::Host { profile }) => (BackendKind::Host, profile.clone()),
-            Some(LabelRoute::Docker { image }) => (BackendKind::Docker, image.clone()),
-            Some(LabelRoute::Skip { .. }) => (BackendKind::Skip, String::new()),
-            None => (BackendKind::Host, "default".to_string()),
-        }
+        resolve_label_route(&self.config, label, override_backend, is_fork_pr)
+    }
+}
+
+fn resolve_label_route(
+    config: &TakeoverConfig,
+    label: &str,
+    override_backend: Option<BackendKind>,
+    is_fork_pr: bool,
+) -> (BackendKind, String) {
+    if is_fork_pr {
+        let docker_img = config
+            .runner
+            .labels
+            .values()
+            .find_map(|r| match r {
+                LabelRoute::Docker { image } => Some(image.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "catthehacker/ubuntu:act-24.04".to_string());
+        return (BackendKind::Docker, docker_img);
+    }
+    if let Some(ov) = override_backend {
+        return match (ov, config.runner.labels.get(label)) {
+            (BackendKind::Host, Some(LabelRoute::Host { profile })) => {
+                (BackendKind::Host, profile.clone())
+            }
+            (BackendKind::Host, _) => (BackendKind::Host, "default".to_string()),
+            (BackendKind::Docker, Some(LabelRoute::Docker { image })) => {
+                (BackendKind::Docker, image.clone())
+            }
+            (BackendKind::Docker, _) => {
+                let fallback_img = config
+                    .runner
+                    .labels
+                    .values()
+                    .find_map(|r| match r {
+                        LabelRoute::Docker { image } if !image.is_empty() => Some(image.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "catthehacker/ubuntu:act-24.04".to_string());
+                (BackendKind::Docker, fallback_img)
+            }
+            (BackendKind::Skip, _) => (BackendKind::Skip, String::new()),
+        };
+    }
+    match config.runner.labels.get(label) {
+        Some(LabelRoute::Host { profile }) => (BackendKind::Host, profile.clone()),
+        Some(LabelRoute::Docker { image }) => (BackendKind::Docker, image.clone()),
+        Some(LabelRoute::Skip { .. }) => (BackendKind::Skip, String::new()),
+        None => (BackendKind::Host, "default".to_string()),
     }
 }
 
@@ -1435,3 +1457,34 @@ pub fn publish_status_best_effort(ctx: &HandlerContext, msg: StatusReportMsg) {
 
 #[allow(dead_code)]
 fn _dedup_helper(_set: &HashSet<String>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_label_preserves_custom_docker_image_and_host_profile() {
+        let mut cfg = TakeoverConfig::default();
+        cfg.runner.labels.insert(
+            "ubuntu-docker".to_string(),
+            LabelRoute::Docker {
+                image: "alpine:3.22.0".to_string(),
+            },
+        );
+        cfg.runner.labels.insert(
+            "custom-host".to_string(),
+            LabelRoute::Host {
+                profile: "wsl-msvc".to_string(),
+            },
+        );
+
+        assert_eq!(
+            resolve_label_route(&cfg, "ubuntu-docker", Some(BackendKind::Docker), false),
+            (BackendKind::Docker, "alpine:3.22.0".to_string())
+        );
+        assert_eq!(
+            resolve_label_route(&cfg, "custom-host", Some(BackendKind::Host), false),
+            (BackendKind::Host, "wsl-msvc".to_string())
+        );
+    }
+}
