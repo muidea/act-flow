@@ -299,6 +299,22 @@ jobs:
                 .unwrap();
             assert_eq!(no_csrf.status().as_u16(), 403);
 
+            // 4b. Mismatched Origin header rejected with 403
+            let bad_origin = ureq::post(&format!("{base_clone}/api/v1/admin/projects"))
+                .header("Cookie", &cookie_pair)
+                .header("X-ActFlow-Admin", "1")
+                .header("Origin", "https://attacker.invalid")
+                .config()
+                .http_status_as_error(false)
+                .build()
+                .send_json(serde_json::json!({
+                    "repo": "example-org/demo",
+                    "enabled": true,
+                    "branches": ["main"]
+                }))
+                .unwrap();
+            assert_eq!(bad_origin.status().as_u16(), 403);
+
             // 5. Authenticated + CSRF header creates project cleanly
             let created = ureq::post(&format!("{base_clone}/api/v1/admin/projects"))
                 .header("Cookie", &cookie_pair)
@@ -335,5 +351,303 @@ jobs:
             .unwrap();
         assert_eq!(receipt, ShutdownReceipt::GracefullyStopped);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn composite_action_recursive_nested_node_post_outputs_and_env_bubbling_e2e() {
+        let tmp = std::env::temp_dir().join(format!("actflow-comp-e2e-{}", uuid::Uuid::new_v4()));
+        let repo_dir = tmp.join("repo");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(repo_dir.join(".github/workflows")).unwrap();
+        std::fs::create_dir_all(repo_dir.join(".github/actions/inner-node")).unwrap();
+        std::fs::create_dir_all(repo_dir.join(".github/actions/outer-composite")).unwrap();
+
+        // Inner Node20 action with main + post hook
+        std::fs::write(
+            repo_dir.join(".github/actions/inner-node/action.yml"),
+            r#"
+name: Inner Node
+inputs:
+  tag:
+    default: default-tag
+runs:
+  using: node20
+  main: main.js
+  post: post.js
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join(".github/actions/inner-node/main.js"),
+            r#"
+const fs = require('fs');
+console.log('INNER_NODE_MAIN=' + process.env.INPUT_TAG);
+if (process.env.GITHUB_STATE) {
+  fs.appendFileSync(process.env.GITHUB_STATE, 'saved_tag=' + process.env.INPUT_TAG + '\n');
+}
+if (process.env.GITHUB_OUTPUT) {
+  fs.appendFileSync(process.env.GITHUB_OUTPUT, 'node_res=' + process.env.INPUT_TAG + '-ok\n');
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join(".github/actions/inner-node/post.js"),
+            r#"
+console.log('INNER_NODE_POST_LIFO=' + (process.env.STATE_saved_tag || 'missing'));
+"#,
+        )
+        .unwrap();
+
+        // Outer Composite action nesting inner-node + bubbling GITHUB_ENV + returning outputs
+        std::fs::write(
+            repo_dir.join(".github/actions/outer-composite/action.yml"),
+            r#"
+name: Outer Composite
+inputs:
+  greeting:
+    required: true
+outputs:
+  combined:
+    value: "${{ inputs.greeting }}::${{ steps.inner.outputs.node_res }}"
+runs:
+  using: composite
+  steps:
+    - id: prep
+      shell: bash
+      run: |
+        echo "BUBBLED_ENV=from-composite" >> "$GITHUB_ENV"
+    - id: inner
+      uses: ./.github/actions/inner-node
+      with:
+        tag: "${{ inputs.greeting }}"
+"#,
+        )
+        .unwrap();
+
+        // Workflow consuming composite output and bubbled env var
+        std::fs::write(
+            repo_dir.join(".github/workflows/composite.yml"),
+            r#"
+name: Composite E2E
+on: push
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - id: comp
+        uses: ./.github/actions/outer-composite
+        with:
+          greeting: alpha
+      - run: |
+          echo "DOWNSTREAM_OUT=${{ steps.comp.outputs.combined }}"
+          echo "DOWNSTREAM_ENV=$BUBBLED_ENV"
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = TakeoverConfig::default();
+        cfg.global.data_dir = data_dir.to_string_lossy().to_string();
+        cfg.global.stub_bind = "127.0.0.1:0".to_string();
+        cfg.global.ui_bind = "127.0.0.1:0".to_string();
+        let cfg = Arc::new(cfg);
+
+        let host = HostHandles::new("test-token".to_string(), false);
+        let mut log_rx = host.log_hub.subscribe();
+        let mut builder = ApplicationBuilder::new("actflow-comp-e2e");
+        register_all(&mut builder, cfg, host.clone(), AssemblyMode::RunLocal).unwrap();
+
+        let handle = builder
+            .selection(build_selection(AssemblyMode::RunLocal))
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+
+        let req = ExecuteOnceRequest {
+            repo: "local/composite".to_string(),
+            trigger_source: TriggerSource::Local,
+            event_name: EventName::Push,
+            ref_name: "refs/heads/main".to_string(),
+            head_sha: "0000000000000000000000000000000000000000".to_string(),
+            checkout_sha: "0000000000000000000000000000000000000000".to_string(),
+            workflow_file: Some("composite.yml".to_string()),
+            job_filter: None,
+            matrix_filter: Default::default(),
+            backend_override: Some(actflow_proto::BackendKind::Host),
+            report_status: false,
+            local_repo_dir: Some(repo_dir.clone()),
+            event_payload_json: "{}".to_string(),
+            default_branch: "main".to_string(),
+        };
+
+        let ack = handle
+            .event_hub()
+            .external()
+            .request_wait::<_, ExecuteOnceAck>(
+                topic::RUN_EXECUTE_ONCE,
+                Destination::Component(ComponentRef::module(component_id::COORDINATOR)),
+                req,
+                MessageOptions {
+                    lane_key: Some("manual:local/composite:test".to_string()),
+                    ..Default::default()
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap()
+            .wait(Duration::from_secs(10))
+            .await
+            .unwrap();
+
+        let mut rx = ack.outcome_rx.clone();
+        let outcome = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(res) = rx.borrow().clone() {
+                    break res;
+                }
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("composite run should finish promptly");
+
+        assert_eq!(outcome.exit_code, 0, "summary: {}", outcome.summary);
+
+        let mut lines = Vec::new();
+        while let Ok(ev) = log_rx.try_recv() {
+            lines.push(ev.line);
+        }
+        assert!(
+            lines.iter().any(|l| l.contains("INNER_NODE_MAIN=alpha")),
+            "expected nested node main output; got: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("DOWNSTREAM_OUT=alpha::alpha-ok")),
+            "expected composite output to propagate; got: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("DOWNSTREAM_ENV=from-composite")),
+            "expected GITHUB_ENV to bubble to parent job; got: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("INNER_NODE_POST_LIFO=alpha")),
+            "expected nested node post hook to run on parent post_stack with saved state; got: {lines:?}"
+        );
+
+        host.clear_handle();
+        let receipt = handle
+            .shutdown_checked(ShutdownOptions::graceful())
+            .await
+            .unwrap();
+        assert_eq!(receipt, ShutdownReceipt::GracefullyStopped);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn checked_shutdown_surfaces_stop_incomplete_and_recovers_once_released() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::Notify;
+
+        struct GateInitiatorFactory {
+            release: Arc<Notify>,
+            entered: Arc<AtomicBool>,
+        }
+
+        struct GateInitiator {
+            release: Arc<Notify>,
+            entered: Arc<AtomicBool>,
+        }
+
+        impl InitiatorFactory for GateInitiatorFactory {
+            fn descriptor(&self) -> ComponentDescriptor {
+                ComponentDescriptor::new(ComponentRef::initiator("test.gate"))
+            }
+            fn create(
+                &self,
+                _config: &modorch::ComponentConfig,
+            ) -> FrameworkResult<Box<dyn Initiator>> {
+                Ok(Box::new(GateInitiator {
+                    release: self.release.clone(),
+                    entered: self.entered.clone(),
+                }))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Lifecycle for GateInitiator {}
+
+        #[async_trait::async_trait]
+        impl Initiator for GateInitiator {
+            fn descriptor(&self) -> ComponentDescriptor {
+                ComponentDescriptor::new(ComponentRef::initiator("test.gate"))
+            }
+
+            async fn activate_ingress(&mut self, ctx: &RuntimeContext) -> FrameworkResult<()> {
+                let release = self.release.clone();
+                let entered = self.entered.clone();
+                ctx.tasks.spawn(move |_cancel| async move {
+                    entered.store(true, Ordering::SeqCst);
+                    release.notified().await;
+                    Ok(())
+                })?;
+                Ok(())
+            }
+        }
+
+        let release = Arc::new(Notify::new());
+        let entered = Arc::new(AtomicBool::new(false));
+        let mut builder = ApplicationBuilder::new("actflow-shutdown-incomplete-test");
+        builder
+            .register_initiator(GateInitiatorFactory {
+                release: release.clone(),
+                entered: entered.clone(),
+            })
+            .unwrap();
+
+        let mut sel = ComponentSelection::new();
+        sel.enable_initiator("test.gate");
+        let handle = builder
+            .selection(sel)
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+
+        // Wait until the managed task is actively running
+        for _ in 0..50 {
+            if entered.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(entered.load(Ordering::SeqCst));
+
+        // Short timeout must NOT report GracefullyStopped while managed task is still blocked
+        let first = handle
+            .shutdown_checked(ShutdownOptions {
+                timeout: Duration::from_millis(60),
+            })
+            .await;
+        assert!(
+            !matches!(first, Ok(ShutdownReceipt::GracefullyStopped)),
+            "blocked task must not be masked as GracefullyStopped: {first:?}"
+        );
+
+        // Release task so shutdown completes cleanly without leaking resources
+        release.notify_waiters();
+        let second = handle.shutdown_checked(ShutdownOptions::graceful()).await;
+        assert!(
+            matches!(second, Ok(ShutdownReceipt::GracefullyStopped)),
+            "expected clean completion after releasing task: {second:?}"
+        );
     }
 }

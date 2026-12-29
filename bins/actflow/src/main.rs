@@ -39,6 +39,9 @@ enum Commands {
         config: PathBuf,
         #[arg(long)]
         trigger_head_on_init: bool,
+        /// Optional local `frontend/` directory for hot-reading Web UI assets during development.
+        #[arg(long)]
+        ui_dev_dir: Option<PathBuf>,
     },
     /// Execute a single local or targeted remote workflow run and exit.
     Run(RunArgs),
@@ -48,6 +51,9 @@ enum Commands {
         config: Option<PathBuf>,
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        /// Print the Web Console URL and `daemon.runtime.json` path (without echoing admin_token).
+        #[arg(long)]
+        show_url: bool,
     },
     /// View or follow sanitized logs for a run.
     Logs {
@@ -192,9 +198,14 @@ async fn dispatch(cli: Cli) -> Result<i32, String> {
         Commands::Daemon {
             config,
             trigger_head_on_init,
-        } => cmd_daemon(&config, trigger_head_on_init).await,
+            ui_dev_dir,
+        } => cmd_daemon(&config, trigger_head_on_init, ui_dev_dir).await,
         Commands::Run(args) => cmd_run(args).await,
-        Commands::Status { config, limit } => cmd_status(config.as_deref(), limit),
+        Commands::Status {
+            config,
+            limit,
+            show_url,
+        } => cmd_status(config.as_deref(), limit, show_url),
         Commands::Logs {
             run_id,
             job,
@@ -212,10 +223,14 @@ async fn dispatch(cli: Cli) -> Result<i32, String> {
     }
 }
 
-async fn cmd_daemon(config_path: &Path, trigger_head_on_init: bool) -> Result<i32, String> {
+async fn cmd_daemon(
+    config_path: &Path,
+    trigger_head_on_init: bool,
+    ui_dev_dir: Option<PathBuf>,
+) -> Result<i32, String> {
     let cfg = Arc::new(TakeoverConfig::load_from_path(config_path).map_err(|e| e.to_string())?);
     let admin_token = resolve_admin_token(&cfg);
-    let host = HostHandles::new(admin_token.clone(), true);
+    let host = HostHandles::new(admin_token.clone(), true).with_ui_dev_dir(ui_dev_dir);
     let mode = AssemblyMode::Daemon {
         trigger_head_on_init,
     };
@@ -467,13 +482,18 @@ async fn cmd_run(args: RunArgs) -> Result<i32, String> {
     Ok(outcome.exit_code)
 }
 
-fn cmd_status(config_path: Option<&Path>, limit: usize) -> Result<i32, String> {
+fn cmd_status(config_path: Option<&Path>, limit: usize, show_url: bool) -> Result<i32, String> {
     let cfg = load_config_or_default(config_path)?;
     let rt_path = runtime_json_path(&cfg);
 
     if let Ok(raw) = std::fs::read_to_string(&rt_path)
         && let Ok(info) = serde_json::from_str::<DaemonRuntimeInfo>(&raw)
     {
+        if show_url {
+            println!("Web Console: http://{}/", info.ui_addr);
+            println!("Runtime info (0600): {}", rt_path.display());
+            return Ok(0);
+        }
         let url = format!("http://{}/_health", info.ui_addr);
         if let Ok(mut resp) = ureq::get(&url)
             .header("Authorization", &format!("Bearer {}", info.admin_token))
@@ -508,6 +528,14 @@ fn cmd_status(config_path: Option<&Path>, limit: usize) -> Result<i32, String> {
     }
 
     // Offline fallback: open state.db directly
+    if show_url {
+        println!(
+            "Daemon OFFLINE (configured Web Console: http://{}/ ; runtime file: {})",
+            cfg.global.ui_bind,
+            rt_path.display()
+        );
+        return Ok(0);
+    }
     println!("Daemon OFFLINE (falling back to read-only state.db)");
     let db_path = cfg.resolved_data_dir().join("state.db");
     if !db_path.exists() {
@@ -535,10 +563,24 @@ fn cmd_status(config_path: Option<&Path>, limit: usize) -> Result<i32, String> {
 fn cmd_logs(
     run_id: &str,
     job_filter: Option<&str>,
-    _follow: bool,
+    follow: bool,
     config_path: Option<&Path>,
 ) -> Result<i32, String> {
     let cfg = load_config_or_default(config_path)?;
+
+    // When `--follow` is requested and a live daemon is running, stream real-time SSE directly.
+    if follow {
+        let rt_path = runtime_json_path(&cfg);
+        if let Ok(raw) = std::fs::read_to_string(&rt_path)
+            && let Ok(info) = serde_json::from_str::<DaemonRuntimeInfo>(&raw)
+            && let Ok(streamed) = follow_daemon_sse(&info, run_id, job_filter)
+            && streamed
+        {
+            return Ok(0);
+        }
+        eprintln!("Daemon offline or unreachable; falling back to local persisted logs.");
+    }
+
     let db_path = cfg.resolved_data_dir().join("state.db");
     if !db_path.exists() {
         return Err(format!("state.db not found at {}", db_path.display()));
@@ -572,6 +614,107 @@ fn cmd_logs(
     Ok(0)
 }
 
+fn follow_daemon_sse(
+    info: &DaemonRuntimeInfo,
+    run_id: &str,
+    job_filter: Option<&str>,
+) -> Result<bool, String> {
+    use std::io::BufRead;
+
+    let detail_url = format!("http://{}/api/v1/readonly/runs/{run_id}", info.ui_addr);
+    let mut detail_resp = match ureq::get(&detail_url)
+        .header("Authorization", &format!("Bearer {}", info.admin_token))
+        .config()
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .call()
+    {
+        Ok(r) => r,
+        Err(_) => return Ok(false),
+    };
+    let body = detail_resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    let detail: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let jobs = detail
+        .get("jobs")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if jobs.is_empty() {
+        return Err(format!("no jobs found for run_id '{run_id}' on daemon"));
+    }
+
+    let mut matched_any = false;
+    for item in jobs {
+        let job = item.get("job").unwrap_or(&item);
+        let job_run_id = job
+            .get("job_run_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let logical_id = job
+            .get("logical_job_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let display = job
+            .get("display_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(job_run_id);
+        if let Some(filter) = job_filter
+            && logical_id != filter
+            && job_run_id != filter
+        {
+            continue;
+        }
+        matched_any = true;
+        println!("=== Streaming SSE for Job {display} ({job_run_id}) ===");
+
+        let sse_url = format!(
+            "http://{}/runs/{run_id}/jobs/{job_run_id}/events",
+            info.ui_addr
+        );
+        let resp = ureq::get(&sse_url)
+            .header("Authorization", &format!("Bearer {}", info.admin_token))
+            .header("Accept", "text/event-stream")
+            .config()
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .build()
+            .call()
+            .map_err(|e| format!("SSE connect failed: {e}"))?;
+
+        let reader = std::io::BufReader::new(resp.into_body().into_reader());
+        let mut current_event = String::new();
+        for line_res in reader.lines() {
+            let Ok(line) = line_res else {
+                break;
+            };
+            if let Some(ev) = line.strip_prefix("event:") {
+                current_event = ev.trim().to_string();
+            } else if let Some(data) = line.strip_prefix("data:") {
+                let payload = data.trim();
+                if current_event == "done" {
+                    break;
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload)
+                    && let Some(text) = v.get("line").and_then(|s| s.as_str())
+                {
+                    println!("{text}");
+                } else if !payload.is_empty() {
+                    println!("{payload}");
+                }
+            }
+        }
+    }
+    if !matched_any {
+        return Err(format!(
+            "no job matching filter '{}' found in run '{run_id}'",
+            job_filter.unwrap_or_default()
+        ));
+    }
+    Ok(true)
+}
+
 fn cmd_cache_prune(
     config_path: Option<&Path>,
     all: bool,
@@ -584,19 +727,33 @@ fn cmd_cache_prune(
         return Ok(0);
     }
     let store = StateStoreService::open(&db_path).map_err(|e| e.to_string())?;
-    let removed = store
-        .prune_caches(None, max_age_days, all || max_age_days.is_none())
-        .map_err(|e| e.to_string())?;
     let data_dir = cfg.resolved_data_dir();
-    let mut freed = 0u64;
-    for (rel, sz) in &removed {
+    let prune_all = all || max_age_days.is_none();
+
+    let removed_caches = store
+        .prune_caches(None, max_age_days, prune_all)
+        .map_err(|e| e.to_string())?;
+    let mut cache_freed = 0u64;
+    for (rel, sz) in &removed_caches {
         let _ = std::fs::remove_file(data_dir.join(rel));
-        freed = freed.saturating_add(*sz);
+        cache_freed = cache_freed.saturating_add(*sz);
     }
+
+    let removed_artifacts = store
+        .prune_artifacts(max_age_days, all)
+        .map_err(|e| e.to_string())?;
+    let mut art_freed = 0u64;
+    for (rel, sz) in &removed_artifacts {
+        let _ = std::fs::remove_file(data_dir.join(rel));
+        art_freed = art_freed.saturating_add(*sz);
+    }
+
     println!(
-        "Pruned {} cache entries ({} bytes freed).",
-        removed.len(),
-        freed
+        "Pruned {} cache entries ({} bytes freed) and {} artifacts ({} bytes freed).",
+        removed_caches.len(),
+        cache_freed,
+        removed_artifacts.len(),
+        art_freed
     );
     Ok(0)
 }

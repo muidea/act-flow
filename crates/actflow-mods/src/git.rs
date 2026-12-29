@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use actflow_proto::{TakeoverConfig, component_id, validate_repo_slug};
 use base64::Engine;
 use modorch::prelude::*;
 use modorch::{FrameworkError, FrameworkResult, ServicePublisher};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const SERVICE_NAME: &str = "git_pool";
@@ -27,11 +29,20 @@ pub struct OrphanBareRepo {
     pub size_bytes: u64,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct CachedActionRef {
+    sha: String,
+    resolved_at_secs: i64,
+}
+
 /// Manages local shared bare repositories, transient worktrees/snapshots,
 /// zero-quota local `git diff` path discovery, and credential-free Action snapshots.
 pub struct GitPoolService {
     data_dir: PathBuf,
     github_token_env: String,
+    action_ref_ttl_secs: u64,
+    ref_cache_lock: Mutex<()>,
 }
 
 impl GitPoolService {
@@ -39,7 +50,14 @@ impl GitPoolService {
         Self {
             data_dir,
             github_token_env,
+            action_ref_ttl_secs: 3600,
+            ref_cache_lock: Mutex::new(()),
         }
+    }
+
+    pub fn with_action_ref_ttl_secs(mut self, ttl_secs: u64) -> Self {
+        self.action_ref_ttl_secs = ttl_secs;
+        self
     }
 
     pub fn repos_dir(&self) -> PathBuf {
@@ -263,6 +281,101 @@ impl GitPoolService {
         ]);
         self.run_git(cmd, "git worktree add")?;
         Ok(())
+    }
+
+    /// Checkout a specific repository/ref into `dest` for `NativeShim::Checkout`
+    /// supporting `with.repository`, `with.ref`, `with.path`, `with.clean`, and `with.submodules`.
+    pub fn checkout_action_target(
+        &self,
+        repo: &str,
+        git_ref: &str,
+        dest: &Path,
+        clean: bool,
+        submodules: Option<&str>,
+    ) -> Result<String, GitError> {
+        let bare = self.bare_repo_path(repo)?;
+        if !bare.exists() {
+            self.ensure_and_fetch_bare(repo, &[])?;
+        }
+
+        // Resolve ref against local bare repo; if missing, fetch once and retry.
+        let resolve_in_bare = |target_ref: &str| -> Option<String> {
+            let candidates = [
+                format!("{target_ref}^{{commit}}"),
+                format!("refs/heads/{target_ref}^{{commit}}"),
+                format!("refs/tags/{target_ref}^{{commit}}"),
+            ];
+            for cand in candidates {
+                let mut cmd = self.git_cmd(false);
+                cmd.arg("-C")
+                    .arg(&bare)
+                    .args(["rev-parse", "--verify", &cand]);
+                if let Ok(out) = self.run_git(cmd, "git rev-parse checkout ref") {
+                    let s = out.trim().to_string();
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                }
+            }
+            None
+        };
+
+        let resolved_sha = match resolve_in_bare(git_ref) {
+            Some(sha) => sha,
+            None => {
+                let extra = format!("{git_ref}:refs/actflow/checkout-tmp");
+                let _ = self.ensure_and_fetch_bare(repo, &[extra.as_str()]);
+                resolve_in_bare(git_ref)
+                    .or_else(|| resolve_in_bare("refs/actflow/checkout-tmp"))
+                    .ok_or_else(|| GitError::CommandFailed {
+                        cmd: "git rev-parse".to_string(),
+                        stderr: format!("unable to resolve ref '{git_ref}' in {repo}"),
+                    })?
+            }
+        };
+
+        if clean && dest.exists() {
+            let _ = std::fs::remove_dir_all(dest);
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        // Use detached worktree when target dir does not exist; otherwise checkout into existing worktree.
+        if !dest.exists() {
+            let mut cmd = self.git_cmd(false);
+            cmd.arg("-C").arg(&bare).args([
+                "worktree",
+                "add",
+                "--detach",
+                "--force",
+                dest.to_str().unwrap_or_default(),
+                &resolved_sha,
+            ]);
+            self.run_git(cmd, "git worktree add target")?;
+        } else {
+            let mut cmd = self.git_cmd(false);
+            cmd.arg("-C")
+                .arg(dest)
+                .args(["checkout", "--force", &resolved_sha]);
+            self.run_git(cmd, "git checkout target")?;
+        }
+
+        if let Some(sub_mode) = submodules {
+            let norm = sub_mode.trim().to_ascii_lowercase();
+            if norm == "true" || norm == "recursive" {
+                let mut sm = self.git_cmd(true);
+                sm.arg("-C")
+                    .arg(dest)
+                    .args(["submodule", "update", "--init"]);
+                if norm == "recursive" {
+                    sm.arg("--recursive");
+                }
+                self.run_git(sm, "git submodule update")?;
+            }
+        }
+
+        Ok(resolved_sha)
     }
 
     /// Snapshot a local working directory (including uncommitted edits, respecting `.gitignore`
@@ -516,9 +629,58 @@ impl GitPoolService {
         out
     }
 
+    fn ref_cache_path(&self) -> PathBuf {
+        self.actions_dir().join(".ref_cache.json")
+    }
+
+    fn read_cached_action_ref(&self, cache_key: &str) -> Option<String> {
+        let _guard = self.ref_cache_lock.lock().ok()?;
+        let raw = std::fs::read_to_string(self.ref_cache_path()).ok()?;
+        let map: BTreeMap<String, CachedActionRef> = serde_json::from_str(&raw).ok()?;
+        let entry = map.get(cache_key)?;
+        let now = chrono::Utc::now().timestamp();
+        if self.action_ref_ttl_secs > 0
+            && now.saturating_sub(entry.resolved_at_secs) < self.action_ref_ttl_secs as i64
+            && !entry.sha.is_empty()
+        {
+            Some(entry.sha.clone())
+        } else {
+            None
+        }
+    }
+
+    fn write_cached_action_ref(&self, cache_key: &str, sha: &str) {
+        let Ok(_guard) = self.ref_cache_lock.lock() else {
+            return;
+        };
+        let path = self.ref_cache_path();
+        let mut map: BTreeMap<String, CachedActionRef> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        map.insert(
+            cache_key.to_string(),
+            CachedActionRef {
+                sha: sha.to_string(),
+                resolved_at_secs: chrono::Utc::now().timestamp(),
+            },
+        );
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(body) = serde_json::to_string_pretty(&map) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, body).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
     /// Resolve and materialize a remote action (`owner/repo@ref` or `owner/repo/sub@ref`)
     /// into `<data_dir>/actions/<owner>/<repo>/<resolved_sha>/` with `.git/` stripped so
     /// zero PAT credentials ever exist inside the read-only mounted actions directory.
+    /// Mutable refs (tags/branches like `@v4`) honor `action_ref_ttl_secs` local cache before
+    /// re-validating via `git ls-remote`.
     pub fn resolve_remote_action(
         &self,
         owner_repo: &str,
@@ -527,22 +689,34 @@ impl GitPoolService {
         validate_repo_slug(owner_repo)
             .map_err(|_| GitError::InvalidRepo(owner_repo.to_string()))?;
         let remote_url = format!("https://github.com/{owner_repo}.git");
+        let cache_key = format!("{owner_repo}@{git_ref}");
 
-        // Resolve ref to 40-char commit SHA via `git ls-remote` unless already a 40-hex SHA.
+        // Resolve ref to 40-char commit SHA via TTL cache or `git ls-remote` unless already a 40-hex SHA.
         let sha = if git_ref.len() == 40 && git_ref.bytes().all(|b| b.is_ascii_hexdigit()) {
             git_ref.to_ascii_lowercase()
+        } else if let Some(cached_sha) = self.read_cached_action_ref(&cache_key)
+            && self
+                .actions_dir()
+                .join(owner_repo)
+                .join(&cached_sha)
+                .exists()
+        {
+            cached_sha
         } else {
             let mut ls = self.git_cmd(true);
             ls.args(["ls-remote", &remote_url, git_ref]);
             let out = self.run_git(ls, "git ls-remote action")?;
-            out.lines()
+            let resolved = out
+                .lines()
                 .next()
                 .and_then(|l| l.split_whitespace().next())
                 .map(ToString::to_string)
                 .ok_or_else(|| GitError::CommandFailed {
                     cmd: "git ls-remote".to_string(),
                     stderr: format!("unable to resolve ref '{git_ref}' for {owner_repo}"),
-                })?
+                })?;
+            self.write_cached_action_ref(&cache_key, &resolved);
+            resolved
         };
 
         let target = self.actions_dir().join(owner_repo).join(&sha);
@@ -701,7 +875,8 @@ impl Lifecycle for GitPoolInitiator {
         let svc = GitPoolService::new(
             self.config.resolved_data_dir(),
             self.config.github.token_env.clone(),
-        );
+        )
+        .with_action_ref_ttl_secs(self.config.global.action_ref_ttl_secs);
         svc.ensure_layout().map_err(|e| {
             FrameworkError::InvalidConfig(format!("failed to prepare data_dir: {e}"))
         })?;
@@ -726,5 +901,87 @@ impl Initiator for GitPoolInitiator {
             .clone()
             .ok_or_else(|| FrameworkError::ServiceUnavailable(SERVICE_NAME.to_string()))?;
         publisher.publish(SERVICE_NAME, svc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_ref_ttl_cache_resolves_offline_when_fresh() {
+        let tmp = std::env::temp_dir().join(format!("actflow-git-ttl-{}", uuid::Uuid::new_v4()));
+        let svc = GitPoolService::new(tmp.clone(), "ACTFLOW_TEST_TOKEN".to_string())
+            .with_action_ref_ttl_secs(3600);
+        svc.ensure_layout().unwrap();
+
+        let fake_sha = "0123456789abcdef0123456789abcdef01234567";
+        let cached_dir = svc.actions_dir().join("actions/demo").join(fake_sha);
+        std::fs::create_dir_all(&cached_dir).unwrap();
+        std::fs::write(cached_dir.join("action.yml"), "name: demo\n").unwrap();
+        svc.write_cached_action_ref("actions/demo@v4", fake_sha);
+
+        // Must resolve purely from local TTL cache without attempting network `git ls-remote`
+        let (sha, path) = svc
+            .resolve_remote_action("actions/demo", "v4")
+            .expect("should hit warm TTL cache");
+        assert_eq!(sha, fake_sha);
+        assert_eq!(path, cached_dir);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn checkout_action_target_supports_branch_and_subdirectory_path() {
+        let tmp = std::env::temp_dir().join(format!("actflow-git-co-{}", uuid::Uuid::new_v4()));
+        let data_dir = tmp.join("data");
+        let src_repo = tmp.join("src");
+        std::fs::create_dir_all(&src_repo).unwrap();
+
+        let run = |args: &[&str], dir: &Path| {
+            let st = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+
+        run(&["init", "-b", "main"], &src_repo);
+        run(&["config", "user.email", "test@actflow.local"], &src_repo);
+        run(&["config", "user.name", "ActFlow Test"], &src_repo);
+        std::fs::write(src_repo.join("version.txt"), "main-v1\n").unwrap();
+        run(&["add", "."], &src_repo);
+        run(&["commit", "-m", "init"], &src_repo);
+        run(&["checkout", "-b", "feature/sub"], &src_repo);
+        std::fs::write(src_repo.join("version.txt"), "feature-v2\n").unwrap();
+        run(&["add", "."], &src_repo);
+        run(&["commit", "-m", "feat"], &src_repo);
+
+        let svc = GitPoolService::new(data_dir.clone(), "ACTFLOW_TEST_TOKEN".to_string());
+        svc.ensure_layout().unwrap();
+        let bare = svc.bare_repo_path("example-org/demo").unwrap();
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        run(
+            &[
+                "clone",
+                "--bare",
+                src_repo.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+            &tmp,
+        );
+
+        let sub_dest = tmp.join("workspace/nested/sub");
+        let sha = svc
+            .checkout_action_target("example-org/demo", "feature/sub", &sub_dest, true, None)
+            .expect("checkout feature/sub into nested path");
+        assert_eq!(sha.len(), 40);
+        assert_eq!(
+            std::fs::read_to_string(sub_dest.join("version.txt")).unwrap(),
+            "feature-v2\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

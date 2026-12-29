@@ -174,6 +174,15 @@ struct WorkerConcurrentHandler {
     runtime_http: ServiceHandle<RuntimeStubService>,
 }
 
+type ActionStepOutput = (
+    JobRunStatus,
+    Option<i32>,
+    BTreeMap<String, String>,
+    Option<String>,
+);
+type ActionFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = ActionStepOutput> + Send + 'a>>;
+
 struct DeferredPostStep {
     action_dir_sandbox: String,
     post_entry: String,
@@ -352,7 +361,7 @@ impl WorkerConcurrentHandler {
             );
         }
 
-        // Issue HS256 JWT runtime token bound to this job & branch scope
+        // Issue HS256 JWT runtime token bound to this job, backend & branch scope
         let (runtime_token, jti) = http.issue_job_token(JobTokenScope {
             run_id: job.run_id.clone(),
             job_run_id: job.job_run_id.clone(),
@@ -360,6 +369,7 @@ impl WorkerConcurrentHandler {
             scope_branch: job.ref_name.clone(),
             default_branch: job.default_branch.clone(),
             allow_cache_write: !job.is_fork_pr,
+            backend: job.backend,
         });
 
         // Build secret masker with runtime token, PAT, and resolved project secrets
@@ -857,41 +867,32 @@ impl WorkerConcurrentHandler {
         let (status, code, err_msg) = if let Some(uses) = &step.uses {
             // 1. NativeShim::Checkout
             if self.config.shims.native_checkout && uses.starts_with("actions/checkout@") {
-                let target_repo = step
-                    .with
-                    .get("repository")
-                    .map(value_to_string)
-                    .unwrap_or_default();
-                if job.local_workspace_source.is_some() && target_repo.is_empty() {
-                    sink.on_line("::group::actions/checkout (NativeShim::Checkout --local)");
-                    sink.on_line("Preserving isolated local working-tree snapshot without overwriting uncommitted edits.");
-                    sink.on_line("::endgroup::");
-                    (JobRunStatus::Succeeded, Some(0), None)
-                } else {
-                    sink.on_line("::group::actions/checkout (NativeShim::Checkout)");
-                    sink.on_line(&format!(
-                        "Workspace already checked out at {} via local bare pool.",
-                        job.checkout_sha
-                    ));
-                    sink.on_line("::endgroup::");
-                    (JobRunStatus::Succeeded, Some(0), None)
-                }
+                self.run_native_checkout_shim(job, step, git, host_workspace, expr_ctx, sink)
             } else {
-                // 2. Local or Remote Action (Composite or Node)
-                self.run_uses_action(
-                    uses,
-                    step,
-                    action_instance_key,
-                    sandbox,
-                    git,
-                    host_workspace,
-                    expr_ctx,
-                    &mut env,
-                    post_stack,
-                    sink,
-                    cancel,
-                )
-                .await
+                // 2. Local or Remote Action (Composite or Node, recursive up to depth 8)
+                let (st, cd, action_outputs, err) = self
+                    .run_uses_action(
+                        uses,
+                        step,
+                        action_instance_key,
+                        sandbox,
+                        git,
+                        host_workspace,
+                        host_scratch,
+                        summary_path,
+                        expr_ctx,
+                        &mut env,
+                        job_env,
+                        extra_paths,
+                        action_states,
+                        post_stack,
+                        sink,
+                        cancel,
+                        0,
+                    )
+                    .await;
+                outputs.extend(action_outputs);
+                (st, cd, err)
             }
         } else if let Some(run_script) = &step.run {
             let rendered =
@@ -1034,232 +1035,658 @@ impl WorkerConcurrentHandler {
         (status, code, outputs, err_msg)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn run_uses_action(
+    fn run_native_checkout_shim(
         &self,
-        uses: &str,
+        job: &JobDispatchMsg,
         step: &StepSpec,
-        action_instance_key: &str,
-        sandbox: &dyn JobSandbox,
         git: &GitPoolService,
         host_workspace: &Path,
         expr_ctx: &ExprContext,
-        env: &mut BTreeMap<String, String>,
-        post_stack: &mut Vec<DeferredPostStep>,
         sink: &mut JobLogSink<'_>,
-        cancel: CancellationToken,
     ) -> (JobRunStatus, Option<i32>, Option<String>) {
-        // Resolve action directory (local `./...` or remote `owner/repo[/sub]@ref`)
-        let (host_action_dir, sandbox_action_dir) = if let Some(rel) = uses.strip_prefix("./") {
-            (
-                host_workspace.join(rel),
-                format!("{}/{rel}", sandbox.sandbox_workspace_dir()),
-            )
-        } else if let Some((coord, git_ref)) = uses.split_once('@') {
-            let parts: Vec<&str> = coord.split('/').collect();
-            if parts.len() < 2 {
+        let render_with = |key: &str| -> String {
+            step.with
+                .get(key)
+                .map(|v| {
+                    let raw = value_to_string(v);
+                    interpolate_template(&raw, expr_ctx).unwrap_or(raw)
+                })
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        };
+
+        let target_repo = render_with("repository");
+        let target_ref = render_with("ref");
+        let target_path = render_with("path");
+        let clean = !render_with("clean").eq_ignore_ascii_case("false");
+        let submodules_raw = render_with("submodules");
+        let submodules =
+            if submodules_raw.is_empty() || submodules_raw.eq_ignore_ascii_case("false") {
+                None
+            } else {
+                Some(submodules_raw.as_str())
+            };
+
+        // `--local` snapshot preservation when checking out the default repo at workspace root.
+        if job.local_workspace_source.is_some()
+            && target_repo.is_empty()
+            && target_path.is_empty()
+            && target_ref.is_empty()
+            && submodules.is_none()
+        {
+            sink.on_line("::group::actions/checkout (NativeShim::Checkout --local)");
+            sink.on_line(
+                "Preserving isolated local working-tree snapshot without overwriting uncommitted edits.",
+            );
+            sink.on_line("::endgroup::");
+            return (JobRunStatus::Succeeded, Some(0), None);
+        }
+
+        // Default already checked out at Preparing when no custom parameters are requested.
+        if target_repo.is_empty()
+            && target_path.is_empty()
+            && target_ref.is_empty()
+            && submodules.is_none()
+        {
+            sink.on_line("::group::actions/checkout (NativeShim::Checkout)");
+            sink.on_line(&format!(
+                "Workspace already checked out at {} via local bare pool.",
+                job.checkout_sha
+            ));
+            sink.on_line("::endgroup::");
+            return (JobRunStatus::Succeeded, Some(0), None);
+        }
+
+        // Guard against path traversal outside workspace
+        let dest = if target_path.is_empty() {
+            host_workspace.to_path_buf()
+        } else {
+            let rel = Path::new(&target_path);
+            if rel.is_absolute()
+                || rel
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return (
+                    JobRunStatus::Failed,
+                    Some(1),
+                    Some(format!("invalid checkout path '{target_path}'")),
+                );
+            }
+            host_workspace.join(rel)
+        };
+
+        let effective_repo = if target_repo.is_empty() {
+            job.repo.as_str()
+        } else {
+            target_repo.as_str()
+        };
+        let effective_ref = if target_ref.is_empty() {
+            job.checkout_sha.as_str()
+        } else {
+            target_ref.as_str()
+        };
+
+        sink.on_line(&format!(
+            "::group::actions/checkout (NativeShim::Checkout {effective_repo}@{effective_ref})"
+        ));
+        match git.checkout_action_target(effective_repo, effective_ref, &dest, clean, submodules) {
+            Ok(sha) => {
+                sink.on_line(&format!(
+                    "Checked out {effective_repo}@{sha} into {}",
+                    if target_path.is_empty() {
+                        "."
+                    } else {
+                        &target_path
+                    }
+                ));
+                sink.on_line("::endgroup::");
+                (JobRunStatus::Succeeded, Some(0), None)
+            }
+            Err(e) => {
+                sink.on_line(&format!("Checkout error: {e}"));
+                sink.on_line("::endgroup::");
+                (
+                    JobRunStatus::Failed,
+                    Some(1),
+                    Some(format!("NativeShim::Checkout failed: {e}")),
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_uses_action<'a>(
+        &'a self,
+        uses: &'a str,
+        step: &'a StepSpec,
+        action_instance_key: &'a str,
+        sandbox: &'a dyn JobSandbox,
+        git: &'a GitPoolService,
+        host_workspace: &'a Path,
+        host_scratch: &'a Path,
+        summary_path: &'a Path,
+        expr_ctx: &'a ExprContext,
+        env: &'a mut BTreeMap<String, String>,
+        job_env: &'a mut BTreeMap<String, String>,
+        extra_paths: &'a mut Vec<String>,
+        action_states: &'a mut BTreeMap<String, BTreeMap<String, String>>,
+        post_stack: &'a mut Vec<DeferredPostStep>,
+        sink: &'a mut JobLogSink<'_>,
+        cancel: CancellationToken,
+        depth: usize,
+    ) -> ActionFuture<'a> {
+        Box::pin(async move {
+            if depth > 8 {
                 return (
                     JobRunStatus::Failed,
                     Some(-1),
-                    Some(format!("invalid uses coordinate '{uses}'")),
+                    BTreeMap::new(),
+                    Some(format!(
+                        "composite action recursion depth exceeded at '{uses}'"
+                    )),
                 );
             }
-            let owner_repo = format!("{}/{}", parts[0], parts[1]);
-            let sub = if parts.len() > 2 {
-                Some(parts[2..].join("/"))
-            } else {
-                None
-            };
-            match git.resolve_remote_action(&owner_repo, git_ref) {
-                Ok((sha, root_dir)) => {
-                    let host_dir = match &sub {
-                        Some(s) => root_dir.join(s),
-                        None => root_dir,
-                    };
-                    let sbx_dir = match &sub {
-                        Some(s) => {
-                            format!("{}/{owner_repo}/{sha}/{s}", sandbox.sandbox_actions_dir())
-                        }
-                        None => format!("{}/{owner_repo}/{sha}", sandbox.sandbox_actions_dir()),
-                    };
-                    (host_dir, sbx_dir)
+
+            // Resolve action directory (local `./...` or remote `owner/repo[/sub]@ref`)
+            let (host_action_dir, sandbox_action_dir) = if let Some(rel) = uses.strip_prefix("./") {
+                (
+                    host_workspace.join(rel),
+                    format!("{}/{rel}", sandbox.sandbox_workspace_dir()),
+                )
+            } else if let Some((coord, git_ref)) = uses.split_once('@') {
+                let parts: Vec<&str> = coord.split('/').collect();
+                if parts.len() < 2 {
+                    return (
+                        JobRunStatus::Failed,
+                        Some(-1),
+                        BTreeMap::new(),
+                        Some(format!("invalid uses coordinate '{uses}'")),
+                    );
                 }
+                let owner_repo = format!("{}/{}", parts[0], parts[1]);
+                let sub = if parts.len() > 2 {
+                    Some(parts[2..].join("/"))
+                } else {
+                    None
+                };
+                match git.resolve_remote_action(&owner_repo, git_ref) {
+                    Ok((sha, root_dir)) => {
+                        let host_dir = match &sub {
+                            Some(s) => root_dir.join(s),
+                            None => root_dir,
+                        };
+                        let sbx_dir = match &sub {
+                            Some(s) => {
+                                format!("{}/{owner_repo}/{sha}/{s}", sandbox.sandbox_actions_dir())
+                            }
+                            None => format!("{}/{owner_repo}/{sha}", sandbox.sandbox_actions_dir()),
+                        };
+                        (host_dir, sbx_dir)
+                    }
+                    Err(e) => {
+                        return (
+                            JobRunStatus::Failed,
+                            Some(-1),
+                            BTreeMap::new(),
+                            Some(format!("failed to resolve action '{uses}': {e}")),
+                        );
+                    }
+                }
+            } else {
+                return (
+                    JobRunStatus::Failed,
+                    Some(-1),
+                    BTreeMap::new(),
+                    Some(format!("unsupported uses syntax '{uses}'")),
+                );
+            };
+
+            let manifest_path = if host_action_dir.join("action.yml").is_file() {
+                host_action_dir.join("action.yml")
+            } else {
+                host_action_dir.join("action.yaml")
+            };
+            let manifest_raw = match std::fs::read_to_string(&manifest_path) {
+                Ok(s) => s,
                 Err(e) => {
                     return (
                         JobRunStatus::Failed,
                         Some(-1),
-                        Some(format!("failed to resolve action '{uses}': {e}")),
+                        BTreeMap::new(),
+                        Some(format!("failed to read {}: {e}", manifest_path.display())),
                     );
                 }
-            }
-        } else {
-            return (
-                JobRunStatus::Failed,
-                Some(-1),
-                Some(format!("unsupported uses syntax '{uses}'")),
-            );
-        };
-
-        let manifest_path = if host_action_dir.join("action.yml").is_file() {
-            host_action_dir.join("action.yml")
-        } else {
-            host_action_dir.join("action.yaml")
-        };
-        let manifest_raw = match std::fs::read_to_string(&manifest_path) {
-            Ok(s) => s,
-            Err(e) => {
-                return (
-                    JobRunStatus::Failed,
-                    Some(-1),
-                    Some(format!("failed to read {}: {e}", manifest_path.display())),
-                );
-            }
-        };
-        let manifest: ActionManifest = match ActionManifest::parse_yaml(&manifest_raw) {
-            Ok(m) => m,
-            Err(e) => {
-                return (
-                    JobRunStatus::Failed,
-                    Some(-1),
-                    Some(format!("failed to parse action manifest: {e}")),
-                );
-            }
-        };
-
-        // Merge defaults + step.with into INPUT_<NAME>
-        let mut inputs_env = BTreeMap::new();
-        for (k, spec) in &manifest.inputs {
-            if let Some(def) = &spec.default {
-                let env_key = format!("INPUT_{}", k.replace(' ', "_").to_ascii_uppercase());
-                inputs_env.insert(env_key, def.clone());
-            }
-        }
-        for (k, v) in &step.with {
-            let rendered = interpolate_template(&value_to_string(v), expr_ctx)
-                .unwrap_or_else(|_| value_to_string(v));
-            let env_key = format!("INPUT_{}", k.replace(' ', "_").to_ascii_uppercase());
-            inputs_env.insert(env_key, rendered);
-        }
-        for (k, v) in &inputs_env {
-            env.insert(k.clone(), v.clone());
-        }
-        env.insert("GITHUB_ACTION_PATH".to_string(), sandbox_action_dir.clone());
-
-        match manifest.runs.using.as_str() {
-            "node16" | "node20" | "node24" => {
-                if let Some(pre) = &manifest.runs.pre {
-                    let pre_ok = eval_if_condition(manifest.runs.pre_if.as_deref(), expr_ctx)
-                        .unwrap_or(true);
-                    if pre_ok {
-                        let spec = CommandSpec {
-                            program: "node".to_string(),
-                            args: vec![format!("{sandbox_action_dir}/{pre}")],
-                            working_dir: PathBuf::from(sandbox.sandbox_workspace_dir()),
-                            env: env.clone(),
-                            timeout: Some(Duration::from_secs(600)),
-                        };
-                        if let Ok(exit) = sandbox.exec(spec, sink, cancel.clone()).await
-                            && exit.code != 0
-                        {
-                            return (
-                                JobRunStatus::Failed,
-                                Some(exit.code),
-                                Some(format!("Action pre step failed (exit {})", exit.code)),
-                            );
-                        }
-                    }
-                }
-                if let Some(post) = &manifest.runs.post {
-                    post_stack.push(DeferredPostStep {
-                        action_dir_sandbox: sandbox_action_dir.clone(),
-                        post_entry: post.clone(),
-                        post_if: manifest.runs.post_if.clone(),
-                        inputs_env,
-                        action_instance_key: action_instance_key.to_string(),
-                        step_name: uses.to_string(),
-                    });
-                }
-                let Some(main_js) = &manifest.runs.main else {
-                    return (JobRunStatus::Succeeded, Some(0), None);
-                };
-                let spec = CommandSpec {
-                    program: "node".to_string(),
-                    args: vec![format!("{sandbox_action_dir}/{main_js}")],
-                    working_dir: PathBuf::from(sandbox.sandbox_workspace_dir()),
-                    env: env.clone(),
-                    timeout: Some(Duration::from_secs(1800)),
-                };
-                match sandbox.exec(spec, sink, cancel).await {
-                    Ok(exit) if exit.cancelled => (JobRunStatus::Cancelled, Some(exit.code), None),
-                    Ok(exit) if exit.code == 0 => (JobRunStatus::Succeeded, Some(0), None),
-                    Ok(exit) => (
-                        JobRunStatus::Failed,
-                        Some(exit.code),
-                        Some(format!("Node action '{uses}' exited with {}", exit.code)),
-                    ),
-                    Err(e) => (
+            };
+            let manifest: ActionManifest = match ActionManifest::parse_yaml(&manifest_raw) {
+                Ok(m) => m,
+                Err(e) => {
+                    return (
                         JobRunStatus::Failed,
                         Some(-1),
-                        Some(format!("Node action exec error: {e}")),
-                    ),
+                        BTreeMap::new(),
+                        Some(format!("failed to parse action manifest: {e}")),
+                    );
+                }
+            };
+
+            // Merge defaults + step.with into INPUT_<NAME> and `inputs` expression map
+            let mut inputs_env = BTreeMap::new();
+            let mut inputs_ctx = BTreeMap::new();
+            for (k, spec) in &manifest.inputs {
+                if let Some(def) = &spec.default {
+                    let rendered =
+                        interpolate_template(def, expr_ctx).unwrap_or_else(|_| def.clone());
+                    let env_key = format!("INPUT_{}", k.replace(' ', "_").to_ascii_uppercase());
+                    inputs_env.insert(env_key, rendered.clone());
+                    inputs_ctx.insert(k.clone(), rendered);
                 }
             }
-            "composite" => {
-                // Execute composite sub-steps sequentially with GITHUB_ACTION_PATH set
-                for sub in &manifest.runs.steps {
-                    let Some(cmd_str) = &sub.run else {
-                        continue;
-                    };
-                    let mut sub_ctx = expr_ctx.clone();
-                    sub_ctx.set_scope(
-                        "github",
-                        json!({
-                            "action_path": sandbox_action_dir,
-                            "workspace": sandbox.sandbox_workspace_dir(),
-                        }),
-                    );
-                    let rendered =
-                        interpolate_template(cmd_str, &sub_ctx).unwrap_or_else(|_| cmd_str.clone());
-                    let spec = CommandSpec {
-                        program: "bash".to_string(),
-                        args: vec![
-                            "--noprofile".to_string(),
-                            "--norc".to_string(),
-                            "-eo".to_string(),
-                            "pipefail".to_string(),
-                            "-c".to_string(),
-                            rendered,
-                        ],
-                        working_dir: PathBuf::from(sandbox.sandbox_workspace_dir()),
-                        env: env.clone(),
-                        timeout: Some(Duration::from_secs(600)),
-                    };
-                    match sandbox.exec(spec, sink, cancel.clone()).await {
-                        Ok(exit) if exit.code == 0 => {}
-                        Ok(exit) => {
-                            return (
-                                JobRunStatus::Failed,
-                                Some(exit.code),
-                                Some(format!("Composite action '{uses}' sub-step failed")),
-                            );
-                        }
-                        Err(e) => {
-                            return (
-                                JobRunStatus::Failed,
-                                Some(-1),
-                                Some(format!("Composite action error: {e}")),
-                            );
+            for (k, v) in &step.with {
+                let rendered = interpolate_template(&value_to_string(v), expr_ctx)
+                    .unwrap_or_else(|_| value_to_string(v));
+                let env_key = format!("INPUT_{}", k.replace(' ', "_").to_ascii_uppercase());
+                inputs_env.insert(env_key, rendered.clone());
+                inputs_ctx.insert(k.clone(), rendered);
+            }
+            for (k, v) in &inputs_env {
+                env.insert(k.clone(), v.clone());
+            }
+            env.insert("GITHUB_ACTION_PATH".to_string(), sandbox_action_dir.clone());
+
+            match manifest.runs.using.as_str() {
+                "node16" | "node20" | "node24" => {
+                    if let Some(pre) = &manifest.runs.pre {
+                        let pre_ok = eval_if_condition(manifest.runs.pre_if.as_deref(), expr_ctx)
+                            .unwrap_or(true);
+                        if pre_ok {
+                            let spec = CommandSpec {
+                                program: "node".to_string(),
+                                args: vec![format!("{sandbox_action_dir}/{pre}")],
+                                working_dir: PathBuf::from(sandbox.sandbox_workspace_dir()),
+                                env: env.clone(),
+                                timeout: Some(Duration::from_secs(600)),
+                            };
+                            if let Ok(exit) = sandbox.exec(spec, sink, cancel.clone()).await
+                                && exit.code != 0
+                            {
+                                return (
+                                    JobRunStatus::Failed,
+                                    Some(exit.code),
+                                    BTreeMap::new(),
+                                    Some(format!("Action pre step failed (exit {})", exit.code)),
+                                );
+                            }
                         }
                     }
+                    if let Some(post) = &manifest.runs.post {
+                        post_stack.push(DeferredPostStep {
+                            action_dir_sandbox: sandbox_action_dir.clone(),
+                            post_entry: post.clone(),
+                            post_if: manifest.runs.post_if.clone(),
+                            inputs_env,
+                            action_instance_key: action_instance_key.to_string(),
+                            step_name: uses.to_string(),
+                        });
+                    }
+                    let Some(main_js) = &manifest.runs.main else {
+                        return (JobRunStatus::Succeeded, Some(0), BTreeMap::new(), None);
+                    };
+                    let spec = CommandSpec {
+                        program: "node".to_string(),
+                        args: vec![format!("{sandbox_action_dir}/{main_js}")],
+                        working_dir: PathBuf::from(sandbox.sandbox_workspace_dir()),
+                        env: env.clone(),
+                        timeout: Some(Duration::from_secs(1800)),
+                    };
+                    match sandbox.exec(spec, sink, cancel).await {
+                        Ok(exit) if exit.cancelled => (
+                            JobRunStatus::Cancelled,
+                            Some(exit.code),
+                            BTreeMap::new(),
+                            None,
+                        ),
+                        Ok(exit) if exit.code == 0 => {
+                            (JobRunStatus::Succeeded, Some(0), BTreeMap::new(), None)
+                        }
+                        Ok(exit) => (
+                            JobRunStatus::Failed,
+                            Some(exit.code),
+                            BTreeMap::new(),
+                            Some(format!("Node action '{uses}' exited with {}", exit.code)),
+                        ),
+                        Err(e) => (
+                            JobRunStatus::Failed,
+                            Some(-1),
+                            BTreeMap::new(),
+                            Some(format!("Node action exec error: {e}")),
+                        ),
+                    }
                 }
-                (JobRunStatus::Succeeded, Some(0), None)
+                "composite" => {
+                    let mut comp_steps_outputs: BTreeMap<String, serde_json::Value> =
+                        BTreeMap::new();
+                    let mut comp_failed = false;
+                    let mut comp_cancelled = false;
+                    let mut comp_err: Option<String> = None;
+                    let mut last_exit_code: Option<i32> = Some(0);
+
+                    for (sub_idx, sub) in manifest.runs.steps.iter().enumerate() {
+                        let mut sub_ctx = expr_ctx.clone();
+                        sub_ctx.job_failed = comp_failed;
+                        sub_ctx.job_cancelled = comp_cancelled || cancel.is_cancelled();
+                        sub_ctx.set_scope("inputs", map_to_json(&inputs_ctx));
+                        sub_ctx.set_scope("env", map_to_json(job_env));
+                        sub_ctx.set_scope(
+                            "steps",
+                            serde_json::Value::Object(
+                                comp_steps_outputs
+                                    .iter()
+                                    .map(|(k, v)| (k.clone(), v.clone()))
+                                    .collect(),
+                            ),
+                        );
+                        // Preserve existing github scope fields and inject action_path
+                        let mut gh_obj = expr_ctx
+                            .scopes
+                            .get("github")
+                            .and_then(|v| v.as_object())
+                            .cloned()
+                            .unwrap_or_default();
+                        gh_obj.insert("action_path".to_string(), json!(sandbox_action_dir));
+                        sub_ctx.set_scope("github", serde_json::Value::Object(gh_obj));
+
+                        let should_run = eval_if_condition(sub.if_expr.as_deref(), &sub_ctx)
+                            .unwrap_or(!comp_failed);
+                        if !should_run {
+                            continue;
+                        }
+
+                        // Per-sub-step protocol files so outputs, env, path & state stay isolated and bubble cleanly
+                        let sub_tag = format!("{action_instance_key}-d{depth}-s{sub_idx}");
+                        let host_sub_out = host_scratch.join(format!("{sub_tag}.output"));
+                        let host_sub_env = host_scratch.join(format!("{sub_tag}.env"));
+                        let host_sub_path = host_scratch.join(format!("{sub_tag}.path"));
+                        let host_sub_state = host_scratch.join(format!("{sub_tag}.state"));
+                        let host_sub_summary = host_scratch.join(format!("{sub_tag}.summary"));
+                        for f in [
+                            &host_sub_out,
+                            &host_sub_env,
+                            &host_sub_path,
+                            &host_sub_state,
+                            &host_sub_summary,
+                        ] {
+                            let _ = std::fs::write(f, b"");
+                        }
+
+                        let mut sub_env = job_env.clone();
+                        for (k, v) in &sub.env {
+                            let val =
+                                interpolate_template(v, &sub_ctx).unwrap_or_else(|_| v.clone());
+                            sub_env.insert(k.clone(), val);
+                        }
+                        if !extra_paths.is_empty() {
+                            let mut joined = extra_paths.clone();
+                            if let Some(cur) = sub_env.get("PATH") {
+                                joined.push(cur.clone());
+                            }
+                            sub_env.insert("PATH".to_string(), joined.join(":"));
+                        }
+                        sub_env
+                            .insert("GITHUB_ACTION_PATH".to_string(), sandbox_action_dir.clone());
+                        sub_env.insert(
+                            "GITHUB_OUTPUT".to_string(),
+                            format!("{}/{sub_tag}.output", sandbox.sandbox_scratch_dir()),
+                        );
+                        sub_env.insert(
+                            "GITHUB_ENV".to_string(),
+                            format!("{}/{sub_tag}.env", sandbox.sandbox_scratch_dir()),
+                        );
+                        sub_env.insert(
+                            "GITHUB_PATH".to_string(),
+                            format!("{}/{sub_tag}.path", sandbox.sandbox_scratch_dir()),
+                        );
+                        sub_env.insert(
+                            "GITHUB_STATE".to_string(),
+                            format!("{}/{sub_tag}.state", sandbox.sandbox_scratch_dir()),
+                        );
+                        sub_env.insert(
+                            "GITHUB_STEP_SUMMARY".to_string(),
+                            format!("{}/{sub_tag}.summary", sandbox.sandbox_scratch_dir()),
+                        );
+
+                        sink.legacy_outputs.clear();
+                        sink.legacy_states.clear();
+
+                        let mut sub_outputs = BTreeMap::new();
+                        let (sub_status, sub_code, sub_err) = if let Some(nested_uses) = &sub.uses {
+                            let (nst, ncd, nouts, nerr) = self
+                                .run_uses_action(
+                                    nested_uses,
+                                    sub,
+                                    &sub_tag,
+                                    sandbox,
+                                    git,
+                                    host_workspace,
+                                    host_scratch,
+                                    summary_path,
+                                    &sub_ctx,
+                                    &mut sub_env,
+                                    job_env,
+                                    extra_paths,
+                                    action_states,
+                                    post_stack,
+                                    sink,
+                                    cancel.clone(),
+                                    depth + 1,
+                                )
+                                .await;
+                            sub_outputs.extend(nouts);
+                            (nst, ncd, nerr)
+                        } else if let Some(cmd_str) = &sub.run {
+                            let rendered = interpolate_template(cmd_str, &sub_ctx)
+                                .unwrap_or_else(|_| cmd_str.clone());
+                            let shell = sub.shell.as_deref().unwrap_or("bash");
+                            let script_name = format!("{sub_tag}.sh");
+                            let host_script = host_scratch.join(&script_name);
+                            let sandbox_script =
+                                format!("{}/{script_name}", sandbox.sandbox_scratch_dir());
+                            if let Err(e) = std::fs::write(&host_script, rendered.as_bytes()) {
+                                (
+                                    JobRunStatus::Failed,
+                                    Some(-1),
+                                    Some(format!("failed to write composite script: {e}")),
+                                )
+                            } else {
+                                let (program, args) = match shell {
+                                    "sh" => {
+                                        ("sh".to_string(), vec!["-e".to_string(), sandbox_script])
+                                    }
+                                    "python" | "python3" => {
+                                        (shell.to_string(), vec![sandbox_script])
+                                    }
+                                    _ => (
+                                        "bash".to_string(),
+                                        vec![
+                                            "--noprofile".to_string(),
+                                            "--norc".to_string(),
+                                            "-eo".to_string(),
+                                            "pipefail".to_string(),
+                                            sandbox_script,
+                                        ],
+                                    ),
+                                };
+                                let wd = match &sub.working_directory {
+                                    Some(rel) => PathBuf::from(sandbox.sandbox_workspace_dir())
+                                        .join(
+                                            interpolate_template(rel, &sub_ctx)
+                                                .unwrap_or_else(|_| rel.clone()),
+                                        ),
+                                    None => PathBuf::from(sandbox.sandbox_workspace_dir()),
+                                };
+                                let spec = CommandSpec {
+                                    program,
+                                    args,
+                                    working_dir: wd,
+                                    env: sub_env.clone(),
+                                    timeout: Some(Duration::from_secs(
+                                        sub.timeout_minutes.unwrap_or(10) * 60,
+                                    )),
+                                };
+                                match sandbox.exec(spec, sink, cancel.clone()).await {
+                                    Ok(exit) if exit.cancelled => {
+                                        (JobRunStatus::Cancelled, Some(exit.code), None)
+                                    }
+                                    Ok(exit) if exit.code == 0 => {
+                                        (JobRunStatus::Succeeded, Some(0), None)
+                                    }
+                                    Ok(exit) => (
+                                        JobRunStatus::Failed,
+                                        Some(exit.code),
+                                        Some(format!(
+                                            "Composite action '{uses}' sub-step failed (exit {})",
+                                            exit.code
+                                        )),
+                                    ),
+                                    Err(e) => (
+                                        JobRunStatus::Failed,
+                                        Some(-1),
+                                        Some(format!("Composite action error: {e}")),
+                                    ),
+                                }
+                            }
+                        } else {
+                            (JobRunStatus::Succeeded, Some(0), None)
+                        };
+
+                        // Harvest sub-step protocol files & bubble env/path/summary to parent job
+                        if let Ok(raw) = std::fs::read_to_string(&host_sub_out)
+                            && let Ok(parsed) = parse_key_value_file(&raw, false)
+                        {
+                            sub_outputs.extend(parsed);
+                        }
+                        sub_outputs.extend(std::mem::take(&mut sink.legacy_outputs));
+
+                        if let Ok(raw) = std::fs::read_to_string(&host_sub_env)
+                            && let Ok(parsed) = parse_key_value_file(&raw, true)
+                        {
+                            for (k, v) in parsed {
+                                env.insert(k.clone(), v.clone());
+                                job_env.insert(k, v);
+                            }
+                        }
+
+                        if let Ok(raw) = std::fs::read_to_string(&host_sub_path) {
+                            let new_paths: Vec<String> = raw
+                                .lines()
+                                .map(str::trim)
+                                .filter(|l| !l.is_empty())
+                                .map(ToString::to_string)
+                                .collect();
+                            for p in new_paths.into_iter().rev() {
+                                extra_paths.insert(0, p);
+                            }
+                        }
+
+                        let mut state_map = BTreeMap::new();
+                        if let Ok(raw) = std::fs::read_to_string(&host_sub_state)
+                            && let Ok(parsed) = parse_key_value_file(&raw, false)
+                        {
+                            state_map.extend(parsed);
+                        }
+                        state_map.extend(std::mem::take(&mut sink.legacy_states));
+                        if !state_map.is_empty() {
+                            action_states
+                                .entry(sub_tag.clone())
+                                .or_default()
+                                .extend(state_map);
+                        }
+
+                        if let Ok(raw) = std::fs::read_to_string(&host_sub_summary)
+                            && !raw.trim().is_empty()
+                            && let Ok(mut f) = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(summary_path)
+                        {
+                            let _ = std::io::Write::write_all(&mut f, raw.as_bytes());
+                            let _ = std::io::Write::write_all(&mut f, b"\n");
+                        }
+
+                        if let Some(sub_id) = &sub.id {
+                            let conclusion =
+                                if sub.continue_on_error && sub_status == JobRunStatus::Failed {
+                                    "success"
+                                } else {
+                                    sub_status.to_needs_result()
+                                };
+                            comp_steps_outputs.insert(
+                                sub_id.clone(),
+                                json!({
+                                    "outcome": sub_status.to_needs_result(),
+                                    "conclusion": conclusion,
+                                    "outputs": map_to_json(&sub_outputs),
+                                }),
+                            );
+                        }
+
+                        last_exit_code = sub_code;
+                        if sub_status == JobRunStatus::Cancelled {
+                            comp_cancelled = true;
+                            comp_err = sub_err;
+                            break;
+                        }
+                        if sub_status == JobRunStatus::Failed && !sub.continue_on_error {
+                            comp_failed = true;
+                            comp_err = sub_err;
+                            break;
+                        }
+                    }
+
+                    // Evaluate declared composite `outputs.<k>.value`
+                    let mut final_outputs = BTreeMap::new();
+                    if !manifest.outputs.is_empty() {
+                        let mut out_ctx = expr_ctx.clone();
+                        out_ctx.job_failed = comp_failed;
+                        out_ctx.job_cancelled = comp_cancelled;
+                        out_ctx.set_scope("inputs", map_to_json(&inputs_ctx));
+                        out_ctx.set_scope("env", map_to_json(job_env));
+                        out_ctx.set_scope(
+                            "steps",
+                            serde_json::Value::Object(
+                                comp_steps_outputs
+                                    .iter()
+                                    .map(|(k, v)| (k.clone(), v.clone()))
+                                    .collect(),
+                            ),
+                        );
+                        for (ok, spec) in &manifest.outputs {
+                            if let Some(tmpl) = &spec.value {
+                                let val = interpolate_template(tmpl, &out_ctx)
+                                    .unwrap_or_else(|_| tmpl.clone());
+                                final_outputs.insert(ok.clone(), val);
+                            }
+                        }
+                    }
+
+                    let final_status = if comp_cancelled {
+                        JobRunStatus::Cancelled
+                    } else if comp_failed {
+                        JobRunStatus::Failed
+                    } else {
+                        JobRunStatus::Succeeded
+                    };
+                    (final_status, last_exit_code, final_outputs, comp_err)
+                }
+                other => (
+                    JobRunStatus::Failed,
+                    Some(-1),
+                    BTreeMap::new(),
+                    Some(format!("unsupported action runtime '{other}'")),
+                ),
             }
-            other => (
-                JobRunStatus::Failed,
-                Some(-1),
-                Some(format!("unsupported action runtime '{other}'")),
-            ),
-        }
+        })
     }
 }
 

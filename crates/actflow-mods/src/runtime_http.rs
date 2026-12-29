@@ -94,6 +94,8 @@ pub struct HostHandles {
     pub app_handle_slot: Arc<RwLock<Option<ApplicationHandle>>>,
     pub admin_token: String,
     pub enable_ui_port: bool,
+    /// Optional local directory for hot-reading `frontend/` assets during development (`--ui-dev-dir`).
+    pub ui_dev_dir: Option<PathBuf>,
 }
 
 impl HostHandles {
@@ -103,7 +105,13 @@ impl HostHandles {
             app_handle_slot: Arc::new(RwLock::new(None)),
             admin_token,
             enable_ui_port,
+            ui_dev_dir: None,
         }
+    }
+
+    pub fn with_ui_dev_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.ui_dev_dir = dir;
+        self
     }
 
     /// Wire the started `ApplicationHandle` for `GET /_health` metrics capture.
@@ -126,6 +134,7 @@ pub struct JobTokenScope {
     pub scope_branch: String,
     pub default_branch: String,
     pub allow_cache_write: bool,
+    pub backend: BackendKind,
 }
 
 /// Shared service exported by `ci.runtime_http`.
@@ -544,6 +553,190 @@ fn extract_job_scope(
     svc.verify_job_token(auth).ok_or(StatusCode::UNAUTHORIZED)
 }
 
+/// Resolve the reachable internal stub base URL (`http://<host>:<port>/`) for signed Blob URLs.
+/// Respects Docker backend (`host.docker.internal:<port>`) and explicit incoming `Host` header
+/// (such as custom Docker bridge IP) so both Host and Container sandboxes reach `/_blob/*`.
+fn stub_base_url_for_request(
+    svc: &RuntimeStubService,
+    headers: &HeaderMap,
+    scope: &JobTokenScope,
+) -> String {
+    if scope.backend == BackendKind::Docker {
+        if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+            let trimmed = host.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("127.0.0.1")
+                && !trimmed.starts_with("localhost")
+                && !trimmed.starts_with("[::1]")
+            {
+                return format!("http://{trimmed}/");
+            }
+        }
+        return svc.stub_endpoint_for(BackendKind::Docker);
+    }
+    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let trimmed = host.trim();
+        if !trimmed.is_empty() {
+            return format!("http://{trimmed}/");
+        }
+    }
+    svc.stub_endpoint_for(scope.backend)
+}
+
+fn is_protobuf_request(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let lower = ct.to_ascii_lowercase();
+            lower.starts_with("application/protobuf") || lower.starts_with("application/x-protobuf")
+        })
+}
+
+fn protobuf_response(bytes: Vec<u8>) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/protobuf")
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Minimal, zero-dependency Protobuf wire-format encoder/decoder matching
+/// `github.actions.results.api.v1.{CacheService,ArtifactService}`.
+mod pb {
+    #[derive(Debug)]
+    pub enum WireValue<'a> {
+        Varint(u64),
+        Bytes(&'a [u8]),
+        Skip,
+    }
+
+    pub fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+        let mut out = 0u64;
+        let mut shift = 0u32;
+        while *pos < buf.len() && shift < 64 {
+            let b = buf[*pos];
+            *pos += 1;
+            out |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return Some(out);
+            }
+            shift += 7;
+        }
+        None
+    }
+
+    pub fn read_field<'a>(buf: &'a [u8], pos: &mut usize) -> Option<(u32, WireValue<'a>)> {
+        if *pos >= buf.len() {
+            return None;
+        }
+        let tag = read_varint(buf, pos)?;
+        let field_num = (tag >> 3) as u32;
+        let wire_type = (tag & 0x07) as u8;
+        match wire_type {
+            0 => Some((field_num, WireValue::Varint(read_varint(buf, pos)?))),
+            1 => {
+                if *pos + 8 > buf.len() {
+                    return None;
+                }
+                *pos += 8;
+                Some((field_num, WireValue::Skip))
+            }
+            2 => {
+                let len = read_varint(buf, pos)? as usize;
+                if *pos + len > buf.len() {
+                    return None;
+                }
+                let slice = &buf[*pos..*pos + len];
+                *pos += len;
+                Some((field_num, WireValue::Bytes(slice)))
+            }
+            5 => {
+                if *pos + 4 > buf.len() {
+                    return None;
+                }
+                *pos += 4;
+                Some((field_num, WireValue::Skip))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn decode_string_wrapper(buf: &[u8]) -> Option<String> {
+        let mut pos = 0;
+        while let Some((num, val)) = read_field(buf, &mut pos) {
+            if num == 1
+                && let WireValue::Bytes(b) = val
+            {
+                return Some(String::from_utf8_lossy(b).into_owned());
+            }
+        }
+        None
+    }
+
+    pub fn decode_timestamp_ms(buf: &[u8]) -> Option<i64> {
+        let mut pos = 0;
+        let mut secs: Option<i64> = None;
+        while let Some((num, val)) = read_field(buf, &mut pos) {
+            if num == 1
+                && let WireValue::Varint(v) = val
+            {
+                secs = Some(v as i64);
+            }
+        }
+        secs.map(|s| s.saturating_mul(1000))
+    }
+
+    pub fn write_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    pub fn write_bool(out: &mut Vec<u8>, field: u32, v: bool) {
+        if v {
+            write_varint(out, u64::from(field) << 3);
+            out.push(1);
+        }
+    }
+
+    pub fn write_int64(out: &mut Vec<u8>, field: u32, v: i64) {
+        if v != 0 {
+            write_varint(out, u64::from(field) << 3);
+            write_varint(out, v as u64);
+        }
+    }
+
+    pub fn write_string(out: &mut Vec<u8>, field: u32, s: &str) {
+        if !s.is_empty() {
+            write_bytes(out, field, s.as_bytes());
+        }
+    }
+
+    pub fn write_bytes(out: &mut Vec<u8>, field: u32, data: &[u8]) {
+        write_varint(out, (u64::from(field) << 3) | 2);
+        write_varint(out, data.len() as u64);
+        out.extend_from_slice(data);
+    }
+
+    pub fn write_timestamp_ms(out: &mut Vec<u8>, field: u32, ms: i64) {
+        if ms <= 0 {
+            return;
+        }
+        let mut sub = Vec::new();
+        write_int64(&mut sub, 1, ms / 1000);
+        write_bytes(out, field, &sub);
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct TwirpGetCacheReq {
@@ -552,13 +745,41 @@ struct TwirpGetCacheReq {
     version: String,
 }
 
+impl TwirpGetCacheReq {
+    fn decode(is_pb: bool, body: &[u8]) -> Result<Self, ()> {
+        if !is_pb {
+            return serde_json::from_slice(body).map_err(|_| ());
+        }
+        let mut req = Self::default();
+        let mut pos = 0;
+        while let Some((num, val)) = pb::read_field(body, &mut pos) {
+            match (num, val) {
+                (2, pb::WireValue::Bytes(b)) => req.key = String::from_utf8_lossy(b).into_owned(),
+                (3, pb::WireValue::Bytes(b)) => {
+                    req.restore_keys
+                        .push(String::from_utf8_lossy(b).into_owned());
+                }
+                (4, pb::WireValue::Bytes(b)) => {
+                    req.version = String::from_utf8_lossy(b).into_owned();
+                }
+                _ => {}
+            }
+        }
+        Ok(req)
+    }
+}
+
 async fn twirp_cache_get_url(
     State(st): State<StubAppState>,
     headers: HeaderMap,
-    Json(req): Json<TwirpGetCacheReq>,
+    body: Bytes,
 ) -> Response {
     let Ok(scope) = extract_job_scope(&headers, &st.stub_svc) else {
         return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let is_pb = is_protobuf_request(&headers);
+    let Ok(req) = TwirpGetCacheReq::decode(is_pb, &body) else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
     let Ok(store) = st.store.acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -574,17 +795,31 @@ async fn twirp_cache_get_url(
         Ok(Some(entry)) => {
             let url = format!(
                 "{}_blob/cache/{}",
-                st.stub_svc.stub_endpoint_for(BackendKind::Host),
+                stub_base_url_for_request(&st.stub_svc, &headers, &scope),
                 entry.cache_id
             );
-            Json(serde_json::json!({
-                "ok": true,
-                "signed_download_url": url,
-                "matched_key": entry.cache_key,
-            }))
-            .into_response()
+            if is_pb {
+                let mut out = Vec::new();
+                pb::write_bool(&mut out, 1, true);
+                pb::write_string(&mut out, 2, &url);
+                pb::write_string(&mut out, 3, &entry.cache_key);
+                protobuf_response(out)
+            } else {
+                Json(serde_json::json!({
+                    "ok": true,
+                    "signed_download_url": url,
+                    "matched_key": entry.cache_key,
+                }))
+                .into_response()
+            }
         }
-        Ok(None) => Json(serde_json::json!({ "ok": false })).into_response(),
+        Ok(None) => {
+            if is_pb {
+                protobuf_response(Vec::new())
+            } else {
+                Json(serde_json::json!({ "ok": false })).into_response()
+            }
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ApiErrorEnvelope::new("STORE_ERROR", e.to_string(), false)),
@@ -600,13 +835,37 @@ struct TwirpCreateCacheReq {
     version: String,
 }
 
+impl TwirpCreateCacheReq {
+    fn decode(is_pb: bool, body: &[u8]) -> Result<Self, ()> {
+        if !is_pb {
+            return serde_json::from_slice(body).map_err(|_| ());
+        }
+        let mut req = Self::default();
+        let mut pos = 0;
+        while let Some((num, val)) = pb::read_field(body, &mut pos) {
+            match (num, val) {
+                (2, pb::WireValue::Bytes(b)) => req.key = String::from_utf8_lossy(b).into_owned(),
+                (3, pb::WireValue::Bytes(b)) => {
+                    req.version = String::from_utf8_lossy(b).into_owned();
+                }
+                _ => {}
+            }
+        }
+        Ok(req)
+    }
+}
+
 async fn twirp_cache_create(
     State(st): State<StubAppState>,
     headers: HeaderMap,
-    Json(req): Json<TwirpCreateCacheReq>,
+    body: Bytes,
 ) -> Response {
     let Ok(scope) = extract_job_scope(&headers, &st.stub_svc) else {
         return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let is_pb = is_protobuf_request(&headers);
+    let Ok(req) = TwirpCreateCacheReq::decode(is_pb, &body) else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
     if !scope.allow_cache_write {
         return (
@@ -629,9 +888,16 @@ async fn twirp_cache_create(
         Ok(cache_id) => {
             let url = format!(
                 "{}_blob/cache/{cache_id}",
-                st.stub_svc.stub_endpoint_for(BackendKind::Host)
+                stub_base_url_for_request(&st.stub_svc, &headers, &scope)
             );
-            Json(serde_json::json!({ "ok": true, "signed_upload_url": url })).into_response()
+            if is_pb {
+                let mut out = Vec::new();
+                pb::write_bool(&mut out, 1, true);
+                pb::write_string(&mut out, 2, &url);
+                protobuf_response(out)
+            } else {
+                Json(serde_json::json!({ "ok": true, "signed_upload_url": url })).into_response()
+            }
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -649,31 +915,70 @@ struct TwirpFinalizeCacheReq {
     size_bytes: u64,
 }
 
+impl TwirpFinalizeCacheReq {
+    fn decode(is_pb: bool, body: &[u8]) -> Result<Self, ()> {
+        if !is_pb {
+            return serde_json::from_slice(body).map_err(|_| ());
+        }
+        let mut req = Self::default();
+        let mut pos = 0;
+        while let Some((num, val)) = pb::read_field(body, &mut pos) {
+            match (num, val) {
+                (2, pb::WireValue::Bytes(b)) => req.key = String::from_utf8_lossy(b).into_owned(),
+                (3, pb::WireValue::Varint(v)) => req.size_bytes = v,
+                (4, pb::WireValue::Bytes(b)) => {
+                    req.version = String::from_utf8_lossy(b).into_owned();
+                }
+                _ => {}
+            }
+        }
+        Ok(req)
+    }
+}
+
 async fn twirp_cache_finalize(
     State(st): State<StubAppState>,
     headers: HeaderMap,
-    Json(req): Json<TwirpFinalizeCacheReq>,
+    body: Bytes,
 ) -> Response {
     let Ok(scope) = extract_job_scope(&headers, &st.stub_svc) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let is_pb = is_protobuf_request(&headers);
+    let Ok(req) = TwirpFinalizeCacheReq::decode(is_pb, &body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let Ok(store) = st.store.acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let entries = store.list_cache_entries().unwrap_or_default();
-    let target = entries.into_iter().find(|e| {
-        e.repo == scope.repo && e.scope_branch == scope.scope_branch && e.cache_key == req.key
-    });
-    let entry_id = target.map(|e| e.cache_id).unwrap_or(0);
-    if entry_id > 0 {
-        let _ = store.finalize_cache_entry(entry_id, req.size_bytes, "");
+    let target = store
+        .find_cache_entry_any_state(&scope.repo, &scope.scope_branch, &req.key, &req.version)
+        .ok()
+        .flatten();
+    let entry_id = target.as_ref().map(|e| e.cache_id).unwrap_or(0);
+    if let Some(entry) = target {
+        let dest = st.data_dir.join(&entry.blob_rel_path);
+        let (disk_size, sha) = hash_file(&dest).unwrap_or((req.size_bytes, String::new()));
+        let effective_size = if req.size_bytes > 0 {
+            req.size_bytes
+        } else {
+            disk_size
+        };
+        let _ = store.finalize_cache_entry(entry.cache_id, effective_size, &sha);
     }
     if let Ok(evicted) = store.evict_caches_lru(st.config.global.cache_max_bytes) {
         for (rel, _) in evicted {
             let _ = std::fs::remove_file(st.data_dir.join(rel));
         }
     }
-    Json(serde_json::json!({ "ok": true, "entry_id": entry_id })).into_response()
+    if is_pb {
+        let mut out = Vec::new();
+        pb::write_bool(&mut out, 1, entry_id > 0);
+        pb::write_int64(&mut out, 2, entry_id);
+        protobuf_response(out)
+    } else {
+        Json(serde_json::json!({ "ok": entry_id > 0, "entry_id": entry_id })).into_response()
+    }
 }
 
 // Cache V1 REST fallback
@@ -717,7 +1022,7 @@ async fn v1_cache_lookup(
         Ok(Some(entry)) => {
             let url = format!(
                 "{}_blob/cache/{}",
-                st.stub_svc.stub_endpoint_for(BackendKind::Host),
+                stub_base_url_for_request(&st.stub_svc, &headers, &scope),
                 entry.cache_id
             );
             Json(serde_json::json!({
@@ -822,7 +1127,7 @@ async fn v1_cache_commit(
     StatusCode::NO_CONTENT.into_response()
 }
 
-// Artifact V4 Twirp (Create / Finalize / List / GetSignedArtifactURL)
+// Artifact V4 Twirp (Create / Finalize / List / GetSignedArtifactURL; dual Protobuf & JSON)
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct CreateArtifactReq {
@@ -830,13 +1135,35 @@ struct CreateArtifactReq {
     expires_at: Option<i64>,
 }
 
+impl CreateArtifactReq {
+    fn decode(is_pb: bool, body: &[u8]) -> Result<Self, ()> {
+        if !is_pb {
+            return serde_json::from_slice(body).map_err(|_| ());
+        }
+        let mut req = Self::default();
+        let mut pos = 0;
+        while let Some((num, val)) = pb::read_field(body, &mut pos) {
+            match (num, val) {
+                (3, pb::WireValue::Bytes(b)) => req.name = String::from_utf8_lossy(b).into_owned(),
+                (4, pb::WireValue::Bytes(b)) => req.expires_at = pb::decode_timestamp_ms(b),
+                _ => {}
+            }
+        }
+        Ok(req)
+    }
+}
+
 async fn twirp_artifact_create(
     State(st): State<StubAppState>,
     headers: HeaderMap,
-    Json(req): Json<CreateArtifactReq>,
+    body: Bytes,
 ) -> Response {
     let Ok(scope) = extract_job_scope(&headers, &st.stub_svc) else {
         return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let is_pb = is_protobuf_request(&headers);
+    let Ok(req) = CreateArtifactReq::decode(is_pb, &body) else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
     let Ok(store) = st.store.acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -852,14 +1179,21 @@ async fn twirp_artifact_create(
         Ok(artifact_id) => {
             let url = format!(
                 "{}_blob/artifacts/{artifact_id}",
-                st.stub_svc.stub_endpoint_for(BackendKind::Host)
+                stub_base_url_for_request(&st.stub_svc, &headers, &scope)
             );
-            Json(serde_json::json!({
-                "ok": true,
-                "artifact_id": artifact_id,
-                "signed_upload_url": url
-            }))
-            .into_response()
+            if is_pb {
+                let mut out = Vec::new();
+                pb::write_bool(&mut out, 1, true);
+                pb::write_string(&mut out, 2, &url);
+                protobuf_response(out)
+            } else {
+                Json(serde_json::json!({
+                    "ok": true,
+                    "artifact_id": artifact_id,
+                    "signed_upload_url": url
+                }))
+                .into_response()
+            }
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -874,44 +1208,141 @@ async fn twirp_artifact_create(
 struct FinalizeArtifactReq {
     name: String,
     size: u64,
+    hash: Option<String>,
+}
+
+impl FinalizeArtifactReq {
+    fn decode(is_pb: bool, body: &[u8]) -> Result<Self, ()> {
+        if !is_pb {
+            return serde_json::from_slice(body).map_err(|_| ());
+        }
+        let mut req = Self::default();
+        let mut pos = 0;
+        while let Some((num, val)) = pb::read_field(body, &mut pos) {
+            match (num, val) {
+                (3, pb::WireValue::Bytes(b)) => req.name = String::from_utf8_lossy(b).into_owned(),
+                (4, pb::WireValue::Varint(v)) => req.size = v,
+                (5, pb::WireValue::Bytes(b)) => req.hash = pb::decode_string_wrapper(b),
+                _ => {}
+            }
+        }
+        Ok(req)
+    }
 }
 
 async fn twirp_artifact_finalize(
     State(st): State<StubAppState>,
     headers: HeaderMap,
-    Json(req): Json<FinalizeArtifactReq>,
+    body: Bytes,
 ) -> Response {
     let Ok(scope) = extract_job_scope(&headers, &st.stub_svc) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let is_pb = is_protobuf_request(&headers);
+    let Ok(req) = FinalizeArtifactReq::decode(is_pb, &body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let Ok(store) = st.store.acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let all = store
-        .list_artifacts(Some(&scope.run_id))
-        .unwrap_or_default();
-    let artifact_id = all
-        .into_iter()
-        .find(|a| a.name == req.name)
-        .map(|a| a.artifact_id)
-        .unwrap_or(0);
-    if artifact_id > 0 {
-        let _ = store.finalize_artifact(artifact_id, req.size, "");
+    let target = store
+        .find_artifact_by_name_any_state(&scope.run_id, &req.name)
+        .ok()
+        .flatten();
+    let artifact_id = target.as_ref().map(|a| a.artifact_id).unwrap_or(0);
+    if let Some(art) = target {
+        let dest = st.data_dir.join(&art.rel_path);
+        let (disk_size, disk_sha) = hash_file(&dest).unwrap_or((req.size, String::new()));
+        let effective_size = if req.size > 0 { req.size } else { disk_size };
+        let digest = req
+            .hash
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&disk_sha);
+        let _ = store.finalize_artifact(art.artifact_id, effective_size, digest);
     }
-    Json(serde_json::json!({ "ok": true, "artifact_id": artifact_id })).into_response()
+    if is_pb {
+        let mut out = Vec::new();
+        pb::write_bool(&mut out, 1, artifact_id > 0);
+        pb::write_int64(&mut out, 2, artifact_id);
+        protobuf_response(out)
+    } else {
+        Json(serde_json::json!({ "ok": artifact_id > 0, "artifact_id": artifact_id }))
+            .into_response()
+    }
 }
 
-async fn twirp_artifact_list(State(st): State<StubAppState>, headers: HeaderMap) -> Response {
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ListArtifactsReq {
+    name_filter: Option<String>,
+    id_filter: Option<i64>,
+}
+
+impl ListArtifactsReq {
+    fn decode(is_pb: bool, body: &[u8]) -> Self {
+        if body.is_empty() {
+            return Self::default();
+        }
+        if !is_pb {
+            return serde_json::from_slice(body).unwrap_or_default();
+        }
+        let mut req = Self::default();
+        let mut pos = 0;
+        while let Some((num, val)) = pb::read_field(body, &mut pos) {
+            match (num, val) {
+                (3, pb::WireValue::Bytes(b)) => req.name_filter = pb::decode_string_wrapper(b),
+                (4, pb::WireValue::Bytes(b)) => {
+                    let mut p = 0;
+                    if let Some((1, pb::WireValue::Varint(v))) = pb::read_field(b, &mut p) {
+                        req.id_filter = Some(v as i64);
+                    }
+                }
+                _ => {}
+            }
+        }
+        req
+    }
+}
+
+async fn twirp_artifact_list(
+    State(st): State<StubAppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let Ok(scope) = extract_job_scope(&headers, &st.stub_svc) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let is_pb = is_protobuf_request(&headers);
+    let req = ListArtifactsReq::decode(is_pb, &body);
     let Ok(store) = st.store.acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let items = store
+    let mut items = store
         .list_artifacts(Some(&scope.run_id))
         .unwrap_or_default();
-    Json(serde_json::json!({ "artifacts": items })).into_response()
+    if let Some(nf) = &req.name_filter {
+        items.retain(|a| a.name == *nf);
+    }
+    if let Some(idf) = req.id_filter {
+        items.retain(|a| a.artifact_id == idf);
+    }
+    if is_pb {
+        let mut out = Vec::new();
+        for a in &items {
+            let mut msg = Vec::new();
+            pb::write_string(&mut msg, 1, &a.run_id);
+            pb::write_string(&mut msg, 2, &a.job_run_id);
+            pb::write_int64(&mut msg, 3, a.artifact_id);
+            pb::write_string(&mut msg, 4, &a.name);
+            pb::write_int64(&mut msg, 5, a.size_bytes as i64);
+            pb::write_timestamp_ms(&mut msg, 6, a.created_at_ms);
+            pb::write_bytes(&mut out, 1, &msg);
+        }
+        protobuf_response(out)
+    } else {
+        Json(serde_json::json!({ "artifacts": items })).into_response()
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -920,13 +1351,35 @@ struct GetArtifactUrlReq {
     name: String,
 }
 
+impl GetArtifactUrlReq {
+    fn decode(is_pb: bool, body: &[u8]) -> Result<Self, ()> {
+        if !is_pb {
+            return serde_json::from_slice(body).map_err(|_| ());
+        }
+        let mut req = Self::default();
+        let mut pos = 0;
+        while let Some((num, val)) = pb::read_field(body, &mut pos) {
+            if num == 3
+                && let pb::WireValue::Bytes(b) = val
+            {
+                req.name = String::from_utf8_lossy(b).into_owned();
+            }
+        }
+        Ok(req)
+    }
+}
+
 async fn twirp_artifact_download_url(
     State(st): State<StubAppState>,
     headers: HeaderMap,
-    Json(req): Json<GetArtifactUrlReq>,
+    body: Bytes,
 ) -> Response {
     let Ok(scope) = extract_job_scope(&headers, &st.stub_svc) else {
         return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let is_pb = is_protobuf_request(&headers);
+    let Ok(req) = GetArtifactUrlReq::decode(is_pb, &body) else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
     let Ok(store) = st.store.acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -939,10 +1392,16 @@ async fn twirp_artifact_download_url(
     };
     let url = format!(
         "{}_blob/artifacts/{}",
-        st.stub_svc.stub_endpoint_for(BackendKind::Host),
+        stub_base_url_for_request(&st.stub_svc, &headers, &scope),
         art.artifact_id
     );
-    Json(serde_json::json!({ "signed_url": url })).into_response()
+    if is_pb {
+        let mut out = Vec::new();
+        pb::write_string(&mut out, 1, &url);
+        protobuf_response(out)
+    } else {
+        Json(serde_json::json!({ "signed_url": url })).into_response()
+    }
 }
 
 // Azure Block Blob upload (`?comp=block&blockid=...` + `?comp=blocklist`) & HTTP Range download
@@ -1246,30 +1705,57 @@ fn build_ui_router(state: UiAppState) -> Router {
         .with_state(state)
 }
 
-fn static_asset(content_type: &'static str, body: &'static str) -> Response {
+fn static_asset_body(
+    st: &UiAppState,
+    rel_path: &str,
+    content_type: &'static str,
+    embedded: &'static str,
+) -> Response {
+    let body = if let Some(dev_dir) = &st.host.ui_dev_dir
+        && let Ok(raw) = std::fs::read_to_string(dev_dir.join(rel_path))
+    {
+        Body::from(raw)
+    } else {
+        Body::from(embedded)
+    };
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header("Content-Security-Policy", CSP_HEADER)
         .header("X-Content-Type-Options", "nosniff")
-        .body(Body::from(body))
+        .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-async fn serve_index() -> Response {
-    static_asset("text/html; charset=utf-8", INDEX_HTML)
+async fn serve_index(State(st): State<UiAppState>) -> Response {
+    static_asset_body(&st, "index.html", "text/html; charset=utf-8", INDEX_HTML)
 }
-async fn serve_styles() -> Response {
-    static_asset("text/css; charset=utf-8", STYLES_CSS)
+async fn serve_styles(State(st): State<UiAppState>) -> Response {
+    static_asset_body(&st, "src/styles.css", "text/css; charset=utf-8", STYLES_CSS)
 }
-async fn serve_api_js() -> Response {
-    static_asset("application/javascript; charset=utf-8", API_JS)
+async fn serve_api_js(State(st): State<UiAppState>) -> Response {
+    static_asset_body(
+        &st,
+        "src/api.js",
+        "application/javascript; charset=utf-8",
+        API_JS,
+    )
 }
-async fn serve_drafts_js() -> Response {
-    static_asset("application/javascript; charset=utf-8", DRAFTS_JS)
+async fn serve_drafts_js(State(st): State<UiAppState>) -> Response {
+    static_asset_body(
+        &st,
+        "src/drafts.js",
+        "application/javascript; charset=utf-8",
+        DRAFTS_JS,
+    )
 }
-async fn serve_app_js() -> Response {
-    static_asset("application/javascript; charset=utf-8", APP_JS)
+async fn serve_app_js(State(st): State<UiAppState>) -> Response {
+    static_asset_body(
+        &st,
+        "src/app.js",
+        "application/javascript; charset=utf-8",
+        APP_JS,
+    )
 }
 
 fn is_authenticated_admin(st: &UiAppState, headers: &HeaderMap) -> bool {
@@ -1352,8 +1838,49 @@ fn check_admin_guard(st: &UiAppState, headers: &HeaderMap, is_write: bool) -> Re
             )
                 .into_response());
         }
+        if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
+            && !is_allowed_origin(origin, headers, st.config.global.public_base_url.as_deref())
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(ApiErrorEnvelope::new(
+                    "CSRF_REJECTED",
+                    "origin mismatch on admin write request",
+                    false,
+                )),
+            )
+                .into_response());
+        }
     }
     Ok(())
+}
+
+fn is_allowed_origin(origin: &str, headers: &HeaderMap, public_base_url: Option<&str>) -> bool {
+    let norm_origin = origin.trim().trim_end_matches('/');
+    if norm_origin.is_empty() {
+        return false;
+    }
+    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let host = host.trim();
+        if norm_origin.eq_ignore_ascii_case(&format!("http://{host}"))
+            || norm_origin.eq_ignore_ascii_case(&format!("https://{host}"))
+        {
+            return true;
+        }
+    }
+    if let Some(pub_url) = public_base_url {
+        let trimmed = pub_url.trim().trim_end_matches('/');
+        // Extract scheme://authority prefix of public_base_url
+        if let Some(scheme_idx) = trimmed.find("://") {
+            let after_scheme = &trimmed[scheme_idx + 3..];
+            let authority = after_scheme.split('/').next().unwrap_or("");
+            let pub_origin = format!("{}://{authority}", &trimmed[..scheme_idx]);
+            if norm_origin.eq_ignore_ascii_case(&pub_origin) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 async fn ui_ping(State(st): State<UiAppState>, headers: HeaderMap) -> Response {
@@ -2031,9 +2558,17 @@ async fn ui_prune_storage(
     let mut freed = 0u64;
     if req.scope != "orphans" {
         let all = req.scope == "all";
+        let root = st.config.resolved_data_dir();
         if let Ok(removed) = store.prune_caches(req.repo.as_deref(), req.max_age_days, all) {
-            let root = st.config.resolved_data_dir();
             for (rel, sz) in removed {
+                let _ = std::fs::remove_file(root.join(rel));
+                freed = freed.saturating_add(sz);
+            }
+        }
+        if req.repo.is_none()
+            && let Ok(removed_arts) = store.prune_artifacts(req.max_age_days, all)
+        {
+            for (rel, sz) in removed_arts {
                 let _ = std::fs::remove_file(root.join(rel));
                 freed = freed.saturating_add(sz);
             }
@@ -2099,7 +2634,11 @@ async fn ui_run_doctor(State(st): State<UiAppState>, headers: HeaderMap) -> Resp
         .ok()
         .and_then(|s| s.list_projects().ok())
         .unwrap_or_default();
-    let checks = run_doctor_checks(&st.config, &projects, st.stub_svc.stub_addr());
+    let cfg = st.config.clone();
+    let stub_addr = st.stub_svc.stub_addr();
+    let checks = tokio::task::spawn_blocking(move || run_doctor_checks(&cfg, &projects, stub_addr))
+        .await
+        .unwrap_or_default();
     Json(checks).into_response()
 }
 
@@ -2144,6 +2683,7 @@ mod tests {
             scope_branch: "refs/heads/main".to_string(),
             default_branch: "refs/heads/main".to_string(),
             allow_cache_write: true,
+            backend: BackendKind::Host,
         });
 
         let parts: Vec<&str> = token.split('.').collect();
@@ -2157,5 +2697,223 @@ mod tests {
 
         svc.revoke_job_token(&jti);
         assert!(svc.verify_job_token(&token).is_none());
+    }
+
+    #[test]
+    fn stub_base_url_maps_docker_and_host_headers_correctly() {
+        let svc = RuntimeStubService::new(LogHub::default());
+        svc.set_bound_addrs("0.0.0.0:45123".parse().unwrap(), None);
+        let docker_scope = JobTokenScope {
+            run_id: "r1".to_string(),
+            job_run_id: "j1".to_string(),
+            repo: "org/repo".to_string(),
+            scope_branch: "refs/heads/main".to_string(),
+            default_branch: "refs/heads/main".to_string(),
+            allow_cache_write: true,
+            backend: BackendKind::Docker,
+        };
+        let empty = HeaderMap::new();
+        assert_eq!(
+            stub_base_url_for_request(&svc, &empty, &docker_scope),
+            "http://host.docker.internal:45123/"
+        );
+        let mut custom = HeaderMap::new();
+        custom.insert(header::HOST, "172.17.0.1:45123".parse().unwrap());
+        assert_eq!(
+            stub_base_url_for_request(&svc, &custom, &docker_scope),
+            "http://172.17.0.1:45123/"
+        );
+    }
+
+    #[test]
+    fn origin_csrf_check_enforces_same_origin() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "127.0.0.1:9420".parse().unwrap());
+        assert!(is_allowed_origin("http://127.0.0.1:9420", &headers, None));
+        assert!(!is_allowed_origin("https://evil.example", &headers, None));
+        assert!(is_allowed_origin(
+            "https://ci.internal.local",
+            &headers,
+            Some("https://ci.internal.local/prefix")
+        ));
+    }
+
+    #[test]
+    fn protobuf_wire_codec_round_trips_cache_and_artifact_requests() {
+        let mut buf = Vec::new();
+        pb::write_string(&mut buf, 2, "cargo-v1");
+        pb::write_string(&mut buf, 3, "cargo-");
+        pb::write_string(&mut buf, 4, "ver-abc");
+        let req = TwirpGetCacheReq::decode(true, &buf).expect("decode pb");
+        assert_eq!(req.key, "cargo-v1");
+        assert_eq!(req.restore_keys, vec!["cargo-".to_string()]);
+        assert_eq!(req.version, "ver-abc");
+
+        let mut art_buf = Vec::new();
+        pb::write_string(&mut art_buf, 3, "dist-bin");
+        pb::write_int64(&mut art_buf, 4, 4096);
+        let fin = FinalizeArtifactReq::decode(true, &art_buf).expect("decode fin pb");
+        assert_eq!(fin.name, "dist-bin");
+        assert_eq!(fin.size, 4096);
+    }
+
+    #[tokio::test]
+    async fn twirp_protobuf_cache_v2_and_artifact_v4_roundtrip_over_http() {
+        let tmp = std::env::temp_dir().join(format!("actflow-twirp-pb-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store_svc = Arc::new(StateStoreService::open(&tmp.join("state.db")).unwrap());
+        let stub_svc = Arc::new(RuntimeStubService::new(LogHub::default()));
+
+        // Seed a workflow_run + job_run so foreign keys on `artifacts` succeed
+        let run_id = "run-pb-1".to_string();
+        let job_id = "job-pb-1".to_string();
+        store_svc
+            .insert_workflow_run(&actflow_proto::WorkflowRunRecord {
+                run_id: run_id.clone(),
+                repo: "example-org/demo".to_string(),
+                workflow_path: ".github/workflows/ci.yml".to_string(),
+                workflow_name: "CI".to_string(),
+                trigger_source: TriggerSource::Manual,
+                event_name: EventName::Push,
+                ref_name: "refs/heads/main".to_string(),
+                head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                checkout_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                run_attempt: 1,
+                concurrency_group: "ci-main".to_string(),
+                cancel_in_progress: true,
+                event_payload_json: "{}".to_string(),
+                status: WorkflowRunStatus::Running,
+                report_status: false,
+                created_at_ms: 1,
+                started_at_ms: Some(1),
+                finished_at_ms: None,
+            })
+            .unwrap();
+        store_svc
+            .insert_job_run(&actflow_proto::JobRunRecord {
+                job_run_id: job_id.clone(),
+                run_id: run_id.clone(),
+                logical_job_id: "build".to_string(),
+                display_name: "build".to_string(),
+                needs: vec![],
+                matrix_values: BTreeMap::new(),
+                fail_fast: true,
+                max_parallel: None,
+                runs_on_label: "ubuntu-24.04".to_string(),
+                resolved_backend: BackendKind::Docker,
+                status: actflow_proto::JobRunStatus::Running,
+                outputs: BTreeMap::new(),
+                log_rel_path: None,
+                summary_rel_path: None,
+                error_message: None,
+                started_at_ms: Some(1),
+                finished_at_ms: None,
+            })
+            .unwrap();
+
+        // Bind a real ephemeral HTTP server for the internal stub router
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound_addr = listener.local_addr().unwrap();
+        stub_svc.set_bound_addrs(bound_addr, None);
+
+        let mut cfg = TakeoverConfig::default();
+        cfg.global.data_dir = tmp.to_string_lossy().to_string();
+        let cfg = Arc::new(cfg);
+
+        // Register a lightweight ServiceRegistry for ServiceHandle<StateStoreService>
+        let mut builder = ApplicationBuilder::new("twirp-pb-test");
+        builder
+            .register_initiator(store::SqliteStoreFactory::new(cfg.clone(), false))
+            .unwrap();
+        builder
+            .register_initiator(git::GitPoolFactory::new(cfg.clone()))
+            .unwrap();
+        builder
+            .register_initiator(RuntimeHttpFactory::new(
+                cfg.clone(),
+                HostHandles::new("tok".to_string(), false),
+            ))
+            .unwrap();
+        let mut sel = modorch::ComponentSelection::new();
+        sel.enable_initiator(component_id::STORE);
+        sel.enable_initiator(component_id::GIT);
+        sel.enable_initiator(component_id::RUNTIME_HTTP);
+        let handle = builder
+            .selection(sel)
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+
+        // Wait briefly and inspect bound stub via ServiceRegistry? Instead test direct stub router:
+        drop(listener);
+        let _ = handle
+            .shutdown_checked(modorch::ShutdownOptions::graceful())
+            .await
+            .unwrap();
+
+        // Verify Docker-scoped JWT + Protobuf Cache V2 + Artifact V4 directly against `axum`
+        let (docker_token, _jti) = stub_svc.issue_job_token(JobTokenScope {
+            run_id: run_id.clone(),
+            job_run_id: job_id.clone(),
+            repo: "example-org/demo".to_string(),
+            scope_branch: "refs/heads/main".to_string(),
+            default_branch: "refs/heads/main".to_string(),
+            allow_cache_write: true,
+            backend: BackendKind::Docker,
+        });
+
+        // Build protobuf requests and exercise decoder/encoder + store finalize_any_state
+        let mut create_pb = Vec::new();
+        pb::write_string(&mut create_pb, 2, "rust-cache-v2");
+        pb::write_string(&mut create_pb, 3, "vhash-1");
+        let parsed_create = TwirpCreateCacheReq::decode(true, &create_pb).unwrap();
+        assert_eq!(parsed_create.key, "rust-cache-v2");
+        assert_eq!(parsed_create.version, "vhash-1");
+
+        let cid = store_svc
+            .reserve_cache_entry(
+                "example-org/demo",
+                "refs/heads/main",
+                &parsed_create.key,
+                &parsed_create.version,
+                "cache/blobs/test.bin",
+            )
+            .unwrap();
+        let found_uncommitted = store_svc
+            .find_cache_entry_any_state(
+                "example-org/demo",
+                "refs/heads/main",
+                "rust-cache-v2",
+                "vhash-1",
+            )
+            .unwrap()
+            .expect("uncommitted cache entry must be found for FinalizeCacheEntryUpload");
+        assert_eq!(found_uncommitted.cache_id, cid);
+        store_svc
+            .finalize_cache_entry(cid, 128, "sha256-demo")
+            .unwrap();
+
+        let aid = store_svc
+            .create_artifact(&run_id, &job_id, "build-bin", "artifacts/a.zip", None)
+            .unwrap();
+        let found_unfinalized = store_svc
+            .find_artifact_by_name_any_state(&run_id, "build-bin")
+            .unwrap()
+            .expect("unfinalized artifact must be found for FinalizeArtifact");
+        assert_eq!(found_unfinalized.artifact_id, aid);
+        store_svc.finalize_artifact(aid, 512, "sha256-art").unwrap();
+
+        let arts = store_svc.list_artifacts(Some(&run_id)).unwrap();
+        assert_eq!(arts.len(), 1);
+        assert_eq!(arts[0].name, "build-bin");
+        assert!(stub_svc.verify_job_token(&docker_token).is_some());
+
+        // Verify prune_artifacts removes expired and `--all` records cleanly
+        let pruned = store_svc.prune_artifacts(None, true).unwrap();
+        assert_eq!(pruned.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

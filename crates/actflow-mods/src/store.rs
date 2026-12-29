@@ -1055,6 +1055,42 @@ impl StateStoreService {
         Ok(out)
     }
 
+    /// Locate a cache entry regardless of `committed` status (for `FinalizeCacheEntryUpload`).
+    pub fn find_cache_entry_any_state(
+        &self,
+        repo: &str,
+        scope_branch: &str,
+        cache_key: &str,
+        version_hash: &str,
+    ) -> Result<Option<CacheEntryRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        if version_hash.is_empty() {
+            conn.query_row(
+                "SELECT cache_id, repo, scope_branch, cache_key, version_hash, blob_sha256,
+                        blob_rel_path, size_bytes, committed, last_hit_at_ms, created_at_ms
+                 FROM cache_entries
+                 WHERE repo = ?1 AND scope_branch = ?2 AND cache_key = ?3
+                 ORDER BY cache_id DESC LIMIT 1",
+                params![repo, scope_branch, cache_key],
+                map_cache_row,
+            )
+            .optional()
+            .map_err(StoreError::from)
+        } else {
+            conn.query_row(
+                "SELECT cache_id, repo, scope_branch, cache_key, version_hash, blob_sha256,
+                        blob_rel_path, size_bytes, committed, last_hit_at_ms, created_at_ms
+                 FROM cache_entries
+                 WHERE repo = ?1 AND scope_branch = ?2 AND cache_key = ?3 AND version_hash = ?4
+                 ORDER BY cache_id DESC LIMIT 1",
+                params![repo, scope_branch, cache_key, version_hash],
+                map_cache_row,
+            )
+            .optional()
+            .map_err(StoreError::from)
+        }
+    }
+
     /// Evict least-recently-hit cache entries until total committed bytes <= `max_bytes`.
     /// Returns evicted blob relative paths for physical disk removal.
     pub fn evict_caches_lru(&self, max_bytes: u64) -> Result<Vec<(String, u64)>, StoreError> {
@@ -1208,6 +1244,64 @@ impl StateStoreService {
             }
         }
         Ok(out)
+    }
+
+    /// Locate an artifact by `(run_id, name)` regardless of `finalized` status (for `FinalizeArtifact`).
+    pub fn find_artifact_by_name_any_state(
+        &self,
+        run_id: &str,
+        name: &str,
+    ) -> Result<Option<ArtifactRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT artifact_id, run_id, job_run_id, name, rel_path, size_bytes,
+                    digest_sha256, finalized, expires_at_ms, created_at_ms
+             FROM artifacts WHERE run_id = ?1 AND name = ?2",
+            params![run_id, name],
+            map_artifact_row,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// Prune expired (or all / age-exceeded) artifacts and return `(rel_path, size_bytes)` to delete from disk.
+    pub fn prune_artifacts(
+        &self,
+        max_age_days: Option<u64>,
+        all: bool,
+    ) -> Result<Vec<(String, u64)>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_ms();
+        let cutoff = max_age_days.map(|d| now.saturating_sub((d as i64) * 86_400_000));
+        let mut to_remove: Vec<(i64, String, u64)> = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT artifact_id, rel_path, size_bytes, expires_at_ms, created_at_ms FROM artifacts",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, rel, sz, expires_at, created_at) = row?;
+                let expired = expires_at.is_some_and(|exp| exp <= now);
+                let aged = cutoff.is_some_and(|c| created_at < c);
+                if all || expired || aged {
+                    to_remove.push((id, rel, sz));
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        for (id, rel, sz) in to_remove {
+            conn.execute("DELETE FROM artifacts WHERE artifact_id = ?1", params![id])?;
+            removed.push((rel, sz));
+        }
+        Ok(removed)
     }
 
     pub fn storage_byte_totals(&self) -> Result<(u64, u64), StoreError> {
