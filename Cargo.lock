@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "actflow"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "actflow-mods",
  "actflow-proto",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "actflow-mods"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "actflow-proto",
  "actflow-workflow",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "actflow-proto"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "chrono",
  "indexmap",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "actflow-workflow"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "actflow-proto",
  "aho-corasick",
