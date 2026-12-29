@@ -64,6 +64,39 @@ assert.equal(goodRes.valid, true);
 assert.deepEqual(goodRes.payload.secret_refs, { CARGO_TOKEN: 'env:LOCAL_CARGO_TOKEN' });
 assert.deepEqual(goodRes.payload.vars, { CI_TAKEOVER_MODE: 'true' });
 
+// 2b. Phase 2 Environments preservation on edit + plaintext secret rejection inside environments
+const envProjDraft = createProjectDraft({
+  repo: 'example-org/prod-app',
+  enabled: true,
+  branches: ['main'],
+  tags: [],
+  poll_prs: false,
+  fork_pr_policy: 'skip',
+  workflows: [],
+  cancel_in_progress: true,
+  secret_refs: {},
+  vars: {},
+  environments: {
+    production: {
+      require_approval: true,
+      vars: { RING: 'prod' },
+      secrets: { DEPLOY_KEY: 'env:LOCAL_DEPLOY_KEY' },
+    },
+  },
+  config_version: 2,
+});
+const envGood = validateProjectDraft(envProjDraft);
+assert.equal(envGood.valid, true);
+assert.equal(envGood.payload.environments.production.require_approval, true);
+assert.equal(envGood.payload.environments.production.secrets.DEPLOY_KEY, 'env:LOCAL_DEPLOY_KEY');
+
+envProjDraft.environmentsText = JSON.stringify({
+  production: { require_approval: true, secrets: { DEPLOY_KEY: 'plaintext_bad' } },
+});
+const envBad = validateProjectDraft(envProjDraft);
+assert.equal(envBad.valid, false);
+assert.ok(envBad.errors.some((e) => e.includes('env:HOST_ENV_NAME')));
+
 // 3. Draft store reset on modal close/cancel
 const store = createDraftStore();
 store.openProject(null);

@@ -866,6 +866,10 @@ function renderModalContent() {
           <label class="form-label" for="fld-proj-vars">Vars 变量（每行 KEY=VALUE）</label>
           <textarea id="fld-proj-vars" class="textarea mono" rows="2" data-draft="project.varsText">${escapeHtml(draft.varsText)}</textarea>
         </div>
+        <div class="form-field is-full">
+          <label class="form-label" for="fld-proj-envs">受保护环境 Environments（可选 JSON，支持 require_approval / vars / env: secrets）</label>
+          <textarea id="fld-proj-envs" class="textarea mono" rows="3" placeholder='{"production":{"require_approval":true,"vars":{"RING":"prod"},"secrets":{"KEY":"env:PROD_KEY"}}}' data-draft="project.environmentsText">${escapeHtml(draft.environmentsText)}</textarea>
+        </div>
         <div class="form-field is-full"><div class="form-error">${escapeHtml(draft.errors.join('；'))}</div></div>
       </div>`;
     dom.modalFooter.innerHTML =

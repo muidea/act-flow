@@ -8,7 +8,9 @@ use petgraph::graph::DiGraph;
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::ir::{EventFilterSpec, JobSpec, StrategySpec, WorkflowIr};
+use crate::ir::{
+    CallSecretsPolicy, EventFilterSpec, JobSecretsSpec, JobSpec, StrategySpec, WorkflowIr,
+};
 
 /// Errors during DAG validation, Matrix expansion, or Reusable Workflow (`workflow_call`) resolution.
 #[derive(Debug, Error)]
@@ -351,6 +353,43 @@ where
             }
         }
 
+        // Resolve Phase 2 `secrets:` isolation & key-remapping policy per GitHub Actions spec
+        let caller_secrets_policy = match &caller_spec.secrets {
+            Some(s) if s.is_inherit() => CallSecretsPolicy::Inherit,
+            Some(JobSecretsSpec::Map(m)) => {
+                let mut mapping = BTreeMap::new();
+                for (callee_key, expr_val) in m {
+                    if let Some(src_key) = extract_secret_ref_name(expr_val) {
+                        mapping.insert(callee_key.clone(), src_key);
+                    }
+                }
+                for (req_key, spec) in &call_spec.secrets {
+                    if spec.required && !mapping.contains_key(req_key) {
+                        return Err(PlanError::ReusableWorkflow {
+                            uses: uses_ref.clone(),
+                            message: format!("missing required workflow_call secret '{req_key}'"),
+                        });
+                    }
+                }
+                CallSecretsPolicy::Mapped { mapping }
+            }
+            _ => {
+                for (req_key, spec) in &call_spec.secrets {
+                    if spec.required {
+                        return Err(PlanError::ReusableWorkflow {
+                            uses: uses_ref.clone(),
+                            message: format!(
+                                "missing required workflow_call secret '{req_key}' (no secrets passed)"
+                            ),
+                        });
+                    }
+                }
+                CallSecretsPolicy::Mapped {
+                    mapping: BTreeMap::new(),
+                }
+            }
+        };
+
         // Recursively expand nested reusable workflows inside callee
         visited.push(uses_ref.clone());
         let expanded_callee = expand_reusable_inner(&parsed_callee, loader, visited, depth + 1)?;
@@ -409,6 +448,12 @@ where
             }
             job.call_inputs = merged_inputs;
 
+            // Compose secret scoping policy across nested reusable workflow calls
+            job.call_secrets_policy = Some(compose_secrets_policy(
+                &caller_secrets_policy,
+                job.call_secrets_policy.as_ref(),
+            ));
+
             out.jobs.insert(ns_id, job);
         }
 
@@ -437,6 +482,52 @@ where
     }
 
     Ok(out)
+}
+
+/// Extract source secret identifier from `${{ secrets.FOO }}` or `secrets.FOO`.
+fn extract_secret_ref_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix("${{")
+        .and_then(|s| s.strip_suffix("}}"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    let key = inner.strip_prefix("secrets.")?.trim();
+    if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        Some(key.to_string())
+    } else {
+        None
+    }
+}
+
+fn compose_secrets_policy(
+    outer: &CallSecretsPolicy,
+    inner: Option<&CallSecretsPolicy>,
+) -> CallSecretsPolicy {
+    match (outer, inner) {
+        (CallSecretsPolicy::Inherit, None) => CallSecretsPolicy::Inherit,
+        (CallSecretsPolicy::Inherit, Some(p)) => p.clone(),
+        (CallSecretsPolicy::Mapped { mapping }, None) => CallSecretsPolicy::Mapped {
+            mapping: mapping.clone(),
+        },
+        (CallSecretsPolicy::Mapped { mapping }, Some(CallSecretsPolicy::Inherit)) => {
+            CallSecretsPolicy::Mapped {
+                mapping: mapping.clone(),
+            }
+        }
+        (
+            CallSecretsPolicy::Mapped { mapping: outer_map },
+            Some(CallSecretsPolicy::Mapped { mapping: inner_map }),
+        ) => {
+            let mut composed = BTreeMap::new();
+            for (inner_k, via_k) in inner_map {
+                if let Some(root_k) = outer_map.get(via_k) {
+                    composed.insert(inner_k.clone(), root_k.clone());
+                }
+            }
+            CallSecretsPolicy::Mapped { mapping: composed }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -648,5 +739,74 @@ jobs:
         let cyclic = WorkflowIr::parse_yaml(cyclic_yaml).unwrap();
         let mut cyclic_loader = |_: &str| Ok(cyclic_yaml.to_string());
         assert!(expand_reusable_workflows(&cyclic, &mut cyclic_loader).is_err());
+    }
+
+    #[test]
+    fn enforces_reusable_workflow_secrets_isolation_and_explicit_mapping() {
+        let callee_yaml = r#"
+name: Secret Callee
+on:
+  workflow_call:
+    secrets:
+      DEPLOY_TOKEN:
+        required: true
+jobs:
+  ship:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"#;
+        // 1. Explicit key remapping `${{ secrets.ROOT_TOKEN }}` -> `DEPLOY_TOKEN`
+        let caller_mapped = WorkflowIr::parse_yaml(
+            r#"
+name: Caller Mapped
+on: push
+jobs:
+  call:
+    uses: ./.github/workflows/secret.yml
+    secrets:
+      DEPLOY_TOKEN: ${{ secrets.ROOT_TOKEN }}
+"#,
+        )
+        .unwrap();
+        let mut loader = |_: &str| Ok(callee_yaml.to_string());
+        let expanded = expand_reusable_workflows(&caller_mapped, &mut loader).unwrap();
+        assert_eq!(
+            expanded.jobs["call__ship"].call_secrets_policy,
+            Some(CallSecretsPolicy::Mapped {
+                mapping: BTreeMap::from([("DEPLOY_TOKEN".to_string(), "ROOT_TOKEN".to_string())])
+            })
+        );
+
+        // 2. `secrets: inherit`
+        let caller_inherit = WorkflowIr::parse_yaml(
+            r#"
+name: Caller Inherit
+on: push
+jobs:
+  call:
+    uses: ./.github/workflows/secret.yml
+    secrets: inherit
+"#,
+        )
+        .unwrap();
+        let expanded_inh = expand_reusable_workflows(&caller_inherit, &mut loader).unwrap();
+        assert_eq!(
+            expanded_inh.jobs["call__ship"].call_secrets_policy,
+            Some(CallSecretsPolicy::Inherit)
+        );
+
+        // 3. Missing required secret rejected
+        let caller_missing = WorkflowIr::parse_yaml(
+            r#"
+name: Caller Missing
+on: push
+jobs:
+  call:
+    uses: ./.github/workflows/secret.yml
+"#,
+        )
+        .unwrap();
+        assert!(expand_reusable_workflows(&caller_missing, &mut loader).is_err());
     }
 }

@@ -141,6 +141,19 @@ impl JobSecretsSpec {
     }
 }
 
+/// Post-expansion secret scoping policy for jobs expanded from a Reusable Workflow (`workflow_call`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum CallSecretsPolicy {
+    /// `secrets: inherit` — callee receives all caller project secrets.
+    Inherit,
+    /// Explicit or empty mapping (`callee_secret_key -> caller_secret_key`).
+    Mapped {
+        #[serde(default)]
+        mapping: BTreeMap<String, String>,
+    },
+}
+
 /// Job-level service container specification (`jobs.<id>.services.<service_id>`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -265,6 +278,9 @@ pub struct JobSpec {
     /// Internal (post-expansion): inputs injected from `workflow_call`.
     #[serde(rename = "x-actflow-inputs")]
     pub call_inputs: BTreeMap<String, serde_json::Value>,
+    /// Internal (post-expansion): secret isolation / key-remapping policy from `workflow_call`.
+    #[serde(rename = "x-actflow-secrets-policy")]
+    pub call_secrets_policy: Option<CallSecretsPolicy>,
     /// Internal (post-expansion): marks a zero-cost coordinator aggregator job for a reusable workflow call.
     #[serde(rename = "x-actflow-reusable-aggregator")]
     pub is_reusable_aggregator: bool,

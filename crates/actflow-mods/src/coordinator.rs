@@ -11,8 +11,9 @@ use actflow_proto::{
     WorkflowRunStatus, component_id, topic,
 };
 use actflow_workflow::{
-    ExprContext, WorkflowIr, eval_if_condition, expand_matrix, expand_reusable_workflows,
-    interpolate_template, matches_event_filter, reduce_matrix_result, topological_job_order,
+    CallSecretsPolicy, ExprContext, WorkflowIr, eval_if_condition, expand_matrix,
+    expand_reusable_workflows, interpolate_template, matches_event_filter, reduce_matrix_result,
+    topological_job_order,
 };
 use dashmap::DashMap;
 use modorch::prelude::*;
@@ -1204,15 +1205,28 @@ impl CoordinatorLaneHandler {
                     );
                 }
 
-                // Merge project vars/secrets with environment-scoped overrides (never leak secrets on Fork PRs)
+                // Merge project vars/secrets with reusable-workflow secret scoping & environment overrides
                 let mut merged_vars = project.as_ref().map(|p| p.vars.clone()).unwrap_or_default();
-                let mut merged_secrets = if is_fork_pr {
+                let base_secrets = if is_fork_pr {
                     BTreeMap::new()
                 } else {
                     project
                         .as_ref()
                         .map(|p| p.secret_refs.clone())
                         .unwrap_or_default()
+                };
+                let mut merged_secrets = match job_spec.and_then(|s| s.call_secrets_policy.as_ref())
+                {
+                    Some(CallSecretsPolicy::Mapped { mapping }) => {
+                        let mut scoped = BTreeMap::new();
+                        for (callee_key, caller_key) in mapping {
+                            if let Some(env_ref) = base_secrets.get(caller_key) {
+                                scoped.insert(callee_key.clone(), env_ref.clone());
+                            }
+                        }
+                        scoped
+                    }
+                    Some(CallSecretsPolicy::Inherit) | None => base_secrets,
                 };
                 if let Some(ec) = env_cfg {
                     for (k, v) in &ec.vars {

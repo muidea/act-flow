@@ -530,6 +530,23 @@ impl StateStoreService {
                     lines.push(format!("{k} = {v:?}"));
                 }
             }
+            for (env_name, env_cfg) in &p.environments {
+                lines.push(String::new());
+                lines.push(format!("[projects.environments.{env_name}]"));
+                lines.push(format!("require_approval = {}", env_cfg.require_approval));
+                if !env_cfg.vars.is_empty() {
+                    lines.push(format!("[projects.environments.{env_name}.vars]"));
+                    for (k, v) in &env_cfg.vars {
+                        lines.push(format!("{k} = {v:?}"));
+                    }
+                }
+                if !env_cfg.secrets.is_empty() {
+                    lines.push(format!("[projects.environments.{env_name}.secrets]"));
+                    for (k, v) in &env_cfg.secrets {
+                        lines.push(format!("{k} = {v:?}"));
+                    }
+                }
+            }
             blocks.push(lines.join("\n"));
         }
         Ok(blocks.join("\n\n") + "\n")
@@ -1835,5 +1852,58 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(other_pr.cache_id, id_main);
+    }
+
+    #[test]
+    fn export_projects_toml_includes_protected_environments_roundtrip() {
+        let store = StateStoreService::open_in_memory().unwrap();
+        let mut envs = BTreeMap::new();
+        envs.insert(
+            "production".to_string(),
+            actflow_proto::EnvironmentConfig {
+                require_approval: true,
+                vars: BTreeMap::from([("RING".to_string(), "prod".to_string())]),
+                secrets: BTreeMap::from([(
+                    "DEPLOY_KEY".to_string(),
+                    "env:LOCAL_DEPLOY_KEY".to_string(),
+                )]),
+            },
+        );
+        store
+            .create_project(&UpsertProjectRequest {
+                repo: "example-org/env-export".to_string(),
+                enabled: true,
+                branches: vec!["main".to_string()],
+                tags: vec![],
+                poll_prs: true,
+                fork_pr_policy: ForkPrPolicy::Skip,
+                workflows: vec![],
+                cancel_in_progress: true,
+                secret_refs: BTreeMap::new(),
+                vars: BTreeMap::new(),
+                environments: envs,
+                config_version: 0,
+            })
+            .unwrap();
+
+        let toml_text = store.export_projects_toml().unwrap();
+        assert!(toml_text.contains("[projects.environments.production]"));
+        assert!(toml_text.contains("require_approval = true"));
+        let tmp =
+            std::env::temp_dir().join(format!("actflow-toml-rt-{}.toml", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, &toml_text).unwrap();
+        let parsed = TakeoverConfig::load_from_path(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(parsed.projects.len(), 1);
+        let prod = parsed.projects[0]
+            .environments
+            .get("production")
+            .expect("production environment exported");
+        assert!(prod.require_approval);
+        assert_eq!(prod.vars.get("RING").map(String::as_str), Some("prod"));
+        assert_eq!(
+            prod.secrets.get("DEPLOY_KEY").map(String::as_str),
+            Some("env:LOCAL_DEPLOY_KEY")
+        );
     }
 }

@@ -44,6 +44,11 @@ export function formatKvLines(map) {
     .join('\n');
 }
 
+export function formatEnvironmentsJson(envs) {
+  if (!envs || typeof envs !== 'object' || Object.keys(envs).length === 0) return '';
+  return JSON.stringify(envs, null, 2);
+}
+
 export function createProjectDraft(existing) {
   if (!existing) {
     return {
@@ -58,6 +63,7 @@ export function createProjectDraft(existing) {
       cancel_in_progress: true,
       secretRefsText: '',
       varsText: '',
+      environmentsText: '',
       config_version: 0,
       dirty: false,
       errors: [],
@@ -75,6 +81,7 @@ export function createProjectDraft(existing) {
     cancel_in_progress: Boolean(existing.cancel_in_progress),
     secretRefsText: formatKvLines(existing.secret_refs || {}),
     varsText: formatKvLines(existing.vars || {}),
+    environmentsText: formatEnvironmentsJson(existing.environments || {}),
     config_version: Number(existing.config_version || 1),
     dirty: false,
     errors: [],
@@ -113,6 +120,50 @@ export function validateProjectDraft(draft) {
     errors.push(`Vars 变量：${err}`);
   }
 
+  const environments = {};
+  const rawEnvs = String(draft.environmentsText || '').trim();
+  if (rawEnvs) {
+    try {
+      const parsed = JSON.parse(rawEnvs);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        errors.push('受保护环境配置必须为 JSON 对象（例如 {"production":{"require_approval":true}}）');
+      } else {
+        for (const [envName, cfg] of Object.entries(parsed)) {
+          if (!/^[A-Za-z0-9_.-]+$/.test(envName)) {
+            errors.push(`环境名 "${envName}" 不合法`);
+            continue;
+          }
+          if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+            errors.push(`环境 "${envName}" 配置必须为对象`);
+            continue;
+          }
+          const envVars = {};
+          for (const [vk, vv] of Object.entries(cfg.vars || {})) {
+            envVars[vk] = String(vv);
+          }
+          const envSecrets = {};
+          for (const [sk, sv] of Object.entries(cfg.secrets || {})) {
+            const svStr = String(sv);
+            if (!ENV_REF_RE.test(svStr)) {
+              errors.push(
+                `安全红线：环境 "${envName}" 的 Secret "${sk}" 仅允许 env:HOST_ENV_NAME 引用格式`
+              );
+            } else {
+              envSecrets[sk] = svStr;
+            }
+          }
+          environments[envName] = {
+            require_approval: Boolean(cfg.require_approval),
+            vars: envVars,
+            secrets: envSecrets,
+          };
+        }
+      }
+    } catch (e) {
+      errors.push(`受保护环境 JSON 语法错误：${e.message}`);
+    }
+  }
+
   return {
     valid: errors.length === 0,
     errors,
@@ -127,6 +178,7 @@ export function validateProjectDraft(draft) {
       cancel_in_progress: Boolean(draft.cancel_in_progress),
       secret_refs: secretParsed.map,
       vars: varsParsed.map,
+      environments,
       config_version: Number(draft.config_version || 0),
     },
   };
