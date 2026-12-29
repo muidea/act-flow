@@ -1,0 +1,1532 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use actflow_proto::{
+    ArtifactRecord, BackendKind, CacheEntryRecord, EventName, ForkPrPolicy, JobRunRecord,
+    JobRunStatus, ManagedProjectRecord, ProjectConfig, StepPhase, StepRunRecord, TakeoverConfig,
+    TriggerSource, UpsertProjectRequest, WorkflowRunRecord, WorkflowRunStatus, component_id,
+    validate_repo_slug, validate_secret_refs,
+};
+use modorch::prelude::*;
+use modorch::{FrameworkError, FrameworkResult, ServicePublisher};
+use rusqlite::{Connection, OptionalExtension, params};
+use thiserror::Error;
+
+pub const SERVICE_NAME: &str = "state_store";
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("validation error: {0}")]
+    Validation(String),
+    #[error("version conflict for '{0}'")]
+    VersionConflict(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+}
+
+const SCHEMA_SQL: &str = r#"
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS repo_watch_cursors (
+    repo            TEXT NOT NULL,
+    resource_key    TEXT NOT NULL,
+    etag            TEXT,
+    last_seen_sha   TEXT,
+    updated_at_ms   INTEGER NOT NULL,
+    PRIMARY KEY (repo, resource_key)
+);
+
+CREATE TABLE IF NOT EXISTS workflow_runs (
+    run_id              TEXT PRIMARY KEY,
+    repo                TEXT NOT NULL,
+    workflow_path       TEXT NOT NULL,
+    workflow_name       TEXT NOT NULL,
+    trigger_source      TEXT NOT NULL,
+    event_name          TEXT NOT NULL,
+    ref_name            TEXT NOT NULL,
+    head_sha            TEXT NOT NULL,
+    checkout_sha        TEXT NOT NULL,
+    run_attempt         INTEGER NOT NULL DEFAULT 1,
+    concurrency_group   TEXT NOT NULL,
+    cancel_in_progress  INTEGER NOT NULL DEFAULT 1,
+    event_payload_json  TEXT NOT NULL,
+    status              TEXT NOT NULL,
+    report_status       INTEGER NOT NULL DEFAULT 1,
+    created_at_ms       INTEGER NOT NULL,
+    started_at_ms       INTEGER,
+    finished_at_ms      INTEGER,
+    UNIQUE (repo, workflow_path, event_name, head_sha, run_attempt)
+);
+CREATE INDEX IF NOT EXISTS idx_runs_status ON workflow_runs(status);
+CREATE INDEX IF NOT EXISTS idx_runs_concurrency ON workflow_runs(concurrency_group, status);
+CREATE INDEX IF NOT EXISTS idx_runs_poller_dedup ON workflow_runs(repo, workflow_path, event_name, head_sha, trigger_source);
+
+CREATE TABLE IF NOT EXISTS job_runs (
+    job_run_id          TEXT PRIMARY KEY,
+    run_id              TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
+    logical_job_id      TEXT NOT NULL,
+    display_name        TEXT NOT NULL,
+    needs_json          TEXT NOT NULL,
+    matrix_values_json  TEXT,
+    fail_fast           INTEGER NOT NULL DEFAULT 1,
+    max_parallel        INTEGER,
+    runs_on_label       TEXT NOT NULL,
+    resolved_backend    TEXT NOT NULL,
+    status              TEXT NOT NULL,
+    outputs_json        TEXT NOT NULL DEFAULT '{}',
+    log_rel_path        TEXT,
+    summary_rel_path    TEXT,
+    error_message       TEXT,
+    started_at_ms       INTEGER,
+    finished_at_ms      INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_run_id ON job_runs(run_id);
+
+CREATE TABLE IF NOT EXISTS step_runs (
+    job_run_id          TEXT NOT NULL REFERENCES job_runs(job_run_id) ON DELETE CASCADE,
+    step_seq            INTEGER NOT NULL,
+    phase               TEXT NOT NULL,
+    step_id             TEXT,
+    step_name           TEXT NOT NULL,
+    status              TEXT NOT NULL,
+    exit_code           INTEGER,
+    log_byte_offset     INTEGER NOT NULL DEFAULT 0,
+    log_byte_len        INTEGER NOT NULL DEFAULT 0,
+    started_at_ms       INTEGER,
+    finished_at_ms      INTEGER,
+    PRIMARY KEY (job_run_id, phase, step_seq)
+);
+
+CREATE TABLE IF NOT EXISTS cache_entries (
+    cache_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo                TEXT NOT NULL,
+    scope_branch        TEXT NOT NULL,
+    cache_key           TEXT NOT NULL,
+    version_hash        TEXT NOT NULL,
+    blob_sha256         TEXT,
+    blob_rel_path       TEXT NOT NULL,
+    size_bytes          INTEGER NOT NULL DEFAULT 0,
+    committed           INTEGER NOT NULL DEFAULT 0,
+    last_hit_at_ms      INTEGER NOT NULL,
+    created_at_ms       INTEGER NOT NULL,
+    UNIQUE (repo, scope_branch, cache_key, version_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_cache_lookup ON cache_entries(repo, version_hash, committed);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+    artifact_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id              TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
+    job_run_id          TEXT NOT NULL REFERENCES job_runs(job_run_id) ON DELETE CASCADE,
+    name                TEXT NOT NULL,
+    rel_path            TEXT NOT NULL,
+    size_bytes          INTEGER NOT NULL DEFAULT 0,
+    digest_sha256       TEXT,
+    finalized           INTEGER NOT NULL DEFAULT 0,
+    expires_at_ms       INTEGER,
+    created_at_ms       INTEGER NOT NULL,
+    UNIQUE (run_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_artifacts_run_id ON artifacts(run_id, finalized);
+
+CREATE TABLE IF NOT EXISTS managed_projects (
+    repo                TEXT PRIMARY KEY,
+    source              TEXT NOT NULL,
+    enabled             INTEGER NOT NULL DEFAULT 1,
+    branches_json       TEXT NOT NULL DEFAULT '["main","master"]',
+    tags_json           TEXT NOT NULL DEFAULT '[]',
+    poll_prs            INTEGER NOT NULL DEFAULT 1,
+    fork_pr_policy      TEXT NOT NULL DEFAULT 'skip',
+    workflows_json      TEXT NOT NULL DEFAULT '[]',
+    cancel_in_progress  INTEGER NOT NULL DEFAULT 1,
+    secret_refs_json    TEXT NOT NULL DEFAULT '{}',
+    vars_json           TEXT NOT NULL DEFAULT '{}',
+    config_version      INTEGER NOT NULL DEFAULT 1,
+    deleted_tombstone   INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms       INTEGER NOT NULL
+);
+"#;
+
+/// Cursor snapshot `(etag, last_seen_sha, updated_at_ms)`.
+pub type WatchCursor = (Option<String>, Option<String>, i64);
+
+/// Shared SQLite WAL state store service exported by `ci.store`.
+pub struct StateStoreService {
+    conn: Mutex<Connection>,
+    db_path: PathBuf,
+}
+
+impl StateStoreService {
+    /// Open or create the SQLite WAL database at `db_path` and run migrations.
+    pub fn open(db_path: &Path) -> Result<Self, StoreError> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(db_path)?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            db_path: db_path.to_path_buf(),
+        })
+    }
+
+    /// Open an in-memory SQLite database (useful for tests or ephemeral `--local` runs).
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            db_path: PathBuf::from(":memory:"),
+        })
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /// Sync bootstrap projects from `takeover.toml` into `managed_projects` without resurrecting
+    /// tombstoned projects or overwriting web-edited rows.
+    pub fn sync_bootstrap_projects(&self, projects: &[ProjectConfig]) -> Result<(), StoreError> {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        for p in projects {
+            validate_repo_slug(&p.repo).map_err(|e| StoreError::Validation(e.to_string()))?;
+            validate_secret_refs(&p.secrets).map_err(|e| StoreError::Validation(e.to_string()))?;
+            let existing: Option<i64> = conn
+                .query_row(
+                    "SELECT deleted_tombstone FROM managed_projects WHERE repo = ?1",
+                    params![p.repo],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing.is_some() {
+                continue;
+            }
+            conn.execute(
+                "INSERT INTO managed_projects (
+                    repo, source, enabled, branches_json, tags_json, poll_prs, fork_pr_policy,
+                    workflows_json, cancel_in_progress, secret_refs_json, vars_json,
+                    config_version, deleted_tombstone, updated_at_ms
+                 ) VALUES (?1, 'bootstrap', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, 0, ?11)",
+                params![
+                    p.repo,
+                    bool_to_int(p.enabled),
+                    serde_json::to_string(&p.branches)?,
+                    serde_json::to_string(&p.tags)?,
+                    bool_to_int(p.poll_prs),
+                    p.fork_pr_policy.as_str(),
+                    serde_json::to_string(&p.workflows)?,
+                    bool_to_int(p.cancel_in_progress),
+                    serde_json::to_string(&p.secrets)?,
+                    serde_json::to_string(&p.vars)?,
+                    now,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// List all non-deleted managed projects ordered by repo name.
+    pub fn list_projects(&self) -> Result<Vec<ManagedProjectRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT repo, source, enabled, branches_json, tags_json, poll_prs, fork_pr_policy,
+                    workflows_json, cancel_in_progress, secret_refs_json, vars_json,
+                    config_version, deleted_tombstone, updated_at_ms
+             FROM managed_projects
+             WHERE deleted_tombstone = 0
+             ORDER BY repo ASC",
+        )?;
+        let rows = stmt.query_map([], map_project_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_project(&self, repo: &str) -> Result<Option<ManagedProjectRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT repo, source, enabled, branches_json, tags_json, poll_prs, fork_pr_policy,
+                    workflows_json, cancel_in_progress, secret_refs_json, vars_json,
+                    config_version, deleted_tombstone, updated_at_ms
+             FROM managed_projects
+             WHERE repo = ?1 AND deleted_tombstone = 0",
+            params![repo],
+            map_project_row,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// Create a new Web-managed project (or revive a tombstoned repo).
+    pub fn create_project(
+        &self,
+        req: &UpsertProjectRequest,
+    ) -> Result<ManagedProjectRecord, StoreError> {
+        validate_repo_slug(&req.repo).map_err(|e| StoreError::Validation(e.to_string()))?;
+        validate_secret_refs(&req.secret_refs)
+            .map_err(|e| StoreError::Validation(e.to_string()))?;
+        if req.branches.is_empty() && req.tags.is_empty() && !req.poll_prs {
+            return Err(StoreError::Validation(
+                "at least one of branches, tags, or poll_prs must be enabled".to_string(),
+            ));
+        }
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT deleted_tombstone, config_version FROM managed_projects WHERE repo = ?1",
+                params![req.repo],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match existing {
+            Some((0, _)) => {
+                return Err(StoreError::Validation(format!(
+                    "project '{}' already exists",
+                    req.repo
+                )));
+            }
+            Some((_, prev_ver)) => {
+                let next_ver = prev_ver + 1;
+                conn.execute(
+                    "UPDATE managed_projects
+                     SET source = 'web', enabled = ?2, branches_json = ?3, tags_json = ?4,
+                         poll_prs = ?5, fork_pr_policy = ?6, workflows_json = ?7,
+                         cancel_in_progress = ?8, secret_refs_json = ?9, vars_json = ?10,
+                         config_version = ?11, deleted_tombstone = 0, updated_at_ms = ?12
+                     WHERE repo = ?1",
+                    params![
+                        req.repo,
+                        bool_to_int(req.enabled),
+                        serde_json::to_string(&req.branches)?,
+                        serde_json::to_string(&req.tags)?,
+                        bool_to_int(req.poll_prs),
+                        req.fork_pr_policy.as_str(),
+                        serde_json::to_string(&req.workflows)?,
+                        bool_to_int(req.cancel_in_progress),
+                        serde_json::to_string(&req.secret_refs)?,
+                        serde_json::to_string(&req.vars)?,
+                        next_ver,
+                        now,
+                    ],
+                )?;
+            }
+            None => {
+                conn.execute(
+                    "INSERT INTO managed_projects (
+                        repo, source, enabled, branches_json, tags_json, poll_prs, fork_pr_policy,
+                        workflows_json, cancel_in_progress, secret_refs_json, vars_json,
+                        config_version, deleted_tombstone, updated_at_ms
+                     ) VALUES (?1, 'web', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, 0, ?11)",
+                    params![
+                        req.repo,
+                        bool_to_int(req.enabled),
+                        serde_json::to_string(&req.branches)?,
+                        serde_json::to_string(&req.tags)?,
+                        bool_to_int(req.poll_prs),
+                        req.fork_pr_policy.as_str(),
+                        serde_json::to_string(&req.workflows)?,
+                        bool_to_int(req.cancel_in_progress),
+                        serde_json::to_string(&req.secret_refs)?,
+                        serde_json::to_string(&req.vars)?,
+                        now,
+                    ],
+                )?;
+            }
+        }
+        drop(conn);
+        self.get_project(&req.repo)?
+            .ok_or_else(|| StoreError::NotFound(req.repo.clone()))
+    }
+
+    /// Update an existing managed project with optimistic locking on `config_version`.
+    pub fn update_project(
+        &self,
+        repo: &str,
+        req: &UpsertProjectRequest,
+    ) -> Result<ManagedProjectRecord, StoreError> {
+        validate_secret_refs(&req.secret_refs)
+            .map_err(|e| StoreError::Validation(e.to_string()))?;
+        if req.branches.is_empty() && req.tags.is_empty() && !req.poll_prs {
+            return Err(StoreError::Validation(
+                "at least one of branches, tags, or poll_prs must be enabled".to_string(),
+            ));
+        }
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        let current_ver: Option<i64> = conn
+            .query_row(
+                "SELECT config_version FROM managed_projects WHERE repo = ?1 AND deleted_tombstone = 0",
+                params![repo],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(ver) = current_ver else {
+            return Err(StoreError::NotFound(repo.to_string()));
+        };
+        if req.config_version > 0 && req.config_version != ver {
+            return Err(StoreError::VersionConflict(repo.to_string()));
+        }
+        let next_ver = ver + 1;
+        conn.execute(
+            "UPDATE managed_projects
+             SET enabled = ?2, branches_json = ?3, tags_json = ?4, poll_prs = ?5,
+                 fork_pr_policy = ?6, workflows_json = ?7, cancel_in_progress = ?8,
+                 secret_refs_json = ?9, vars_json = ?10, config_version = ?11, updated_at_ms = ?12
+             WHERE repo = ?1 AND deleted_tombstone = 0",
+            params![
+                repo,
+                bool_to_int(req.enabled),
+                serde_json::to_string(&req.branches)?,
+                serde_json::to_string(&req.tags)?,
+                bool_to_int(req.poll_prs),
+                req.fork_pr_policy.as_str(),
+                serde_json::to_string(&req.workflows)?,
+                bool_to_int(req.cancel_in_progress),
+                serde_json::to_string(&req.secret_refs)?,
+                serde_json::to_string(&req.vars)?,
+                next_ver,
+                now,
+            ],
+        )?;
+        drop(conn);
+        self.get_project(repo)?
+            .ok_or_else(|| StoreError::NotFound(repo.to_string()))
+    }
+
+    pub fn toggle_project(&self, repo: &str) -> Result<ManagedProjectRecord, StoreError> {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE managed_projects
+             SET enabled = CASE WHEN enabled = 1 THEN 0 ELSE 1 END,
+                 config_version = config_version + 1,
+                 updated_at_ms = ?2
+             WHERE repo = ?1 AND deleted_tombstone = 0",
+            params![repo, now],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::NotFound(repo.to_string()));
+        }
+        drop(conn);
+        self.get_project(repo)?
+            .ok_or_else(|| StoreError::NotFound(repo.to_string()))
+    }
+
+    /// Delete a project: bootstrap rows become tombstones; web rows are physically removed.
+    pub fn delete_project(&self, repo: &str, purge_cursors: bool) -> Result<(), StoreError> {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        let source: Option<String> = conn
+            .query_row(
+                "SELECT source FROM managed_projects WHERE repo = ?1 AND deleted_tombstone = 0",
+                params![repo],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(src) = source else {
+            return Err(StoreError::NotFound(repo.to_string()));
+        };
+        if src == "bootstrap" {
+            conn.execute(
+                "UPDATE managed_projects
+                 SET deleted_tombstone = 1, enabled = 0, config_version = config_version + 1, updated_at_ms = ?2
+                 WHERE repo = ?1",
+                params![repo, now],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM managed_projects WHERE repo = ?1",
+                params![repo],
+            )?;
+        }
+        if purge_cursors {
+            conn.execute(
+                "DELETE FROM repo_watch_cursors WHERE repo = ?1",
+                params![repo],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Export all active projects as standard `takeover.toml` `[[projects]]` blocks.
+    pub fn export_projects_toml(&self) -> Result<String, StoreError> {
+        let projects = self.list_projects()?;
+        if projects.is_empty() {
+            return Ok("# No active managed projects\n".to_string());
+        }
+        let mut blocks = Vec::new();
+        for p in projects {
+            let mut lines = vec![
+                "[[projects]]".to_string(),
+                format!("repo = {:?}", p.repo),
+                format!("enabled = {}", p.enabled),
+                format!("branches = {:?}", p.branches),
+                format!("tags = {:?}", p.tags),
+                format!("poll_prs = {}", p.poll_prs),
+                format!("fork_pr_policy = {:?}", p.fork_pr_policy.as_str()),
+                format!("workflows = {:?}", p.workflows),
+                format!("cancel_in_progress = {}", p.cancel_in_progress),
+            ];
+            if !p.secret_refs.is_empty() {
+                lines.push(String::new());
+                lines.push("[projects.secrets]".to_string());
+                for (k, v) in &p.secret_refs {
+                    lines.push(format!("{k} = {v:?}"));
+                }
+            }
+            if !p.vars.is_empty() {
+                lines.push(String::new());
+                lines.push("[projects.vars]".to_string());
+                for (k, v) in &p.vars {
+                    lines.push(format!("{k} = {v:?}"));
+                }
+            }
+            blocks.push(lines.join("\n"));
+        }
+        Ok(blocks.join("\n\n") + "\n")
+    }
+
+    // ---- Watch cursors ----
+
+    pub fn get_cursor(
+        &self,
+        repo: &str,
+        resource_key: &str,
+    ) -> Result<Option<WatchCursor>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT etag, last_seen_sha, updated_at_ms
+             FROM repo_watch_cursors WHERE repo = ?1 AND resource_key = ?2",
+            params![repo, resource_key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn upsert_cursor(
+        &self,
+        repo: &str,
+        resource_key: &str,
+        etag: Option<&str>,
+        last_seen_sha: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO repo_watch_cursors (repo, resource_key, etag, last_seen_sha, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(repo, resource_key) DO UPDATE SET
+               etag = COALESCE(excluded.etag, repo_watch_cursors.etag),
+               last_seen_sha = COALESCE(excluded.last_seen_sha, repo_watch_cursors.last_seen_sha),
+               updated_at_ms = excluded.updated_at_ms",
+            params![repo, resource_key, etag, last_seen_sha, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn latest_repo_cursor_summary(
+        &self,
+        repo: &str,
+    ) -> Result<(Option<i64>, Option<String>), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT updated_at_ms, last_seen_sha
+                 FROM repo_watch_cursors
+                 WHERE repo = ?1
+                 ORDER BY updated_at_ms DESC LIMIT 1",
+                params![repo],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((ts, sha)) => (Some(ts), sha),
+            None => (None, None),
+        })
+    }
+
+    // ---- Workflow Runs & Job Runs ----
+
+    /// Allocate the next `run_attempt` for `(repo, workflow_path, event_name, head_sha)`.
+    pub fn next_run_attempt(
+        &self,
+        repo: &str,
+        workflow_path: &str,
+        event_name: EventName,
+        head_sha: &str,
+    ) -> Result<i64, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let max_attempt: Option<i64> = conn.query_row(
+            "SELECT MAX(run_attempt) FROM workflow_runs
+             WHERE repo = ?1 AND workflow_path = ?2 AND event_name = ?3 AND head_sha = ?4",
+            params![repo, workflow_path, event_name.as_str(), head_sha],
+            |row| row.get(0),
+        )?;
+        Ok(max_attempt.unwrap_or(0) + 1)
+    }
+
+    pub fn insert_workflow_run(&self, run: &WorkflowRunRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO workflow_runs (
+                run_id, repo, workflow_path, workflow_name, trigger_source, event_name,
+                ref_name, head_sha, checkout_sha, run_attempt, concurrency_group,
+                cancel_in_progress, event_payload_json, status, report_status,
+                created_at_ms, started_at_ms, finished_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            params![
+                run.run_id,
+                run.repo,
+                run.workflow_path,
+                run.workflow_name,
+                run.trigger_source.as_str(),
+                run.event_name.as_str(),
+                run.ref_name,
+                run.head_sha,
+                run.checkout_sha,
+                run.run_attempt,
+                run.concurrency_group,
+                bool_to_int(run.cancel_in_progress),
+                run.event_payload_json,
+                run.status.as_str(),
+                bool_to_int(run.report_status),
+                run.created_at_ms,
+                run.started_at_ms,
+                run.finished_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_workflow_run_status(
+        &self,
+        run_id: &str,
+        status: WorkflowRunStatus,
+    ) -> Result<(), StoreError> {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        let started = if status == WorkflowRunStatus::Running {
+            Some(now)
+        } else {
+            None
+        };
+        let finished = if status.is_terminal() {
+            Some(now)
+        } else {
+            None
+        };
+        conn.execute(
+            "UPDATE workflow_runs
+             SET status = ?2,
+                 started_at_ms = COALESCE(started_at_ms, ?3),
+                 finished_at_ms = COALESCE(?4, finished_at_ms)
+             WHERE run_id = ?1",
+            params![run_id, status.as_str(), started, finished],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_workflow_run(&self, run_id: &str) -> Result<Option<WorkflowRunRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT run_id, repo, workflow_path, workflow_name, trigger_source, event_name,
+                    ref_name, head_sha, checkout_sha, run_attempt, concurrency_group,
+                    cancel_in_progress, event_payload_json, status, report_status,
+                    created_at_ms, started_at_ms, finished_at_ms
+             FROM workflow_runs WHERE run_id = ?1",
+            params![run_id],
+            map_run_row,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn list_workflow_runs(
+        &self,
+        repo: Option<&str>,
+        status: Option<WorkflowRunStatus>,
+        trigger_source: Option<TriggerSource>,
+        limit: usize,
+    ) -> Result<Vec<WorkflowRunRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut sql = String::from(
+            "SELECT run_id, repo, workflow_path, workflow_name, trigger_source, event_name,
+                    ref_name, head_sha, checkout_sha, run_attempt, concurrency_group,
+                    cancel_in_progress, event_payload_json, status, report_status,
+                    created_at_ms, started_at_ms, finished_at_ms
+             FROM workflow_runs WHERE 1=1",
+        );
+        let mut bound: Vec<String> = Vec::new();
+        if let Some(r) = repo {
+            sql.push_str(&format!(" AND repo = ?{}", bound.len() + 1));
+            bound.push(r.to_string());
+        }
+        if let Some(s) = status {
+            sql.push_str(&format!(" AND status = ?{}", bound.len() + 1));
+            bound.push(s.as_str().to_string());
+        }
+        if let Some(t) = trigger_source {
+            sql.push_str(&format!(" AND trigger_source = ?{}", bound.len() + 1));
+            bound.push(t.as_str().to_string());
+        }
+        sql.push_str(&format!(
+            " ORDER BY created_at_ms DESC LIMIT {}",
+            limit.max(1)
+        ));
+
+        let mut stmt = conn.prepare(&sql)?;
+        let params_refs: Vec<&dyn rusqlite::ToSql> =
+            bound.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let rows = stmt.query_map(params_refs.as_slice(), map_run_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn latest_run_status_for_repo(
+        &self,
+        repo: &str,
+    ) -> Result<Option<WorkflowRunStatus>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let s: Option<String> = conn
+            .query_row(
+                "SELECT status FROM workflow_runs WHERE repo = ?1 ORDER BY created_at_ms DESC LIMIT 1",
+                params![repo],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(s.and_then(|v| WorkflowRunStatus::parse_str(&v)))
+    }
+
+    /// Find active runs in the same concurrency group for preemption.
+    pub fn find_active_runs_in_group(
+        &self,
+        concurrency_group: &str,
+        exclude_run_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT run_id FROM workflow_runs
+             WHERE concurrency_group = ?1 AND run_id != ?2 AND status IN ('Queued', 'Running')",
+        )?;
+        let rows = stmt.query_map(params![concurrency_group, exclude_run_id], |row| row.get(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Scan dangling non-terminal runs & jobs on startup for crash reconciliation.
+    pub fn list_dangling_runs(&self) -> Result<Vec<WorkflowRunRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT run_id, repo, workflow_path, workflow_name, trigger_source, event_name,
+                    ref_name, head_sha, checkout_sha, run_attempt, concurrency_group,
+                    cancel_in_progress, event_payload_json, status, report_status,
+                    created_at_ms, started_at_ms, finished_at_ms
+             FROM workflow_runs WHERE status IN ('Queued', 'Running')",
+        )?;
+        let rows = stmt.query_map([], map_run_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn insert_job_run(&self, job: &JobRunRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO job_runs (
+                job_run_id, run_id, logical_job_id, display_name, needs_json, matrix_values_json,
+                fail_fast, max_parallel, runs_on_label, resolved_backend, status, outputs_json,
+                log_rel_path, summary_rel_path, error_message, started_at_ms, finished_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                job.job_run_id,
+                job.run_id,
+                job.logical_job_id,
+                job.display_name,
+                serde_json::to_string(&job.needs)?,
+                serde_json::to_string(&job.matrix_values)?,
+                bool_to_int(job.fail_fast),
+                job.max_parallel.map(|v| v as i64),
+                job.runs_on_label,
+                job.resolved_backend.as_str(),
+                job.status.as_str(),
+                serde_json::to_string(&job.outputs)?,
+                job.log_rel_path,
+                job.summary_rel_path,
+                job.error_message,
+                job.started_at_ms,
+                job.finished_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_job_run_status(
+        &self,
+        job_run_id: &str,
+        status: JobRunStatus,
+        outputs: Option<&BTreeMap<String, String>>,
+        error_message: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        let started = if matches!(status, JobRunStatus::Preparing | JobRunStatus::Running) {
+            Some(now)
+        } else {
+            None
+        };
+        let finished = if status.is_terminal() {
+            Some(now)
+        } else {
+            None
+        };
+        let outputs_json = outputs.map(serde_json::to_string).transpose()?;
+        conn.execute(
+            "UPDATE job_runs
+             SET status = ?2,
+                 outputs_json = COALESCE(?3, outputs_json),
+                 error_message = COALESCE(?4, error_message),
+                 started_at_ms = COALESCE(started_at_ms, ?5),
+                 finished_at_ms = COALESCE(?6, finished_at_ms)
+             WHERE job_run_id = ?1",
+            params![
+                job_run_id,
+                status.as_str(),
+                outputs_json,
+                error_message,
+                started,
+                finished,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_job_runs_for_run(&self, run_id: &str) -> Result<Vec<JobRunRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT job_run_id, run_id, logical_job_id, display_name, needs_json, matrix_values_json,
+                    fail_fast, max_parallel, runs_on_label, resolved_backend, status, outputs_json,
+                    log_rel_path, summary_rel_path, error_message, started_at_ms, finished_at_ms
+             FROM job_runs WHERE run_id = ?1 ORDER BY rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![run_id], map_job_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_step_run(&self, step: &StepRunRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO step_runs (
+                job_run_id, step_seq, phase, step_id, step_name, status, exit_code,
+                log_byte_offset, log_byte_len, started_at_ms, finished_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(job_run_id, phase, step_seq) DO UPDATE SET
+                status = excluded.status,
+                exit_code = excluded.exit_code,
+                log_byte_offset = excluded.log_byte_offset,
+                log_byte_len = excluded.log_byte_len,
+                started_at_ms = COALESCE(step_runs.started_at_ms, excluded.started_at_ms),
+                finished_at_ms = COALESCE(excluded.finished_at_ms, step_runs.finished_at_ms)",
+            params![
+                step.job_run_id,
+                step.step_seq,
+                step.phase.as_str(),
+                step.step_id,
+                step.step_name,
+                step.status.as_str(),
+                step.exit_code,
+                step.log_byte_offset,
+                step.log_byte_len,
+                step.started_at_ms,
+                step.finished_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_step_runs(&self, job_run_id: &str) -> Result<Vec<StepRunRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT job_run_id, step_seq, phase, step_id, step_name, status, exit_code,
+                    log_byte_offset, log_byte_len, started_at_ms, finished_at_ms
+             FROM step_runs WHERE job_run_id = ?1
+             ORDER BY CASE phase WHEN 'pre' THEN 0 WHEN 'main' THEN 1 ELSE 2 END, step_seq ASC",
+        )?;
+        let rows = stmt.query_map(params![job_run_id], |row| {
+            let phase_str: String = row.get(2)?;
+            let status_str: String = row.get(5)?;
+            Ok(StepRunRecord {
+                job_run_id: row.get(0)?,
+                step_seq: row.get(1)?,
+                phase: match phase_str.as_str() {
+                    "pre" => StepPhase::Pre,
+                    "post" => StepPhase::Post,
+                    _ => StepPhase::Main,
+                },
+                step_id: row.get(3)?,
+                step_name: row.get(4)?,
+                status: JobRunStatus::parse_str(&status_str).unwrap_or(JobRunStatus::Queued),
+                exit_code: row.get(6)?,
+                log_byte_offset: row.get(7)?,
+                log_byte_len: row.get(8)?,
+                started_at_ms: row.get(9)?,
+                finished_at_ms: row.get(10)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // ---- Cache V2 / V1 metadata (branch-scoped isolation) ----
+
+    pub fn reserve_cache_entry(
+        &self,
+        repo: &str,
+        scope_branch: &str,
+        cache_key: &str,
+        version_hash: &str,
+        blob_rel_path: &str,
+    ) -> Result<i64, StoreError> {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO cache_entries (
+                repo, scope_branch, cache_key, version_hash, blob_rel_path,
+                size_bytes, committed, last_hit_at_ms, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?6)
+             ON CONFLICT(repo, scope_branch, cache_key, version_hash) DO UPDATE SET
+                blob_rel_path = excluded.blob_rel_path,
+                committed = 0,
+                last_hit_at_ms = excluded.last_hit_at_ms",
+            params![
+                repo,
+                scope_branch,
+                cache_key,
+                version_hash,
+                blob_rel_path,
+                now
+            ],
+        )?;
+        let id: i64 = conn.query_row(
+            "SELECT cache_id FROM cache_entries
+             WHERE repo = ?1 AND scope_branch = ?2 AND cache_key = ?3 AND version_hash = ?4",
+            params![repo, scope_branch, cache_key, version_hash],
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    pub fn finalize_cache_entry(
+        &self,
+        cache_id: i64,
+        size_bytes: u64,
+        blob_sha256: &str,
+    ) -> Result<(), StoreError> {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE cache_entries
+             SET size_bytes = ?2, blob_sha256 = ?3, committed = 1, last_hit_at_ms = ?4
+             WHERE cache_id = ?1",
+            params![cache_id, size_bytes as i64, blob_sha256, now],
+        )?;
+        Ok(())
+    }
+
+    /// Scoped lookup:
+    /// 1. Exact key in `scope_branch`
+    /// 2. Prefix key in `scope_branch`
+    /// 3. Read-only fallback exact/prefix in `default_branch` (most recent first)
+    pub fn find_cache_entry(
+        &self,
+        repo: &str,
+        scope_branch: &str,
+        default_branch: &str,
+        primary_key: &str,
+        restore_keys: &[String],
+        version_hash: &str,
+    ) -> Result<Option<CacheEntryRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let scopes = if scope_branch == default_branch {
+            vec![scope_branch]
+        } else {
+            vec![scope_branch, default_branch]
+        };
+        for branch in scopes {
+            // Exact match on primary_key
+            let exact = conn
+                .query_row(
+                    "SELECT cache_id, repo, scope_branch, cache_key, version_hash, blob_sha256,
+                            blob_rel_path, size_bytes, committed, last_hit_at_ms, created_at_ms
+                     FROM cache_entries
+                     WHERE repo = ?1 AND scope_branch = ?2 AND cache_key = ?3
+                       AND version_hash = ?4 AND committed = 1
+                     ORDER BY created_at_ms DESC LIMIT 1",
+                    params![repo, branch, primary_key, version_hash],
+                    map_cache_row,
+                )
+                .optional()?;
+            if let Some(entry) = exact {
+                let _ = conn.execute(
+                    "UPDATE cache_entries SET last_hit_at_ms = ?2 WHERE cache_id = ?1",
+                    params![entry.cache_id, now_ms()],
+                );
+                return Ok(Some(entry));
+            }
+            // Prefix restore keys in declared order
+            for prefix in restore_keys {
+                let like_pat = format!("{prefix}%");
+                let hit = conn
+                    .query_row(
+                        "SELECT cache_id, repo, scope_branch, cache_key, version_hash, blob_sha256,
+                                blob_rel_path, size_bytes, committed, last_hit_at_ms, created_at_ms
+                         FROM cache_entries
+                         WHERE repo = ?1 AND scope_branch = ?2 AND cache_key LIKE ?3
+                           AND version_hash = ?4 AND committed = 1
+                         ORDER BY created_at_ms DESC LIMIT 1",
+                        params![repo, branch, like_pat, version_hash],
+                        map_cache_row,
+                    )
+                    .optional()?;
+                if let Some(entry) = hit {
+                    let _ = conn.execute(
+                        "UPDATE cache_entries SET last_hit_at_ms = ?2 WHERE cache_id = ?1",
+                        params![entry.cache_id, now_ms()],
+                    );
+                    return Ok(Some(entry));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn get_cache_by_id(&self, cache_id: i64) -> Result<Option<CacheEntryRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT cache_id, repo, scope_branch, cache_key, version_hash, blob_sha256,
+                    blob_rel_path, size_bytes, committed, last_hit_at_ms, created_at_ms
+             FROM cache_entries WHERE cache_id = ?1",
+            params![cache_id],
+            map_cache_row,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn list_cache_entries(&self) -> Result<Vec<CacheEntryRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT cache_id, repo, scope_branch, cache_key, version_hash, blob_sha256,
+                    blob_rel_path, size_bytes, committed, last_hit_at_ms, created_at_ms
+             FROM cache_entries WHERE committed = 1 ORDER BY last_hit_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], map_cache_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Evict least-recently-hit cache entries until total committed bytes <= `max_bytes`.
+    /// Returns evicted blob relative paths for physical disk removal.
+    pub fn evict_caches_lru(&self, max_bytes: u64) -> Result<Vec<(String, u64)>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut total: u64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(size_bytes), 0) FROM cache_entries WHERE committed = 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?
+            .max(0) as u64;
+        if total <= max_bytes {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT cache_id, blob_rel_path, size_bytes FROM cache_entries
+             WHERE committed = 1 ORDER BY last_hit_at_ms ASC",
+        )?;
+        let candidates: Vec<(i64, String, u64)> = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?.max(0) as u64))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let mut evicted = Vec::new();
+        for (id, rel, size) in candidates {
+            if total <= max_bytes {
+                break;
+            }
+            conn.execute("DELETE FROM cache_entries WHERE cache_id = ?1", params![id])?;
+            total = total.saturating_sub(size);
+            evicted.push((rel, size));
+        }
+        Ok(evicted)
+    }
+
+    pub fn prune_caches(
+        &self,
+        repo: Option<&str>,
+        max_age_days: Option<u64>,
+        all: bool,
+    ) -> Result<Vec<(String, u64)>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let cutoff = max_age_days.map(|d| now_ms() - (d as i64) * 86_400_000);
+        let mut stmt = conn.prepare(
+            "SELECT cache_id, repo, blob_rel_path, size_bytes, last_hit_at_ms FROM cache_entries",
+        )?;
+        let rows: Vec<(i64, String, String, u64, i64)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get::<_, i64>(3)?.max(0) as u64,
+                    r.get(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let mut removed = Vec::new();
+        for (id, r_repo, rel, size, last_hit) in rows {
+            let match_repo = repo.is_none_or(|target| target == r_repo);
+            let match_age = all || cutoff.is_some_and(|c| last_hit < c) || repo.is_some();
+            if match_repo && match_age {
+                conn.execute("DELETE FROM cache_entries WHERE cache_id = ?1", params![id])?;
+                removed.push((rel, size));
+            }
+        }
+        Ok(removed)
+    }
+
+    // ---- Artifacts V4 metadata ----
+
+    pub fn create_artifact(
+        &self,
+        run_id: &str,
+        job_run_id: &str,
+        name: &str,
+        rel_path: &str,
+        expires_at_ms: Option<i64>,
+    ) -> Result<i64, StoreError> {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO artifacts (
+                run_id, job_run_id, name, rel_path, size_bytes, finalized, expires_at_ms, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5, ?6)
+             ON CONFLICT(run_id, name) DO UPDATE SET
+                rel_path = excluded.rel_path,
+                finalized = 0,
+                expires_at_ms = excluded.expires_at_ms",
+            params![run_id, job_run_id, name, rel_path, expires_at_ms, now],
+        )?;
+        let id: i64 = conn.query_row(
+            "SELECT artifact_id FROM artifacts WHERE run_id = ?1 AND name = ?2",
+            params![run_id, name],
+            |r| r.get(0),
+        )?;
+        Ok(id)
+    }
+
+    pub fn finalize_artifact(
+        &self,
+        artifact_id: i64,
+        size_bytes: u64,
+        digest_sha256: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE artifacts SET size_bytes = ?2, digest_sha256 = ?3, finalized = 1 WHERE artifact_id = ?1",
+            params![artifact_id, size_bytes as i64, digest_sha256],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_artifact(&self, artifact_id: i64) -> Result<Option<ArtifactRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT artifact_id, run_id, job_run_id, name, rel_path, size_bytes,
+                    digest_sha256, finalized, expires_at_ms, created_at_ms
+             FROM artifacts WHERE artifact_id = ?1",
+            params![artifact_id],
+            map_artifact_row,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn list_artifacts(&self, run_id: Option<&str>) -> Result<Vec<ArtifactRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        if let Some(rid) = run_id {
+            let mut stmt = conn.prepare(
+                "SELECT artifact_id, run_id, job_run_id, name, rel_path, size_bytes,
+                        digest_sha256, finalized, expires_at_ms, created_at_ms
+                 FROM artifacts WHERE run_id = ?1 AND finalized = 1 ORDER BY created_at_ms DESC",
+            )?;
+            for r in stmt.query_map(params![rid], map_artifact_row)? {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT artifact_id, run_id, job_run_id, name, rel_path, size_bytes,
+                        digest_sha256, finalized, expires_at_ms, created_at_ms
+                 FROM artifacts WHERE finalized = 1 ORDER BY created_at_ms DESC",
+            )?;
+            for r in stmt.query_map([], map_artifact_row)? {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn storage_byte_totals(&self) -> Result<(u64, u64), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let cache_bytes: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM cache_entries WHERE committed = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let artifact_bytes: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM artifacts WHERE finalized = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((cache_bytes.max(0) as u64, artifact_bytes.max(0) as u64))
+    }
+}
+
+fn map_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedProjectRecord> {
+    let branches_s: String = row.get(3)?;
+    let tags_s: String = row.get(4)?;
+    let fork_s: String = row.get(6)?;
+    let wf_s: String = row.get(7)?;
+    let sec_s: String = row.get(9)?;
+    let vars_s: String = row.get(10)?;
+    Ok(ManagedProjectRecord {
+        repo: row.get(0)?,
+        source: row.get(1)?,
+        enabled: row.get::<_, i64>(2)? != 0,
+        branches: serde_json::from_str(&branches_s).unwrap_or_default(),
+        tags: serde_json::from_str(&tags_s).unwrap_or_default(),
+        poll_prs: row.get::<_, i64>(5)? != 0,
+        fork_pr_policy: ForkPrPolicy::parse_str(&fork_s).unwrap_or(ForkPrPolicy::Skip),
+        workflows: serde_json::from_str(&wf_s).unwrap_or_default(),
+        cancel_in_progress: row.get::<_, i64>(8)? != 0,
+        secret_refs: serde_json::from_str(&sec_s).unwrap_or_default(),
+        vars: serde_json::from_str(&vars_s).unwrap_or_default(),
+        config_version: row.get(11)?,
+        deleted_tombstone: row.get::<_, i64>(12)? != 0,
+        updated_at_ms: row.get(13)?,
+    })
+}
+
+fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowRunRecord> {
+    let src_s: String = row.get(4)?;
+    let ev_s: String = row.get(5)?;
+    let st_s: String = row.get(13)?;
+    Ok(WorkflowRunRecord {
+        run_id: row.get(0)?,
+        repo: row.get(1)?,
+        workflow_path: row.get(2)?,
+        workflow_name: row.get(3)?,
+        trigger_source: match src_s.as_str() {
+            "manual" => TriggerSource::Manual,
+            "local" => TriggerSource::Local,
+            _ => TriggerSource::Poller,
+        },
+        event_name: EventName::parse_str(&ev_s).unwrap_or(EventName::Push),
+        ref_name: row.get(6)?,
+        head_sha: row.get(7)?,
+        checkout_sha: row.get(8)?,
+        run_attempt: row.get(9)?,
+        concurrency_group: row.get(10)?,
+        cancel_in_progress: row.get::<_, i64>(11)? != 0,
+        event_payload_json: row.get(12)?,
+        status: WorkflowRunStatus::parse_str(&st_s).unwrap_or(WorkflowRunStatus::Queued),
+        report_status: row.get::<_, i64>(14)? != 0,
+        created_at_ms: row.get(15)?,
+        started_at_ms: row.get(16)?,
+        finished_at_ms: row.get(17)?,
+    })
+}
+
+fn map_job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRunRecord> {
+    let needs_s: String = row.get(4)?;
+    let matrix_s: Option<String> = row.get(5)?;
+    let backend_s: String = row.get(9)?;
+    let st_s: String = row.get(10)?;
+    let out_s: String = row.get(11)?;
+    Ok(JobRunRecord {
+        job_run_id: row.get(0)?,
+        run_id: row.get(1)?,
+        logical_job_id: row.get(2)?,
+        display_name: row.get(3)?,
+        needs: serde_json::from_str(&needs_s).unwrap_or_default(),
+        matrix_values: matrix_s
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default(),
+        fail_fast: row.get::<_, i64>(6)? != 0,
+        max_parallel: row.get::<_, Option<i64>>(7)?.map(|v| v.max(1) as usize),
+        runs_on_label: row.get(8)?,
+        resolved_backend: match backend_s.as_str() {
+            "docker" => BackendKind::Docker,
+            "skip" => BackendKind::Skip,
+            _ => BackendKind::Host,
+        },
+        status: JobRunStatus::parse_str(&st_s).unwrap_or(JobRunStatus::Queued),
+        outputs: serde_json::from_str(&out_s).unwrap_or_default(),
+        log_rel_path: row.get(12)?,
+        summary_rel_path: row.get(13)?,
+        error_message: row.get(14)?,
+        started_at_ms: row.get(15)?,
+        finished_at_ms: row.get(16)?,
+    })
+}
+
+fn map_cache_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CacheEntryRecord> {
+    Ok(CacheEntryRecord {
+        cache_id: row.get(0)?,
+        repo: row.get(1)?,
+        scope_branch: row.get(2)?,
+        cache_key: row.get(3)?,
+        version_hash: row.get(4)?,
+        blob_sha256: row.get(5)?,
+        blob_rel_path: row.get(6)?,
+        size_bytes: row.get::<_, i64>(7)?.max(0) as u64,
+        committed: row.get::<_, i64>(8)? != 0,
+        last_hit_at_ms: row.get(9)?,
+        created_at_ms: row.get(10)?,
+    })
+}
+
+fn map_artifact_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArtifactRecord> {
+    Ok(ArtifactRecord {
+        artifact_id: row.get(0)?,
+        run_id: row.get(1)?,
+        job_run_id: row.get(2)?,
+        name: row.get(3)?,
+        rel_path: row.get(4)?,
+        size_bytes: row.get::<_, i64>(5)?.max(0) as u64,
+        digest_sha256: row.get(6)?,
+        finalized: row.get::<_, i64>(7)? != 0,
+        expires_at_ms: row.get(8)?,
+        created_at_ms: row.get(9)?,
+    })
+}
+
+fn bool_to_int(v: bool) -> i64 {
+    if v { 1 } else { 0 }
+}
+
+pub fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+// ---- Modorch Initiator & Factory ----
+
+pub struct SqliteStoreFactory {
+    config: Arc<TakeoverConfig>,
+    in_memory: bool,
+}
+
+impl SqliteStoreFactory {
+    pub fn new(config: Arc<TakeoverConfig>, in_memory: bool) -> Self {
+        Self { config, in_memory }
+    }
+}
+
+impl InitiatorFactory for SqliteStoreFactory {
+    fn descriptor(&self) -> ComponentDescriptor {
+        ComponentDescriptor::new(ComponentRef::initiator(component_id::STORE))
+    }
+
+    fn validate_config(&self, _config: &modorch::ComponentConfig) -> FrameworkResult<()> {
+        self.config
+            .validate()
+            .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))
+    }
+
+    fn create(&self, _config: &modorch::ComponentConfig) -> FrameworkResult<Box<dyn Initiator>> {
+        Ok(Box::new(SqliteStoreInitiator {
+            config: self.config.clone(),
+            in_memory: self.in_memory,
+            service: None,
+        }))
+    }
+}
+
+pub struct SqliteStoreInitiator {
+    config: Arc<TakeoverConfig>,
+    in_memory: bool,
+    service: Option<Arc<StateStoreService>>,
+}
+
+#[async_trait]
+impl Lifecycle for SqliteStoreInitiator {
+    async fn setup(&mut self, _ctx: &SetupContext) -> FrameworkResult<()> {
+        let store = if self.in_memory {
+            StateStoreService::open_in_memory()
+        } else {
+            let db_path = self.config.resolved_data_dir().join("state.db");
+            StateStoreService::open(&db_path)
+        }
+        .map_err(|e| {
+            FrameworkError::InvalidConfig(format!("failed to initialize ci.store: {e}"))
+        })?;
+
+        store
+            .sync_bootstrap_projects(&self.config.projects)
+            .map_err(|e| FrameworkError::InvalidConfig(format!("bootstrap sync failed: {e}")))?;
+
+        self.service = Some(Arc::new(store));
+        Ok(())
+    }
+
+    async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+        self.service = None;
+        Ok(())
+    }
+}
+
+impl Initiator for SqliteStoreInitiator {
+    fn descriptor(&self) -> ComponentDescriptor {
+        ComponentDescriptor::new(ComponentRef::initiator(component_id::STORE))
+    }
+
+    fn export_services(&self, publisher: &mut ServicePublisher) -> FrameworkResult<()> {
+        let svc = self
+            .service
+            .clone()
+            .ok_or_else(|| FrameworkError::ServiceUnavailable(SERVICE_NAME.to_string()))?;
+        publisher.publish(SERVICE_NAME, svc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_projects_optimistic_lock_and_tombstone() {
+        let store = StateStoreService::open_in_memory().unwrap();
+        let boot = ProjectConfig {
+            repo: "example-org/boot".to_string(),
+            branches: vec!["main".to_string()],
+            ..Default::default()
+        };
+        store
+            .sync_bootstrap_projects(std::slice::from_ref(&boot))
+            .unwrap();
+
+        let list = store.list_projects().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].config_version, 1);
+
+        let mut upd = UpsertProjectRequest {
+            repo: "example-org/boot".to_string(),
+            enabled: false,
+            branches: vec!["main".to_string()],
+            config_version: 99,
+            ..Default::default()
+        };
+        assert!(matches!(
+            store.update_project("example-org/boot", &upd),
+            Err(StoreError::VersionConflict(_))
+        ));
+
+        upd.config_version = 1;
+        let saved = store.update_project("example-org/boot", &upd).unwrap();
+        assert_eq!(saved.config_version, 2);
+        assert!(!saved.enabled);
+
+        // Delete creates tombstone so bootstrap re-sync does not resurrect it
+        store.delete_project("example-org/boot", true).unwrap();
+        store.sync_bootstrap_projects(&[boot]).unwrap();
+        assert!(store.list_projects().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cache_branch_scope_isolation_and_fallback() {
+        let store = StateStoreService::open_in_memory().unwrap();
+        let id_main = store
+            .reserve_cache_entry(
+                "org/r",
+                "refs/heads/main",
+                "cargo-v1",
+                "ver1",
+                "blobs/a.bin",
+            )
+            .unwrap();
+        store.finalize_cache_entry(id_main, 1024, "sha-a").unwrap();
+
+        let id_pr = store
+            .reserve_cache_entry(
+                "org/r",
+                "refs/pull/7/merge",
+                "cargo-v1",
+                "ver1",
+                "blobs/pr.bin",
+            )
+            .unwrap();
+        store.finalize_cache_entry(id_pr, 2048, "sha-pr").unwrap();
+
+        // Main branch must NEVER read PR branch cache
+        let main_hit = store
+            .find_cache_entry(
+                "org/r",
+                "refs/heads/main",
+                "refs/heads/main",
+                "cargo-v1",
+                &[],
+                "ver1",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(main_hit.cache_id, id_main);
+
+        // Another PR falls back read-only to main branch, never reading PR #7
+        let other_pr = store
+            .find_cache_entry(
+                "org/r",
+                "refs/pull/8/merge",
+                "refs/heads/main",
+                "cargo-v1",
+                &[],
+                "ver1",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(other_pr.cache_id, id_main);
+    }
+}

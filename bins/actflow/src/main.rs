@@ -1,0 +1,645 @@
+//! ActFlow host binary: owns `main`, Tokio Runtime, CLI parsing, tracing subscriber,
+//! OS signals, `ComponentSelection`, `daemon.runtime.json`, and checked graceful shutdown.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use actflow_mods::git::GitPoolService;
+use actflow_mods::store::{StateStoreService, now_ms};
+use actflow_mods::{AssemblyMode, HostHandles, build_selection, register_all, run_doctor_checks};
+use actflow_proto::{
+    BackendKind, DaemonRuntimeInfo, EventName, ExecuteOnceAck, ExecuteOnceRequest,
+    HealthSnapshotDto, TakeoverConfig, TriggerSource, component_id, topic,
+};
+use clap::{Args, Parser, Subcommand};
+use modorch::prelude::*;
+use modorch::{
+    Destination, ExecutionResources, HubLimits, MessageOptions, ShutdownOptions, ShutdownReceipt,
+};
+use rand::Rng;
+
+#[derive(Parser)]
+#[command(
+    name = "actflow",
+    version,
+    about = "Zero-intrusion lightweight GitHub Actions failover runner built on modorch-rs"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Start persistent failover daemon with ETag polling, execution, Commit Status reporting & Web UI.
+    Daemon {
+        #[arg(long, default_value = "takeover.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        trigger_head_on_init: bool,
+    },
+    /// Execute a single local or targeted remote workflow run and exit.
+    Run(RunArgs),
+    /// Inspect live daemon health/metrics or fall back to read-only state.db summary when offline.
+    Status {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// View or follow sanitized logs for a run.
+    Logs {
+        run_id: String,
+        #[arg(long)]
+        job: Option<String>,
+        #[arg(long)]
+        follow: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Manage local persisted cache and artifacts.
+    Cache {
+        #[command(subcommand)]
+        action: CacheSubcommand,
+    },
+    /// Verify Git, Node, Docker, network bridge, PAT and project secret references.
+    Doctor {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Args)]
+struct RunArgs {
+    /// Run against a local working directory (isolated snapshot, zero repo mutation, no GitHub API calls).
+    #[arg(long, conflicts_with = "repo")]
+    local: bool,
+    /// Local repository directory for `--local` (defaults to current working directory).
+    #[arg(long)]
+    path: Option<PathBuf>,
+    /// Target remote GitHub repository (`owner/name`) for targeted re-run.
+    #[arg(long)]
+    repo: Option<String>,
+    #[arg(long)]
+    pr: Option<u64>,
+    #[arg(long)]
+    sha: Option<String>,
+    #[arg(long)]
+    branch: Option<String>,
+    #[arg(long)]
+    tag: Option<String>,
+    #[arg(long)]
+    config: Option<PathBuf>,
+    #[arg(long)]
+    workflow: Option<String>,
+    #[arg(long)]
+    job: Option<String>,
+    #[arg(long)]
+    matrix: Option<String>,
+    #[arg(long)]
+    backend: Option<String>,
+    #[arg(long)]
+    report_status: bool,
+}
+
+#[derive(Subcommand)]
+enum CacheSubcommand {
+    Prune {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        max_age_days: Option<u64>,
+    },
+}
+
+#[tokio::main]
+async fn main() {
+    init_tracing();
+    let cli = Cli::parse();
+    let exit_code = match dispatch(cli).await {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("actflow error: {err}");
+            1
+        }
+    };
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
+}
+
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .init();
+}
+
+fn load_config_or_default(path: Option<&Path>) -> Result<TakeoverConfig, String> {
+    match path {
+        Some(p) if p.exists() => TakeoverConfig::load_from_path(p).map_err(|e| e.to_string()),
+        Some(p) => Err(format!("config file not found: {}", p.display())),
+        None => {
+            let default_path = Path::new("takeover.toml");
+            if default_path.exists() {
+                TakeoverConfig::load_from_path(default_path).map_err(|e| e.to_string())
+            } else {
+                Ok(TakeoverConfig::default())
+            }
+        }
+    }
+}
+
+fn resolve_admin_token(cfg: &TakeoverConfig) -> String {
+    if let Ok(tok) = std::env::var(&cfg.global.admin_token_env)
+        && !tok.trim().is_empty()
+    {
+        return tok.trim().to_string();
+    }
+    let mut bytes = [0u8; 24];
+    rand::rng().fill(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn runtime_json_path(cfg: &TakeoverConfig) -> PathBuf {
+    cfg.resolved_data_dir().join("daemon.runtime.json")
+}
+
+fn write_runtime_json(path: &Path, info: &DaemonRuntimeInfo) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::to_string_pretty(info).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn dispatch(cli: Cli) -> Result<i32, String> {
+    match cli.command {
+        Commands::Daemon {
+            config,
+            trigger_head_on_init,
+        } => cmd_daemon(&config, trigger_head_on_init).await,
+        Commands::Run(args) => cmd_run(args).await,
+        Commands::Status { config, limit } => cmd_status(config.as_deref(), limit),
+        Commands::Logs {
+            run_id,
+            job,
+            follow,
+            config,
+        } => cmd_logs(&run_id, job.as_deref(), follow, config.as_deref()),
+        Commands::Cache { action } => match action {
+            CacheSubcommand::Prune {
+                config,
+                all,
+                max_age_days,
+            } => cmd_cache_prune(config.as_deref(), all, max_age_days),
+        },
+        Commands::Doctor { config } => cmd_doctor(config.as_deref()),
+    }
+}
+
+async fn cmd_daemon(config_path: &Path, trigger_head_on_init: bool) -> Result<i32, String> {
+    let cfg = Arc::new(TakeoverConfig::load_from_path(config_path).map_err(|e| e.to_string())?);
+    let admin_token = resolve_admin_token(&cfg);
+    let host = HostHandles::new(admin_token.clone(), true);
+    let mode = AssemblyMode::Daemon {
+        trigger_head_on_init,
+    };
+
+    let mut builder = ApplicationBuilder::new("actflow-daemon")
+        .message_limits(HubLimits::default())
+        .execution_resources(ExecutionResources::default());
+    register_all(&mut builder, cfg.clone(), host.clone(), mode).map_err(|e| e.to_string())?;
+
+    let handle = builder
+        .selection(build_selection(mode))
+        .build()
+        .map_err(|e| e.to_string())?
+        .start()
+        .await
+        .map_err(|e| format!("startup failed: {}", e.source))?;
+
+    host.attach_handle(handle.clone());
+
+    let rt_path = runtime_json_path(&cfg);
+    let info = DaemonRuntimeInfo {
+        pid: std::process::id(),
+        ui_addr: cfg.global.ui_bind.clone(),
+        stub_addr: cfg.global.stub_bind.clone(),
+        admin_token,
+        started_at_ms: now_ms(),
+    };
+    write_runtime_json(&rt_path, &info)?;
+
+    tracing::info!(
+        ui_bind = %cfg.global.ui_bind,
+        runtime_file = %rt_path.display(),
+        "actflow daemon Ready (press Ctrl+C to shut down gracefully)"
+    );
+
+    wait_shutdown_signal().await;
+    tracing::info!("shutdown signal received; draining in-flight jobs");
+
+    // Clear ApplicationHandle before checked shutdown & remove discovery file
+    host.clear_handle();
+    let _ = std::fs::remove_file(&rt_path);
+
+    match handle.shutdown_checked(ShutdownOptions::graceful()).await {
+        Ok(ShutdownReceipt::GracefullyStopped) => {
+            tracing::info!("actflow daemon stopped gracefully");
+            Ok(0)
+        }
+        Ok(ShutdownReceipt::Forced { pending }) => {
+            eprintln!("shutdown forced with pending work: {pending:?}");
+            Ok(2)
+        }
+        Err(err) => {
+            eprintln!("shutdown incomplete (resources retained): {err}");
+            Ok(2)
+        }
+    }
+}
+
+async fn cmd_run(args: RunArgs) -> Result<i32, String> {
+    let mut cfg = load_config_or_default(args.config.as_deref())?;
+    cfg.global.stub_bind = "127.0.0.1:0".to_string();
+    let cfg = Arc::new(cfg);
+
+    let backend_override = match args.backend.as_deref() {
+        Some("host") => Some(BackendKind::Host),
+        Some("docker") => Some(BackendKind::Docker),
+        Some(other) => {
+            return Err(format!(
+                "unsupported --backend '{other}', expected host|docker"
+            ));
+        }
+        None => None,
+    };
+    let mut matrix_filter = BTreeMap::new();
+    if let Some(m) = &args.matrix {
+        for pair in m.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let Some((k, v)) = pair.split_once('=') else {
+                return Err(format!(
+                    "invalid --matrix pair '{pair}', expected key=value"
+                ));
+            };
+            matrix_filter.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+
+    let (mode, req) = if args.local {
+        let repo_dir = match args.path {
+            Some(p) => p,
+            None => std::env::current_dir().map_err(|e| e.to_string())?,
+        };
+        let git_helper = GitPoolService::new(cfg.resolved_data_dir(), cfg.github.token_env.clone());
+        let (head_sha, ref_name) = git_helper.inspect_local_repo(&repo_dir);
+        let repo_name = repo_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("local")
+            .to_string();
+        let req = ExecuteOnceRequest {
+            repo: format!("local/{repo_name}"),
+            trigger_source: TriggerSource::Local,
+            event_name: EventName::Push,
+            ref_name: ref_name.clone(),
+            head_sha: head_sha.clone(),
+            checkout_sha: head_sha,
+            workflow_file: args.workflow,
+            job_filter: args.job,
+            matrix_filter,
+            backend_override,
+            report_status: false,
+            local_repo_dir: Some(repo_dir),
+            event_payload_json: serde_json::json!({ "ref": ref_name }).to_string(),
+            default_branch: "refs/heads/main".to_string(),
+        };
+        (AssemblyMode::RunLocal, req)
+    } else {
+        let repo = args
+            .repo
+            .ok_or_else(|| "either --local or --repo <owner/name> must be specified".to_string())?;
+        let (event_name, ref_name, sha) = if let Some(pr_num) = args.pr {
+            (
+                EventName::PullRequest,
+                format!("refs/pull/{pr_num}/merge"),
+                args.sha.unwrap_or_else(|| format!("pr-{pr_num}")),
+            )
+        } else if let Some(tag) = args.tag {
+            (
+                EventName::Push,
+                format!("refs/tags/{tag}"),
+                args.sha.unwrap_or_else(|| tag.clone()),
+            )
+        } else if let Some(branch) = args.branch {
+            (
+                EventName::Push,
+                format!("refs/heads/{branch}"),
+                args.sha.unwrap_or_else(|| branch.clone()),
+            )
+        } else if let Some(sha) = args.sha {
+            (
+                EventName::WorkflowDispatch,
+                "refs/heads/main".to_string(),
+                sha,
+            )
+        } else {
+            return Err("specify one of --pr, --sha, --branch, or --tag with --repo".to_string());
+        };
+        let req = ExecuteOnceRequest {
+            repo: repo.clone(),
+            trigger_source: TriggerSource::Manual,
+            event_name,
+            ref_name: ref_name.clone(),
+            head_sha: sha.clone(),
+            checkout_sha: sha,
+            workflow_file: args.workflow,
+            job_filter: args.job,
+            matrix_filter,
+            backend_override,
+            report_status: args.report_status,
+            local_repo_dir: None,
+            event_payload_json:
+                serde_json::json!({ "ref": ref_name, "repository": { "full_name": repo } })
+                    .to_string(),
+            default_branch: "refs/heads/main".to_string(),
+        };
+        (
+            AssemblyMode::RunRepo {
+                report_status: args.report_status,
+            },
+            req,
+        )
+    };
+
+    let host = HostHandles::new(resolve_admin_token(&cfg), false);
+    let mut log_rx = host.log_hub.subscribe();
+
+    let mut builder = ApplicationBuilder::new("actflow-once")
+        .message_limits(HubLimits::default())
+        .execution_resources(ExecutionResources::default());
+    register_all(&mut builder, cfg, host.clone(), mode).map_err(|e| e.to_string())?;
+
+    let handle = builder
+        .selection(build_selection(mode))
+        .build()
+        .map_err(|e| e.to_string())?
+        .start()
+        .await
+        .map_err(|e| format!("startup failed: {}", e.source))?;
+
+    let lane = format!("manual:{}:cli", req.repo);
+    let ack = handle
+        .event_hub()
+        .external()
+        .request_wait::<_, ExecuteOnceAck>(
+            topic::RUN_EXECUTE_ONCE,
+            Destination::Component(ComponentRef::module(component_id::COORDINATOR)),
+            req,
+            MessageOptions {
+                lane_key: Some(lane),
+                ..Default::default()
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        .wait(Duration::from_secs(10))
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let run_id = ack.run_id.clone();
+    let log_printer = tokio::spawn(async move {
+        while let Ok(ev) = log_rx.recv().await {
+            if ev.run_id == run_id {
+                println!(
+                    "[{}] {}",
+                    &ev.job_run_id[..ev.job_run_id.len().min(8)],
+                    ev.line
+                );
+            }
+        }
+    });
+
+    let mut outcome_rx = ack.outcome_rx.clone();
+    let outcome = loop {
+        if let Some(res) = outcome_rx.borrow().clone() {
+            break res;
+        }
+        tokio::select! {
+            changed = outcome_rx.changed() => {
+                if changed.is_err() {
+                    return Err("outcome channel closed unexpectedly".to_string());
+                }
+            }
+            _ = wait_shutdown_signal() => {
+                let _ = handle.shutdown_checked(ShutdownOptions::graceful()).await;
+                return Ok(130);
+            }
+        }
+    };
+
+    log_printer.abort();
+    println!(
+        "Run {} completed: {:?} ({})",
+        outcome.run_id, outcome.status, outcome.summary
+    );
+
+    host.clear_handle();
+    if let Err(err) = handle.shutdown_checked(ShutdownOptions::graceful()).await {
+        eprintln!("warning: checked shutdown incomplete: {err}");
+    }
+    Ok(outcome.exit_code)
+}
+
+fn cmd_status(config_path: Option<&Path>, limit: usize) -> Result<i32, String> {
+    let cfg = load_config_or_default(config_path)?;
+    let rt_path = runtime_json_path(&cfg);
+
+    if let Ok(raw) = std::fs::read_to_string(&rt_path)
+        && let Ok(info) = serde_json::from_str::<DaemonRuntimeInfo>(&raw)
+    {
+        let url = format!("http://{}/_health", info.ui_addr);
+        if let Ok(mut resp) = ureq::get(&url)
+            .header("Authorization", &format!("Bearer {}", info.admin_token))
+            .config()
+            .timeout_global(Some(Duration::from_secs(3)))
+            .build()
+            .call()
+            && let Ok(body) = resp.body_mut().read_to_string()
+            && let Ok(snap) = serde_json::from_str::<HealthSnapshotDto>(&body)
+        {
+            println!(
+                "Daemon ONLINE (pid={}, ui=http://{})\nApp: {} state={} ready={} pending_ops={}",
+                info.pid, info.ui_addr, snap.name, snap.state, snap.ready, snap.pending_operations
+            );
+            println!(
+                "EventHub: accepted={} rejected={} queued={} | Storage: cache={}B artifacts={}B bare_repos={}B",
+                snap.hub_accepted,
+                snap.hub_rejected,
+                snap.hub_queued,
+                snap.storage.cache_bytes,
+                snap.storage.artifact_bytes,
+                snap.storage.bare_repo_bytes
+            );
+            for c in &snap.components {
+                println!(
+                    "  - {:<16} [{:<9}] {:<8} gen={} restarts={}",
+                    c.id, c.kind, c.state, c.generation, c.restarts
+                );
+            }
+            return Ok(0);
+        }
+    }
+
+    // Offline fallback: open state.db directly
+    println!("Daemon OFFLINE (falling back to read-only state.db)");
+    let db_path = cfg.resolved_data_dir().join("state.db");
+    if !db_path.exists() {
+        println!("No local state.db found at {}", db_path.display());
+        return Ok(0);
+    }
+    let store = StateStoreService::open(&db_path).map_err(|e| e.to_string())?;
+    let runs = store
+        .list_workflow_runs(None, None, None, limit)
+        .map_err(|e| e.to_string())?;
+    println!("Recent runs ({}):", runs.len());
+    for r in runs {
+        println!(
+            "  {}  {:<28}  {:<10}  #{}  {}",
+            r.run_id,
+            r.repo,
+            r.status.as_str(),
+            r.run_attempt,
+            r.workflow_name
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_logs(
+    run_id: &str,
+    job_filter: Option<&str>,
+    _follow: bool,
+    config_path: Option<&Path>,
+) -> Result<i32, String> {
+    let cfg = load_config_or_default(config_path)?;
+    let db_path = cfg.resolved_data_dir().join("state.db");
+    if !db_path.exists() {
+        return Err(format!("state.db not found at {}", db_path.display()));
+    }
+    let store = StateStoreService::open(&db_path).map_err(|e| e.to_string())?;
+    let jobs = store
+        .list_job_runs_for_run(run_id)
+        .map_err(|e| e.to_string())?;
+    if jobs.is_empty() {
+        return Err(format!("no jobs found for run_id '{run_id}'"));
+    }
+    let data_dir = cfg.resolved_data_dir();
+    for j in jobs {
+        if let Some(filter) = job_filter
+            && j.logical_job_id != filter
+            && j.job_run_id != filter
+        {
+            continue;
+        }
+        println!(
+            "=== Job {} ({}) [{:?}] ===",
+            j.display_name, j.job_run_id, j.status
+        );
+        if let Some(rel) = j.log_rel_path {
+            let p = data_dir.join(rel);
+            if let Ok(content) = std::fs::read_to_string(&p) {
+                print!("{content}");
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_cache_prune(
+    config_path: Option<&Path>,
+    all: bool,
+    max_age_days: Option<u64>,
+) -> Result<i32, String> {
+    let cfg = load_config_or_default(config_path)?;
+    let db_path = cfg.resolved_data_dir().join("state.db");
+    if !db_path.exists() {
+        println!("Nothing to prune (no state.db).");
+        return Ok(0);
+    }
+    let store = StateStoreService::open(&db_path).map_err(|e| e.to_string())?;
+    let removed = store
+        .prune_caches(None, max_age_days, all || max_age_days.is_none())
+        .map_err(|e| e.to_string())?;
+    let data_dir = cfg.resolved_data_dir();
+    let mut freed = 0u64;
+    for (rel, sz) in &removed {
+        let _ = std::fs::remove_file(data_dir.join(rel));
+        freed = freed.saturating_add(*sz);
+    }
+    println!(
+        "Pruned {} cache entries ({} bytes freed).",
+        removed.len(),
+        freed
+    );
+    Ok(0)
+}
+
+fn cmd_doctor(config_path: Option<&Path>) -> Result<i32, String> {
+    let cfg = load_config_or_default(config_path)?;
+    let db_path = cfg.resolved_data_dir().join("state.db");
+    let projects = if db_path.exists() {
+        StateStoreService::open(&db_path)
+            .ok()
+            .and_then(|s| s.list_projects().ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let checks = run_doctor_checks(&cfg, &projects, None);
+    let mut any_fail = false;
+    for c in checks {
+        if c.status == "FAIL" {
+            any_fail = true;
+        }
+        println!("[{:4}] {} — {}", c.status, c.name, c.detail);
+    }
+    Ok(if any_fail { 1 } else { 0 })
+}
+
+async fn wait_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}

@@ -1,0 +1,59 @@
+[global]
+data_dir = "$HOME/.local/share/actflow"
+max_concurrent_jobs = 4
+poll_interval_secs = 20
+# 内部 Runtime Stub 绑定地址（Cache/Artifact Twirp 桩）；存在 docker 后端时建议绑定 docker0 网桥 IP 或 "0.0.0.0:0"
+stub_bind = "127.0.0.1:0"
+# 观测与轻量 Web 管理台绑定地址；局域网协作时可显式配置内网 IP
+ui_bind = "127.0.0.1:9420"
+# 拼接到 GitHub Commit Status target_url 的外部可达根地址（可选）
+public_base_url = "http://127.0.0.1:9420"
+# 若未设置环境变量，则由 daemon 自动生成高熵口令并写入 0600 权限的 daemon.runtime.json
+admin_token_env = "ACTFLOW_ADMIN_TOKEN"
+# 是否强制 Web 管理台运行在只读态（true 时后端 /api/v1/admin/* 写接口全部返回 403）
+ui_readonly = false
+# 是否允许免登访问只读日志页 /runs/{run_id}（供 GitHub PR Details 链接直接查看）
+ui_public_readonly = true
+cache_max_bytes = 21474836480       # 本地 Cache 最大磁盘配额：20 GiB
+action_ref_ttl_secs = 3600          # 可变 Action Tag（如 @v4）的远端 SHA 刷新校验间隔
+recovery_policy = "mark_failed"     # 启动发现崩溃残留未终态任务策略："mark_failed" | "requeue"
+
+[github]
+api_base = "https://api.github.com"
+# 从指定环境变量名读取具备 repo / statuses:write 权限的 PAT
+token_env = "ACTFLOW_GITHUB_TOKEN"
+status_context_prefix = "actflow"
+
+[shims]
+# 默认启用原生 git worktree 检出垫片以省去网络克隆；设为 false 则回退运行官方 JS 版 actions/checkout
+native_checkout = true
+
+[runner.labels]
+# 将原仓库 runs-on 标签透明映射至本地后端
+"ubuntu-latest"  = { backend = "host", profile = "default" }
+"ubuntu-24.04"   = { backend = "docker", image = "catthehacker/ubuntu:act-24.04" }
+"windows-latest" = { backend = "skip", skipped_as_success = true }
+"macos-latest"   = { backend = "skip", skipped_as_success = true }
+
+[runner.host_profiles.default]
+shell = "bash"
+extra_path = ["$HOME/.cargo/bin", "/usr/local/go/bin"]
+inherit_host_env = false
+allow_env_keys = ["HOME", "USER", "LANG", "LC_ALL", "RUSTUP_HOME", "CARGO_HOME", "GOPATH"]
+
+[[projects]]
+repo = "example-org/example-repo"
+enabled = true
+branches = ["master", "main", "release/*"]
+tags = ["v*"]
+poll_prs = true
+# 安全红线：外部 Fork 仓库发来的 PR 默认拒绝自动执行（"skip" | "require_manual" | "allow_no_secrets"）
+fork_pr_policy = "skip"
+workflows = []                      # 为空表示接管 .github/workflows/ 下全部匹配的 yml，也可指定文件名白名单
+cancel_in_progress = true           # 同分支/同 PR 新提交自动抢占取消旧运行
+
+[projects.secrets]
+CARGO_REGISTRY_TOKEN = "env:LOCAL_CARGO_TOKEN"
+
+[projects.vars]
+CI_TAKEOVER_MODE = "true"

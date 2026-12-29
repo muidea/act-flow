@@ -1,0 +1,2161 @@
+use std::collections::{BTreeMap, HashMap};
+use std::convert::Infallible;
+use std::io::{Read, Seek, SeekFrom};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use actflow_proto::{
+    ApiErrorEnvelope, BackendKind, CancelRunMsg, EventName, ExecuteOnceAck, ExecuteOnceRequest,
+    HealthSnapshotDto, JobDetailDto, ManagedProjectView, PollNowMsg, ProjectsChangedMsg,
+    RunDetailDto, StorageSummaryDto, TakeoverConfig, TriggerRunRequest, TriggerSource,
+    UpsertProjectRequest, WorkflowRunStatus, component_id, topic,
+};
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, patch, post, put};
+use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bytes::Bytes;
+use dashmap::DashMap;
+use futures_util::stream;
+use hmac::{Hmac, KeyInit, Mac};
+use modorch::prelude::*;
+use modorch::{
+    ApplicationHandle, Destination, ExternalEventHub, FrameworkError, FrameworkResult,
+    MessageOptions, PublishPolicy, ServicePublisher,
+};
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::net::TcpSocket;
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use crate::doctor::run_doctor_checks;
+use crate::git::{self, GitPoolService};
+use crate::store::{self, StateStoreService, StoreError};
+
+pub const SERVICE_NAME: &str = "runtime_stub";
+
+const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'";
+
+const INDEX_HTML: &str = include_str!("../../../frontend/index.html");
+const STYLES_CSS: &str = include_str!("../../../frontend/src/styles.css");
+const API_JS: &str = include_str!("../../../frontend/src/api.js");
+const DRAFTS_JS: &str = include_str!("../../../frontend/src/drafts.js");
+const APP_JS: &str = include_str!("../../../frontend/src/app.js");
+
+/// Sanitized real-time log line pushed over `LogHub`.
+#[derive(Clone, Debug)]
+pub struct LogLineEvent {
+    pub run_id: String,
+    pub job_run_id: String,
+    pub line: String,
+}
+
+/// Host-borrowed broadcast hub shared between CLI (`--local`) and `ci.runtime_http` SSE (`RES-003`).
+#[derive(Clone)]
+pub struct LogHub {
+    tx: broadcast::Sender<LogLineEvent>,
+}
+
+impl Default for LogHub {
+    fn default() -> Self {
+        Self::new(4096)
+    }
+}
+
+impl LogHub {
+    pub fn new(capacity: usize) -> Self {
+        let (tx, _) = broadcast::channel(capacity.max(64));
+        Self { tx }
+    }
+
+    pub fn publish(&self, ev: LogLineEvent) {
+        let _ = self.tx.send(ev);
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<LogLineEvent> {
+        self.tx.subscribe()
+    }
+}
+
+/// Host-borrowed shared handles injected into `ci.runtime_http` without breaking `ServiceRegistry` boundaries.
+#[derive(Clone)]
+pub struct HostHandles {
+    pub log_hub: LogHub,
+    pub app_handle_slot: Arc<RwLock<Option<ApplicationHandle>>>,
+    pub admin_token: String,
+    pub enable_ui_port: bool,
+}
+
+impl HostHandles {
+    pub fn new(admin_token: String, enable_ui_port: bool) -> Self {
+        Self {
+            log_hub: LogHub::default(),
+            app_handle_slot: Arc::new(RwLock::new(None)),
+            admin_token,
+            enable_ui_port,
+        }
+    }
+
+    /// Wire the started `ApplicationHandle` for `GET /_health` metrics capture.
+    pub fn attach_handle(&self, handle: ApplicationHandle) {
+        *self.app_handle_slot.write().unwrap() = Some(handle);
+    }
+
+    /// Clear `ApplicationHandle` BEFORE calling `shutdown_checked` to prevent strong reference retention.
+    pub fn clear_handle(&self) {
+        *self.app_handle_slot.write().unwrap() = None;
+    }
+}
+
+/// Scope bound to a single Job's HS256 JWT `ACTIONS_RUNTIME_TOKEN`.
+#[derive(Clone, Debug)]
+pub struct JobTokenScope {
+    pub run_id: String,
+    pub job_run_id: String,
+    pub repo: String,
+    pub scope_branch: String,
+    pub default_branch: String,
+    pub allow_cache_write: bool,
+}
+
+/// Shared service exported by `ci.runtime_http`.
+pub struct RuntimeStubService {
+    stub_addr: RwLock<Option<SocketAddr>>,
+    ui_addr: RwLock<Option<SocketAddr>>,
+    hmac_key: [u8; 32],
+    active_tokens: DashMap<String, JobTokenScope>,
+    log_hub: LogHub,
+}
+
+impl RuntimeStubService {
+    fn new(log_hub: LogHub) -> Self {
+        let mut key = [0u8; 32];
+        rand::rng().fill(&mut key);
+        Self {
+            stub_addr: RwLock::new(None),
+            ui_addr: RwLock::new(None),
+            hmac_key: key,
+            active_tokens: DashMap::new(),
+            log_hub,
+        }
+    }
+
+    pub fn set_bound_addrs(&self, stub: SocketAddr, ui: Option<SocketAddr>) {
+        *self.stub_addr.write().unwrap() = Some(stub);
+        *self.ui_addr.write().unwrap() = ui;
+    }
+
+    pub fn stub_addr(&self) -> Option<SocketAddr> {
+        *self.stub_addr.read().unwrap()
+    }
+
+    pub fn ui_addr(&self) -> Option<SocketAddr> {
+        *self.ui_addr.read().unwrap()
+    }
+
+    /// Return the internal protocol stub base URL reachable from the target sandbox backend.
+    pub fn stub_endpoint_for(&self, backend: BackendKind) -> String {
+        let port = self.stub_addr().map(|a| a.port()).unwrap_or(0);
+        match backend {
+            BackendKind::Docker => format!("http://host.docker.internal:{port}/"),
+            _ => format!("http://127.0.0.1:{port}/"),
+        }
+    }
+
+    /// Issue a spec-compliant HS256 JWT carrying `scp: "Actions.Results:<run_id>:<job_run_id>"`
+    /// so `@actions/cache@v4` and `@actions/artifact@v4` JS SDKs parse backend IDs cleanly.
+    pub fn issue_job_token(&self, scope: JobTokenScope) -> (String, String) {
+        let jti = Uuid::new_v4().to_string();
+        let now = chrono::Utc::now().timestamp();
+        let header = serde_json::json!({ "alg": "HS256", "typ": "JWT" });
+        let payload = serde_json::json!({
+            "scp": format!("Actions.Results:{}:{}", scope.run_id, scope.job_run_id),
+            "jti": jti,
+            "nbf": now - 5,
+            "exp": now + 21600,
+            "ac": "[]"
+        });
+        let h_b64 = URL_SAFE_NO_PAD.encode(header.to_string().as_bytes());
+        let p_b64 = URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
+        let signing_input = format!("{h_b64}.{p_b64}");
+
+        type HmacSha256 = Hmac<Sha256>;
+        let mut mac = HmacSha256::new_from_slice(&self.hmac_key).expect("hmac key");
+        mac.update(signing_input.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        let token = format!("{signing_input}.{sig_b64}");
+
+        self.active_tokens.insert(jti.clone(), scope);
+        (token, jti)
+    }
+
+    /// Validate Bearer HS256 JWT signature and return the bound `JobTokenScope` if not revoked.
+    pub fn verify_job_token(&self, token: &str) -> Option<JobTokenScope> {
+        let parts: Vec<&str> = token.split('.').collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        type HmacSha256 = Hmac<Sha256>;
+        let mut mac = HmacSha256::new_from_slice(&self.hmac_key).ok()?;
+        mac.update(signing_input.as_bytes());
+        let expected_sig = mac.finalize().into_bytes();
+        let provided_sig = URL_SAFE_NO_PAD.decode(parts[2]).ok()?;
+        if expected_sig.as_slice().ct_eq(&provided_sig).unwrap_u8() != 1 {
+            return None;
+        }
+        let payload_bytes = URL_SAFE_NO_PAD.decode(parts[1]).ok()?;
+        let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).ok()?;
+        let jti = payload.get("jti")?.as_str()?;
+        self.active_tokens.get(jti).map(|s| s.clone())
+    }
+
+    pub fn revoke_job_token(&self, jti: &str) {
+        self.active_tokens.remove(jti);
+    }
+
+    pub fn publish_log_line(&self, ev: LogLineEvent) {
+        self.log_hub.publish(ev);
+    }
+
+    pub fn subscribe_log_stream(&self) -> broadcast::Receiver<LogLineEvent> {
+        self.log_hub.subscribe()
+    }
+}
+
+// ---- Axum shared states ----
+
+#[derive(Clone)]
+struct StubAppState {
+    config: Arc<TakeoverConfig>,
+    stub_svc: Arc<RuntimeStubService>,
+    store: ServiceHandle<StateStoreService>,
+    data_dir: PathBuf,
+    staged_blocks: Arc<DashMap<String, BTreeMap<String, PathBuf>>>,
+}
+
+#[derive(Clone)]
+struct UiAppState {
+    config: Arc<TakeoverConfig>,
+    stub_svc: Arc<RuntimeStubService>,
+    host: HostHandles,
+    store: ServiceHandle<StateStoreService>,
+    git: ServiceHandle<GitPoolService>,
+    external_hub: ExternalEventHub,
+    sessions: Arc<DashMap<String, i64>>,
+}
+
+// ---- Modorch Initiator & Factory ----
+
+pub struct RuntimeHttpFactory {
+    config: Arc<TakeoverConfig>,
+    host: HostHandles,
+}
+
+impl RuntimeHttpFactory {
+    pub fn new(config: Arc<TakeoverConfig>, host: HostHandles) -> Self {
+        Self { config, host }
+    }
+}
+
+fn runtime_http_descriptor() -> ComponentDescriptor {
+    let mut desc = ComponentDescriptor::new(ComponentRef::initiator(component_id::RUNTIME_HTTP));
+    // Initiator -> Initiator only (`DEP-001` compliant)
+    desc.requires = vec![
+        ComponentRef::initiator(component_id::STORE),
+        ComponentRef::initiator(component_id::GIT),
+    ];
+    desc
+}
+
+impl InitiatorFactory for RuntimeHttpFactory {
+    fn descriptor(&self) -> ComponentDescriptor {
+        runtime_http_descriptor()
+    }
+
+    fn create(&self, _config: &modorch::ComponentConfig) -> FrameworkResult<Box<dyn Initiator>> {
+        Ok(Box::new(RuntimeHttpInitiator {
+            config: self.config.clone(),
+            host: self.host.clone(),
+            store: None,
+            git: None,
+            service: None,
+            stub_socket: None,
+            ui_socket: None,
+            server_tasks: Vec::new(),
+        }))
+    }
+}
+
+pub struct RuntimeHttpInitiator {
+    config: Arc<TakeoverConfig>,
+    host: HostHandles,
+    store: Option<ServiceHandle<StateStoreService>>,
+    git: Option<ServiceHandle<GitPoolService>>,
+    service: Option<Arc<RuntimeStubService>>,
+    stub_socket: Option<TcpSocket>,
+    ui_socket: Option<TcpSocket>,
+    server_tasks: Vec<modorch::TaskHandle>,
+}
+
+fn bind_unlistened_socket(addr: SocketAddr) -> FrameworkResult<(TcpSocket, SocketAddr)> {
+    let sock = if addr.is_ipv4() {
+        TcpSocket::new_v4()
+    } else {
+        TcpSocket::new_v6()
+    }
+    .map_err(|e| FrameworkError::InvalidConfig(format!("failed to create socket: {e}")))?;
+    let _ = sock.set_reuseaddr(true);
+    sock.bind(addr)
+        .map_err(|e| FrameworkError::InvalidConfig(format!("failed to bind {addr}: {e}")))?;
+    let bound = sock
+        .local_addr()
+        .map_err(|e| FrameworkError::InvalidConfig(format!("failed to read local_addr: {e}")))?;
+    Ok((sock, bound))
+}
+
+#[async_trait]
+impl Lifecycle for RuntimeHttpInitiator {
+    /// Pre-bind unlistened `TcpSocket`s only; NEVER call `listen()` before `activate_ingress` (`LIFE-INGRESS-001`).
+    async fn setup(&mut self, ctx: &SetupContext) -> FrameworkResult<()> {
+        self.store = Some(ctx.services.get(
+            &ComponentRef::initiator(component_id::STORE),
+            store::SERVICE_NAME,
+        )?);
+        self.git = Some(ctx.services.get(
+            &ComponentRef::initiator(component_id::GIT),
+            git::SERVICE_NAME,
+        )?);
+
+        let stub_target: SocketAddr = self
+            .config
+            .global
+            .stub_bind
+            .parse()
+            .map_err(|e| FrameworkError::InvalidConfig(format!("invalid stub_bind: {e}")))?;
+        let (stub_sock, stub_bound) = bind_unlistened_socket(stub_target)?;
+
+        let mut ui_bound = None;
+        if self.host.enable_ui_port {
+            let ui_target: SocketAddr = self
+                .config
+                .global
+                .ui_bind
+                .parse()
+                .map_err(|e| FrameworkError::InvalidConfig(format!("invalid ui_bind: {e}")))?;
+            let (ui_sock, bound) = bind_unlistened_socket(ui_target)?;
+            self.ui_socket = Some(ui_sock);
+            ui_bound = Some(bound);
+        }
+
+        let svc = Arc::new(RuntimeStubService::new(self.host.log_hub.clone()));
+        svc.set_bound_addrs(stub_bound, ui_bound);
+        self.stub_socket = Some(stub_sock);
+        self.service = Some(svc);
+        Ok(())
+    }
+
+    async fn begin_shutdown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+        for task in &self.server_tasks {
+            task.cancel();
+        }
+        Ok(())
+    }
+
+    async fn quiesce(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+        for task in self.server_tasks.drain(..) {
+            let _ = task.wait_finished().await;
+        }
+        Ok(())
+    }
+
+    async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+        self.stub_socket = None;
+        self.ui_socket = None;
+        self.service = None;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Initiator for RuntimeHttpInitiator {
+    fn descriptor(&self) -> ComponentDescriptor {
+        runtime_http_descriptor()
+    }
+
+    fn export_services(&self, publisher: &mut ServicePublisher) -> FrameworkResult<()> {
+        let svc = self
+            .service
+            .clone()
+            .ok_or_else(|| FrameworkError::ServiceUnavailable(SERVICE_NAME.to_string()))?;
+        publisher.publish(SERVICE_NAME, svc)
+    }
+
+    /// Convert pre-bound `TcpSocket`s into `TcpListener`s and launch managed Axum servers (`LIFE-INGRESS-001`).
+    async fn activate_ingress(&mut self, ctx: &RuntimeContext) -> FrameworkResult<()> {
+        let stub_svc = self
+            .service
+            .clone()
+            .ok_or_else(|| FrameworkError::ServiceUnavailable(SERVICE_NAME.to_string()))?;
+        let store = self
+            .store
+            .clone()
+            .ok_or_else(|| FrameworkError::ServiceUnavailable(store::SERVICE_NAME.to_string()))?;
+        let git = self
+            .git
+            .clone()
+            .ok_or_else(|| FrameworkError::ServiceUnavailable(git::SERVICE_NAME.to_string()))?;
+
+        // 1. Activate internal runner stub listener
+        if let Some(sock) = self.stub_socket.take() {
+            let listener = sock.listen(1024).map_err(|e| {
+                FrameworkError::InvalidConfig(format!("failed to listen on stub_bind: {e}"))
+            })?;
+            let stub_state = StubAppState {
+                config: self.config.clone(),
+                stub_svc: stub_svc.clone(),
+                store: store.clone(),
+                data_dir: self.config.resolved_data_dir(),
+                staged_blocks: Arc::new(DashMap::new()),
+            };
+            let router = build_stub_router(stub_state);
+            let task = ctx.tasks.spawn(move |cancel| async move {
+                let _ = axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        cancel.cancelled().await;
+                    })
+                    .await;
+                Ok(())
+            })?;
+            self.server_tasks.push(task);
+        }
+
+        // 2. Activate Web Management & Read-Only Observation UI listener
+        if let Some(sock) = self.ui_socket.take() {
+            let listener = sock.listen(1024).map_err(|e| {
+                FrameworkError::InvalidConfig(format!("failed to listen on ui_bind: {e}"))
+            })?;
+            let ui_state = UiAppState {
+                config: self.config.clone(),
+                stub_svc,
+                host: self.host.clone(),
+                store,
+                git,
+                external_hub: ctx.event_hub.external(),
+                sessions: Arc::new(DashMap::new()),
+            };
+            let router = build_ui_router(ui_state);
+            let task = ctx.tasks.spawn(move |cancel| async move {
+                let _ = axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        cancel.cancelled().await;
+                    })
+                    .await;
+                Ok(())
+            })?;
+            self.server_tasks.push(task);
+        }
+
+        Ok(())
+    }
+}
+
+// =========================================================================
+// 1. Internal Runner Protocol Stub Router (`stub_bind`)
+// =========================================================================
+
+fn build_stub_router(state: StubAppState) -> Router {
+    Router::new()
+        .route("/_probe", get(|| async { StatusCode::OK }))
+        // Cache Service V2 (Twirp JSON)
+        .route(
+            "/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL",
+            post(twirp_cache_get_url),
+        )
+        .route(
+            "/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry",
+            post(twirp_cache_create),
+        )
+        .route(
+            "/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload",
+            post(twirp_cache_finalize),
+        )
+        // Cache Service V1 REST fallback
+        .route("/_apis/artifactcache/cache", get(v1_cache_lookup))
+        .route("/_apis/artifactcache/caches", post(v1_cache_reserve))
+        .route(
+            "/_apis/artifactcache/caches/{cache_id}",
+            patch(v1_cache_patch).post(v1_cache_commit),
+        )
+        // Artifact Service V4 (Twirp JSON)
+        .route(
+            "/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact",
+            post(twirp_artifact_create),
+        )
+        .route(
+            "/twirp/github.actions.results.api.v1.ArtifactService/FinalizeArtifact",
+            post(twirp_artifact_finalize),
+        )
+        .route(
+            "/twirp/github.actions.results.api.v1.ArtifactService/ListArtifacts",
+            post(twirp_artifact_list),
+        )
+        .route(
+            "/twirp/github.actions.results.api.v1.ArtifactService/GetSignedArtifactURL",
+            post(twirp_artifact_download_url),
+        )
+        // Azure Block Blob compatible endpoints (with HTTP Range download)
+        .route(
+            "/_blob/cache/{cache_id}",
+            put(blob_cache_upload)
+                .post(blob_cache_upload)
+                .get(blob_cache_download)
+                .head(blob_cache_download),
+        )
+        .route(
+            "/_blob/artifacts/{artifact_id}",
+            put(blob_artifact_upload)
+                .post(blob_artifact_upload)
+                .get(blob_artifact_download)
+                .head(blob_artifact_download),
+        )
+        .with_state(state)
+}
+
+fn extract_job_scope(
+    headers: &HeaderMap,
+    svc: &RuntimeStubService,
+) -> Result<JobTokenScope, StatusCode> {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    svc.verify_job_token(auth).ok_or(StatusCode::UNAUTHORIZED)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct TwirpGetCacheReq {
+    key: String,
+    restore_keys: Vec<String>,
+    version: String,
+}
+
+async fn twirp_cache_get_url(
+    State(st): State<StubAppState>,
+    headers: HeaderMap,
+    Json(req): Json<TwirpGetCacheReq>,
+) -> Response {
+    let Ok(scope) = extract_job_scope(&headers, &st.stub_svc) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match store.find_cache_entry(
+        &scope.repo,
+        &scope.scope_branch,
+        &scope.default_branch,
+        &req.key,
+        &req.restore_keys,
+        &req.version,
+    ) {
+        Ok(Some(entry)) => {
+            let url = format!(
+                "{}_blob/cache/{}",
+                st.stub_svc.stub_endpoint_for(BackendKind::Host),
+                entry.cache_id
+            );
+            Json(serde_json::json!({
+                "ok": true,
+                "signed_download_url": url,
+                "matched_key": entry.cache_key,
+            }))
+            .into_response()
+        }
+        Ok(None) => Json(serde_json::json!({ "ok": false })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("STORE_ERROR", e.to_string(), false)),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct TwirpCreateCacheReq {
+    key: String,
+    version: String,
+}
+
+async fn twirp_cache_create(
+    State(st): State<StubAppState>,
+    headers: HeaderMap,
+    Json(req): Json<TwirpCreateCacheReq>,
+) -> Response {
+    let Ok(scope) = extract_job_scope(&headers, &st.stub_svc) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if !scope.allow_cache_write {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "message": "cache write disabled for fork PR" })),
+        )
+            .into_response();
+    }
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let rel = format!("cache/blobs/{}.bin", Uuid::new_v4());
+    match store.reserve_cache_entry(
+        &scope.repo,
+        &scope.scope_branch,
+        &req.key,
+        &req.version,
+        &rel,
+    ) {
+        Ok(cache_id) => {
+            let url = format!(
+                "{}_blob/cache/{cache_id}",
+                st.stub_svc.stub_endpoint_for(BackendKind::Host)
+            );
+            Json(serde_json::json!({ "ok": true, "signed_upload_url": url })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("STORE_ERROR", e.to_string(), false)),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct TwirpFinalizeCacheReq {
+    key: String,
+    version: String,
+    size_bytes: u64,
+}
+
+async fn twirp_cache_finalize(
+    State(st): State<StubAppState>,
+    headers: HeaderMap,
+    Json(req): Json<TwirpFinalizeCacheReq>,
+) -> Response {
+    let Ok(scope) = extract_job_scope(&headers, &st.stub_svc) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let entries = store.list_cache_entries().unwrap_or_default();
+    let target = entries.into_iter().find(|e| {
+        e.repo == scope.repo && e.scope_branch == scope.scope_branch && e.cache_key == req.key
+    });
+    let entry_id = target.map(|e| e.cache_id).unwrap_or(0);
+    if entry_id > 0 {
+        let _ = store.finalize_cache_entry(entry_id, req.size_bytes, "");
+    }
+    if let Ok(evicted) = store.evict_caches_lru(st.config.global.cache_max_bytes) {
+        for (rel, _) in evicted {
+            let _ = std::fs::remove_file(st.data_dir.join(rel));
+        }
+    }
+    Json(serde_json::json!({ "ok": true, "entry_id": entry_id })).into_response()
+}
+
+// Cache V1 REST fallback
+#[derive(Deserialize)]
+struct V1CacheQuery {
+    keys: Option<String>,
+    version: Option<String>,
+}
+
+async fn v1_cache_lookup(
+    State(st): State<StubAppState>,
+    headers: HeaderMap,
+    Query(q): Query<V1CacheQuery>,
+) -> Response {
+    let Ok(scope) = extract_job_scope(&headers, &st.stub_svc) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let keys: Vec<String> = q
+        .keys
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let Some(primary) = keys.first() else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    let restore = keys[1..].to_vec();
+    match store.find_cache_entry(
+        &scope.repo,
+        &scope.scope_branch,
+        &scope.default_branch,
+        primary,
+        &restore,
+        q.version.as_deref().unwrap_or(""),
+    ) {
+        Ok(Some(entry)) => {
+            let url = format!(
+                "{}_blob/cache/{}",
+                st.stub_svc.stub_endpoint_for(BackendKind::Host),
+                entry.cache_id
+            );
+            Json(serde_json::json!({
+                "cacheKey": entry.cache_key,
+                "scope": entry.scope_branch,
+                "archiveLocation": url
+            }))
+            .into_response()
+        }
+        _ => StatusCode::NO_CONTENT.into_response(),
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct V1ReserveReq {
+    key: String,
+    version: String,
+}
+
+async fn v1_cache_reserve(
+    State(st): State<StubAppState>,
+    headers: HeaderMap,
+    Json(req): Json<V1ReserveReq>,
+) -> Response {
+    let Ok(scope) = extract_job_scope(&headers, &st.stub_svc) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if !scope.allow_cache_write {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let rel = format!("cache/blobs/{}.bin", Uuid::new_v4());
+    match store.reserve_cache_entry(
+        &scope.repo,
+        &scope.scope_branch,
+        &req.key,
+        &req.version,
+        &rel,
+    ) {
+        Ok(id) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "cacheId": id })),
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn v1_cache_patch(
+    State(st): State<StubAppState>,
+    AxumPath(cache_id): AxumPath<i64>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if extract_job_scope(&headers, &st.stub_svc).is_err() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(Some(entry)) = store.get_cache_by_id(cache_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let dest = st.data_dir.join(&entry.blob_rel_path);
+    if let Some(p) = dest.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    use std::io::Write;
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&dest)
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if f.write_all(&body).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn v1_cache_commit(
+    State(st): State<StubAppState>,
+    AxumPath(cache_id): AxumPath<i64>,
+    headers: HeaderMap,
+) -> Response {
+    if extract_job_scope(&headers, &st.stub_svc).is_err() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(Some(entry)) = store.get_cache_by_id(cache_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let dest = st.data_dir.join(&entry.blob_rel_path);
+    let (size, sha) = hash_file(&dest).unwrap_or((0, String::new()));
+    let _ = store.finalize_cache_entry(cache_id, size, &sha);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+// Artifact V4 Twirp (Create / Finalize / List / GetSignedArtifactURL)
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct CreateArtifactReq {
+    name: String,
+    expires_at: Option<i64>,
+}
+
+async fn twirp_artifact_create(
+    State(st): State<StubAppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateArtifactReq>,
+) -> Response {
+    let Ok(scope) = extract_job_scope(&headers, &st.stub_svc) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let rel = format!("artifacts/{}/{}.zip", scope.run_id, Uuid::new_v4());
+    match store.create_artifact(
+        &scope.run_id,
+        &scope.job_run_id,
+        &req.name,
+        &rel,
+        req.expires_at,
+    ) {
+        Ok(artifact_id) => {
+            let url = format!(
+                "{}_blob/artifacts/{artifact_id}",
+                st.stub_svc.stub_endpoint_for(BackendKind::Host)
+            );
+            Json(serde_json::json!({
+                "ok": true,
+                "artifact_id": artifact_id,
+                "signed_upload_url": url
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("STORE_ERROR", e.to_string(), false)),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct FinalizeArtifactReq {
+    name: String,
+    size: u64,
+}
+
+async fn twirp_artifact_finalize(
+    State(st): State<StubAppState>,
+    headers: HeaderMap,
+    Json(req): Json<FinalizeArtifactReq>,
+) -> Response {
+    let Ok(scope) = extract_job_scope(&headers, &st.stub_svc) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let all = store
+        .list_artifacts(Some(&scope.run_id))
+        .unwrap_or_default();
+    let artifact_id = all
+        .into_iter()
+        .find(|a| a.name == req.name)
+        .map(|a| a.artifact_id)
+        .unwrap_or(0);
+    if artifact_id > 0 {
+        let _ = store.finalize_artifact(artifact_id, req.size, "");
+    }
+    Json(serde_json::json!({ "ok": true, "artifact_id": artifact_id })).into_response()
+}
+
+async fn twirp_artifact_list(State(st): State<StubAppState>, headers: HeaderMap) -> Response {
+    let Ok(scope) = extract_job_scope(&headers, &st.stub_svc) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let items = store
+        .list_artifacts(Some(&scope.run_id))
+        .unwrap_or_default();
+    Json(serde_json::json!({ "artifacts": items })).into_response()
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct GetArtifactUrlReq {
+    name: String,
+}
+
+async fn twirp_artifact_download_url(
+    State(st): State<StubAppState>,
+    headers: HeaderMap,
+    Json(req): Json<GetArtifactUrlReq>,
+) -> Response {
+    let Ok(scope) = extract_job_scope(&headers, &st.stub_svc) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let items = store
+        .list_artifacts(Some(&scope.run_id))
+        .unwrap_or_default();
+    let Some(art) = items.into_iter().find(|a| a.name == req.name) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let url = format!(
+        "{}_blob/artifacts/{}",
+        st.stub_svc.stub_endpoint_for(BackendKind::Host),
+        art.artifact_id
+    );
+    Json(serde_json::json!({ "signed_url": url })).into_response()
+}
+
+// Azure Block Blob upload (`?comp=block&blockid=...` + `?comp=blocklist`) & HTTP Range download
+#[derive(Deserialize)]
+struct BlobQuery {
+    comp: Option<String>,
+    blockid: Option<String>,
+}
+
+async fn blob_cache_upload(
+    State(st): State<StubAppState>,
+    AxumPath(cache_id): AxumPath<i64>,
+    Query(q): Query<BlobQuery>,
+    body: Bytes,
+) -> Response {
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(Some(entry)) = store.get_cache_by_id(cache_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let dest = st.data_dir.join(&entry.blob_rel_path);
+    handle_azure_blob_upload(
+        &st,
+        &format!("cache-{cache_id}"),
+        &dest,
+        q,
+        body,
+        |size, sha| {
+            let _ = store.finalize_cache_entry(cache_id, size, &sha);
+        },
+    )
+}
+
+async fn blob_artifact_upload(
+    State(st): State<StubAppState>,
+    AxumPath(artifact_id): AxumPath<i64>,
+    Query(q): Query<BlobQuery>,
+    body: Bytes,
+) -> Response {
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(Some(art)) = store.get_artifact(artifact_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let dest = st.data_dir.join(&art.rel_path);
+    handle_azure_blob_upload(
+        &st,
+        &format!("artifact-{artifact_id}"),
+        &dest,
+        q,
+        body,
+        |size, sha| {
+            let _ = store.finalize_artifact(artifact_id, size, &sha);
+        },
+    )
+}
+
+fn handle_azure_blob_upload<F: FnOnce(u64, String)>(
+    st: &StubAppState,
+    key: &str,
+    dest: &std::path::Path,
+    q: BlobQuery,
+    body: Bytes,
+    on_commit: F,
+) -> Response {
+    if let Some(p) = dest.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    match q.comp.as_deref() {
+        Some("block") => {
+            let block_id = q.blockid.unwrap_or_else(|| Uuid::new_v4().to_string());
+            let stage_path = st
+                .data_dir
+                .join("cache")
+                .join("blobs")
+                .join(format!(".blk-{key}-{}.part", Uuid::new_v4()));
+            if std::fs::write(&stage_path, &body).is_err() {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            st.staged_blocks
+                .entry(key.to_string())
+                .or_default()
+                .insert(block_id, stage_path);
+            StatusCode::CREATED.into_response()
+        }
+        Some("blocklist") => {
+            let xml = String::from_utf8_lossy(&body);
+            let order = extract_xml_block_ids(&xml);
+            let blocks = st
+                .staged_blocks
+                .remove(key)
+                .map(|(_, v)| v)
+                .unwrap_or_default();
+            let Ok(mut out) = std::fs::File::create(dest) else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            use std::io::Write;
+            let ordered_paths: Vec<PathBuf> = if order.is_empty() {
+                blocks.values().cloned().collect()
+            } else {
+                order
+                    .iter()
+                    .filter_map(|id| blocks.get(id).cloned())
+                    .collect()
+            };
+            for part in &ordered_paths {
+                if let Ok(bytes) = std::fs::read(part) {
+                    let _ = out.write_all(&bytes);
+                }
+            }
+            for part in blocks.values() {
+                let _ = std::fs::remove_file(part);
+            }
+            let (size, sha) = hash_file(dest).unwrap_or((0, String::new()));
+            on_commit(size, sha);
+            StatusCode::CREATED.into_response()
+        }
+        _ => {
+            if std::fs::write(dest, &body).is_err() {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            let (size, sha) = hash_file(dest).unwrap_or((body.len() as u64, String::new()));
+            on_commit(size, sha);
+            StatusCode::CREATED.into_response()
+        }
+    }
+}
+
+fn extract_xml_block_ids(xml: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<Latest>") {
+        let after = &rest[start + 8..];
+        if let Some(end) = after.find("</Latest>") {
+            ids.push(after[..end].trim().to_string());
+            rest = &after[end + 9..];
+        } else {
+            break;
+        }
+    }
+    ids
+}
+
+async fn blob_cache_download(
+    State(st): State<StubAppState>,
+    AxumPath(cache_id): AxumPath<i64>,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(Some(entry)) = store.get_cache_by_id(cache_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    serve_file_with_range(&st.data_dir.join(&entry.blob_rel_path), &headers, None)
+}
+
+async fn blob_artifact_download(
+    State(st): State<StubAppState>,
+    AxumPath(artifact_id): AxumPath<i64>,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(Some(art)) = store.get_artifact(artifact_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    serve_file_with_range(&st.data_dir.join(&art.rel_path), &headers, Some(&art.name))
+}
+
+fn serve_file_with_range(
+    path: &std::path::Path,
+    headers: &HeaderMap,
+    download_name: Option<&str>,
+) -> Response {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(meta) = file.metadata() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let total = meta.len();
+
+    let (status, start, end) = if let Some(range_hdr) = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("bytes="))
+    {
+        let mut parts = range_hdr.split('-');
+        let s = parts
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let e = parts
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(total.saturating_sub(1))
+            .min(total.saturating_sub(1));
+        if s > e || s >= total {
+            return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+        }
+        (StatusCode::PARTIAL_CONTENT, s, e)
+    } else {
+        (StatusCode::OK, 0, total.saturating_sub(1))
+    };
+
+    let len = if total == 0 { 0 } else { end - start + 1 };
+    let mut buf = vec![0u8; len as usize];
+    if len > 0 && (file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err())
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+
+    let mut resp = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .header("X-Content-Type-Options", "nosniff");
+    if status == StatusCode::PARTIAL_CONTENT {
+        resp = resp.header(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{total}"),
+        );
+    }
+    if let Some(name) = download_name {
+        resp = resp.header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{name}.zip\""),
+        );
+    }
+    resp.body(Body::from(buf))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn hash_file(path: &std::path::Path) -> std::io::Result<(u64, String)> {
+    let bytes = std::fs::read(path)?;
+    let len = bytes.len() as u64;
+    let digest = hex::encode(Sha256::digest(&bytes));
+    Ok((len, digest))
+}
+
+// =========================================================================
+// 2. Web Management & Read-Only Observation Router (`ui_bind`)
+// =========================================================================
+
+fn build_ui_router(state: UiAppState) -> Router {
+    Router::new()
+        // Embedded zero-inline CSP frontend SPA
+        .route("/", get(serve_index))
+        .route("/runs/{run_id}", get(serve_index))
+        .route("/assets/styles.css", get(serve_styles))
+        .route("/assets/api.js", get(serve_api_js))
+        .route("/assets/drafts.js", get(serve_drafts_js))
+        .route("/assets/app.js", get(serve_app_js))
+        // Read-only observation APIs & SSE
+        .route("/api/v1/readonly/ping", get(ui_ping))
+        .route("/api/v1/readonly/runs", get(ui_list_runs))
+        .route("/api/v1/readonly/runs/{run_id}", get(ui_get_run_detail))
+        .route(
+            "/api/v1/readonly/artifacts/{artifact_id}/download",
+            get(ui_download_artifact),
+        )
+        .route("/runs/{run_id}/jobs/{job_run_id}/events", get(ui_job_sse))
+        // Auth session exchange
+        .route("/api/v1/auth/login", post(ui_login))
+        .route("/api/v1/auth/logout", post(ui_logout))
+        // Health & Admin APIs
+        .route("/_health", get(ui_health))
+        .route("/api/v1/admin/overview", get(ui_health))
+        .route(
+            "/api/v1/admin/projects",
+            get(ui_list_projects).post(ui_create_project),
+        )
+        .route("/api/v1/admin/projects/export-toml", get(ui_export_toml))
+        .route(
+            "/api/v1/admin/projects/{owner}/{name}",
+            put(ui_update_project).delete(ui_delete_project),
+        )
+        .route(
+            "/api/v1/admin/projects/{owner}/{name}/toggle",
+            patch(ui_toggle_project),
+        )
+        .route(
+            "/api/v1/admin/projects/{owner}/{name}/poll-now",
+            post(ui_poll_now),
+        )
+        .route(
+            "/api/v1/admin/projects/{owner}/{name}/repo-maintain",
+            post(ui_maintain_repo),
+        )
+        .route("/api/v1/admin/runs/trigger", post(ui_trigger_run))
+        .route("/api/v1/admin/runs/{run_id}/cancel", post(ui_cancel_run))
+        .route("/api/v1/admin/storage", get(ui_get_storage))
+        .route("/api/v1/admin/storage/prune", post(ui_prune_storage))
+        .route("/api/v1/admin/runner-config", get(ui_runner_config))
+        .route("/api/v1/admin/doctor", post(ui_run_doctor))
+        .with_state(state)
+}
+
+fn static_asset(content_type: &'static str, body: &'static str) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header("Content-Security-Policy", CSP_HEADER)
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn serve_index() -> Response {
+    static_asset("text/html; charset=utf-8", INDEX_HTML)
+}
+async fn serve_styles() -> Response {
+    static_asset("text/css; charset=utf-8", STYLES_CSS)
+}
+async fn serve_api_js() -> Response {
+    static_asset("application/javascript; charset=utf-8", API_JS)
+}
+async fn serve_drafts_js() -> Response {
+    static_asset("application/javascript; charset=utf-8", DRAFTS_JS)
+}
+async fn serve_app_js() -> Response {
+    static_asset("application/javascript; charset=utf-8", APP_JS)
+}
+
+fn is_authenticated_admin(st: &UiAppState, headers: &HeaderMap) -> bool {
+    if let Some(bearer) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+    {
+        if bearer
+            .as_bytes()
+            .ct_eq(st.host.admin_token.as_bytes())
+            .unwrap_u8()
+            == 1
+        {
+            return true;
+        }
+    }
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie_hdr.split(';').map(str::trim) {
+            if let Some(sid) = part.strip_prefix("actflow_session=")
+                && let Some(exp) = st.sessions.get(sid)
+                && *exp > chrono::Utc::now().timestamp()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn check_admin_guard(st: &UiAppState, headers: &HeaderMap, is_write: bool) -> Result<(), Response> {
+    if is_write && st.config.global.ui_readonly {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ApiErrorEnvelope::new(
+                "FORBIDDEN_READONLY",
+                "server is locked in ui_readonly mode",
+                false,
+            )),
+        )
+            .into_response());
+    }
+    if !is_authenticated_admin(st, headers) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(ApiErrorEnvelope::new(
+                "UNAUTHORIZED",
+                "admin session or bearer token required",
+                false,
+            )),
+        )
+            .into_response());
+    }
+    if is_write {
+        let has_csrf_hdr = headers
+            .get("x-actflow-admin")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == "1");
+        if !has_csrf_hdr {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(ApiErrorEnvelope::new(
+                    "CSRF_REJECTED",
+                    "missing required X-ActFlow-Admin header",
+                    false,
+                )),
+            )
+                .into_response());
+        }
+        if let Some(sec_fetch) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+            && !matches!(sec_fetch, "same-origin" | "none")
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(ApiErrorEnvelope::new(
+                    "CSRF_REJECTED",
+                    "cross-site admin write rejected",
+                    false,
+                )),
+            )
+                .into_response());
+        }
+    }
+    Ok(())
+}
+
+async fn ui_ping(State(st): State<UiAppState>, headers: HeaderMap) -> Response {
+    let authed = is_authenticated_admin(&st, &headers);
+    let mode = if authed && !st.config.global.ui_readonly {
+        "admin"
+    } else {
+        "readonly"
+    };
+    Json(serde_json::json!({
+        "ok": true,
+        "mode": mode,
+        "version": env!("CARGO_PKG_VERSION"),
+        "readonly_enforced": st.config.global.ui_readonly
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    token: String,
+}
+
+async fn ui_login(State(st): State<UiAppState>, Json(req): Json<LoginReq>) -> Response {
+    if st.config.global.ui_readonly {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ApiErrorEnvelope::new(
+                "FORBIDDEN_READONLY",
+                "ui_readonly is enabled",
+                false,
+            )),
+        )
+            .into_response();
+    }
+    let eq = req
+        .token
+        .trim()
+        .as_bytes()
+        .ct_eq(st.host.admin_token.as_bytes())
+        .unwrap_u8();
+    if eq != 1 {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ApiErrorEnvelope::new(
+                "UNAUTHORIZED",
+                "admin_token 校验失败",
+                false,
+            )),
+        )
+            .into_response();
+    }
+    let sid = Uuid::new_v4().to_string();
+    let exp = chrono::Utc::now().timestamp() + 12 * 3600;
+    st.sessions.insert(sid.clone(), exp);
+
+    let secure_flag = st
+        .config
+        .global
+        .public_base_url
+        .as_deref()
+        .is_some_and(|u| u.starts_with("https://"));
+    let cookie = if secure_flag {
+        format!("actflow_session={sid}; HttpOnly; SameSite=Strict; Secure; Path=/")
+    } else {
+        format!("actflow_session={sid}; HttpOnly; SameSite=Strict; Path=/")
+    };
+    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn ui_logout(State(st): State<UiAppState>, headers: HeaderMap) -> Response {
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie_hdr.split(';').map(str::trim) {
+            if let Some(sid) = part.strip_prefix("actflow_session=") {
+                st.sessions.remove(sid);
+            }
+        }
+    }
+    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static("actflow_session=; HttpOnly; SameSite=Strict; Max-Age=0; Path=/"),
+    );
+    resp
+}
+
+async fn ui_health(State(st): State<UiAppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, false) {
+        return resp;
+    }
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(git) = st.git.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let (cache_bytes, artifact_bytes) = store.storage_byte_totals().unwrap_or((0, 0));
+    let projects = store.list_projects().unwrap_or_default();
+    let active_names: Vec<String> = projects.iter().map(|p| p.repo.clone()).collect();
+    let bare_repo_bytes: u64 = projects
+        .iter()
+        .map(|p| git.bare_repo_size_bytes(&p.repo))
+        .sum();
+    let orphans = git.list_orphan_repos(&active_names);
+    let storage = StorageSummaryDto {
+        cache_bytes,
+        cache_max_bytes: st.config.global.cache_max_bytes,
+        artifact_bytes,
+        bare_repo_bytes,
+        orphan_repo_count: orphans.len(),
+    };
+
+    let guard = st.host.app_handle_slot.read().unwrap();
+    let snapshot = match guard.as_ref() {
+        Some(handle) => HealthSnapshotDto::capture(handle, storage),
+        None => HealthSnapshotDto {
+            name: "actflow".to_string(),
+            state: "Starting".to_string(),
+            storage,
+            ..Default::default()
+        },
+    };
+    Json(snapshot).into_response()
+}
+
+#[derive(Deserialize)]
+struct RunsQuery {
+    repo: Option<String>,
+    status: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn ui_list_runs(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    Query(q): Query<RunsQuery>,
+) -> Response {
+    if !st.config.global.ui_public_readonly && !is_authenticated_admin(&st, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let status = q.status.as_deref().and_then(WorkflowRunStatus::parse_str);
+    match store.list_workflow_runs(q.repo.as_deref(), status, None, q.limit.unwrap_or(50)) {
+        Ok(runs) => Json(runs).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("STORE_ERROR", e.to_string(), false)),
+        )
+            .into_response(),
+    }
+}
+
+async fn ui_get_run_detail(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath(run_id): AxumPath<String>,
+) -> Response {
+    if !st.config.global.ui_public_readonly && !is_authenticated_admin(&st, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(Some(run)) = store.get_workflow_run(&run_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let jobs = store.list_job_runs_for_run(&run_id).unwrap_or_default();
+    let data_dir = st.config.resolved_data_dir();
+    let mut job_details = Vec::new();
+    for job in jobs {
+        let steps = store.list_step_runs(&job.job_run_id).unwrap_or_default();
+        let summary_markdown = job
+            .summary_rel_path
+            .as_deref()
+            .and_then(|rel| std::fs::read_to_string(data_dir.join(rel)).ok())
+            .unwrap_or_default();
+        job_details.push(JobDetailDto {
+            job,
+            steps,
+            summary_markdown,
+        });
+    }
+    let artifacts = store.list_artifacts(Some(&run_id)).unwrap_or_default();
+    Json(RunDetailDto {
+        run,
+        jobs: job_details,
+        artifacts,
+    })
+    .into_response()
+}
+
+async fn ui_download_artifact(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath(artifact_id): AxumPath<i64>,
+) -> Response {
+    if !st.config.global.ui_public_readonly && !is_authenticated_admin(&st, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(Some(art)) = store.get_artifact(artifact_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    serve_file_with_range(
+        &st.config.resolved_data_dir().join(&art.rel_path),
+        &headers,
+        Some(&art.name),
+    )
+}
+
+async fn ui_job_sse(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath((run_id, job_run_id)): AxumPath<(String, String)>,
+) -> Response {
+    if !st.config.global.ui_public_readonly && !is_authenticated_admin(&st, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let log_path = st
+        .config
+        .resolved_data_dir()
+        .join("logs")
+        .join(&run_id)
+        .join(format!("{job_run_id}.log"));
+    let history: Vec<String> = std::fs::read_to_string(&log_path)
+        .map(|s| s.lines().map(ToString::to_string).collect())
+        .unwrap_or_default();
+    let rx = st.stub_svc.subscribe_log_stream();
+
+    let hist_stream = stream::iter(
+        history
+            .into_iter()
+            .map(|line| Ok::<SseEvent, Infallible>(SseEvent::default().data(line))),
+    );
+    let live_stream = stream::unfold((rx, run_id, job_run_id), |(mut rx, rid, jid)| async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) if ev.run_id == rid && ev.job_run_id == jid => {
+                    return Some((
+                        Ok::<SseEvent, Infallible>(SseEvent::default().data(ev.line)),
+                        (rx, rid, jid),
+                    ));
+                }
+                Ok(_) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+
+    use futures_util::StreamExt;
+    let combined = hist_stream.chain(live_stream);
+    Sse::new(combined)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
+// ---- Admin Project CRUD & Maintenance ----
+
+async fn ui_list_projects(State(st): State<UiAppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, false) {
+        return resp;
+    }
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(git) = st.git.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let projects = store.list_projects().unwrap_or_default();
+    let mut views = Vec::with_capacity(projects.len());
+    for p in projects {
+        let mut present = BTreeMap::new();
+        for (k, v) in &p.secret_refs {
+            let ok = v
+                .strip_prefix("env:")
+                .and_then(|e| std::env::var(e).ok())
+                .is_some_and(|val| !val.trim().is_empty());
+            present.insert(k.clone(), ok);
+        }
+        let (last_sync_at_ms, cursor_sha) = store
+            .latest_repo_cursor_summary(&p.repo)
+            .unwrap_or((None, None));
+        let last_run_status = store.latest_run_status_for_repo(&p.repo).unwrap_or(None);
+        let bare_repo_bytes = git.bare_repo_size_bytes(&p.repo);
+        views.push(ManagedProjectView {
+            project: p,
+            secret_env_present: present,
+            bare_repo_bytes,
+            last_sync_at_ms,
+            cursor_sha,
+            last_run_status,
+        });
+    }
+    Json(views).into_response()
+}
+
+async fn ui_create_project(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertProjectRequest>,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match store.create_project(&req) {
+        Ok(saved) => {
+            notify_projects_changed(&st.external_hub, Some(saved.repo.clone()), "created");
+            (StatusCode::CREATED, Json(saved)).into_response()
+        }
+        Err(e) => map_store_error(e),
+    }
+}
+
+async fn ui_update_project(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath((owner, name)): AxumPath<(String, String)>,
+    Json(req): Json<UpsertProjectRequest>,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let repo = format!("{owner}/{name}");
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match store.update_project(&repo, &req) {
+        Ok(saved) => {
+            notify_projects_changed(&st.external_hub, Some(saved.repo.clone()), "updated");
+            Json(saved).into_response()
+        }
+        Err(e) => map_store_error(e),
+    }
+}
+
+async fn ui_toggle_project(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath((owner, name)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let repo = format!("{owner}/{name}");
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match store.toggle_project(&repo) {
+        Ok(saved) => {
+            notify_projects_changed(&st.external_hub, Some(saved.repo.clone()), "toggled");
+            Json(saved).into_response()
+        }
+        Err(e) => map_store_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteProjectQuery {
+    purge_bare_repo: Option<bool>,
+}
+
+async fn ui_delete_project(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath((owner, name)): AxumPath<(String, String)>,
+    Query(q): Query<DeleteProjectQuery>,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let repo = format!("{owner}/{name}");
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let purge = q.purge_bare_repo.unwrap_or(false);
+    if let Err(e) = store.delete_project(&repo, purge) {
+        return map_store_error(e);
+    }
+    if purge && let Ok(git) = st.git.acquire() {
+        let _ = git.purge_bare_repo(&repo);
+    }
+    notify_projects_changed(&st.external_hub, Some(repo), "deleted");
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+async fn ui_export_toml(State(st): State<UiAppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, false) {
+        return resp;
+    }
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match store.export_projects_toml() {
+        Ok(text) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            text,
+        )
+            .into_response(),
+        Err(e) => map_store_error(e),
+    }
+}
+
+async fn ui_poll_now(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath((owner, name)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let repo = format!("{owner}/{name}");
+    let _ = st.external_hub.command(
+        topic::POLLER_POLL_NOW,
+        Destination::Component(ComponentRef::module(component_id::POLLER)),
+        PollNowMsg { repo },
+        MessageOptions::default(),
+    );
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "ok": true })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct MaintainRepoReq {
+    action: String,
+}
+
+async fn ui_maintain_repo(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath((owner, name)): AxumPath<(String, String)>,
+    Json(req): Json<MaintainRepoReq>,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let repo = format!("{owner}/{name}");
+    let Ok(git) = st.git.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match git.maintain_bare_repo(&repo, &req.action) {
+        Ok((before, after)) => Json(serde_json::json!({
+            "ok": true,
+            "before_bytes": before,
+            "after_bytes": after
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorEnvelope::new("GIT_ERROR", e.to_string(), false)),
+        )
+            .into_response(),
+    }
+}
+
+async fn ui_trigger_run(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    Json(req): Json<TriggerRunRequest>,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let (event_name, ref_name, sha) = match req.target_kind.as_str() {
+        "pr" => (
+            EventName::PullRequest,
+            format!("refs/pull/{}/merge", req.target_value),
+            req.target_value.clone(),
+        ),
+        "tag" => (
+            EventName::Push,
+            format!("refs/tags/{}", req.target_value),
+            req.target_value.clone(),
+        ),
+        "sha" => (
+            EventName::WorkflowDispatch,
+            "refs/heads/main".to_string(),
+            req.target_value.clone(),
+        ),
+        _ => (
+            EventName::WorkflowDispatch,
+            format!("refs/heads/{}", req.target_value),
+            req.target_value.clone(),
+        ),
+    };
+    let exec_req = ExecuteOnceRequest {
+        repo: req.repo.clone(),
+        trigger_source: TriggerSource::Manual,
+        event_name,
+        ref_name,
+        head_sha: sha.clone(),
+        checkout_sha: sha,
+        workflow_file: req.workflow,
+        job_filter: req.job,
+        matrix_filter: req.matrix,
+        backend_override: None,
+        report_status: req.report_status,
+        local_repo_dir: None,
+        event_payload_json: serde_json::json!({ "repository": { "full_name": req.repo } })
+            .to_string(),
+        default_branch: "refs/heads/main".to_string(),
+    };
+    let opts = MessageOptions {
+        lane_key: Some(format!("manual:{}:web", req.repo)),
+        ..Default::default()
+    };
+    match st
+        .external_hub
+        .request_wait::<_, ExecuteOnceAck>(
+            topic::RUN_EXECUTE_ONCE,
+            Destination::Component(ComponentRef::module(component_id::COORDINATOR)),
+            exec_req,
+            opts,
+            Duration::from_secs(5),
+        )
+        .await
+    {
+        Ok(handle) => match handle.wait(Duration::from_secs(10)).await {
+            Ok(ack) => (
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({
+                    "run_id": ack.run_id,
+                    "run_attempt": ack.run_attempt
+                })),
+            )
+                .into_response(),
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorEnvelope::new(
+                    "TRIGGER_FAILED",
+                    e.to_string(),
+                    false,
+                )),
+            )
+                .into_response(),
+        },
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiErrorEnvelope::new(
+                "ADMISSION_ERROR",
+                e.to_string(),
+                true,
+            )),
+        )
+            .into_response(),
+    }
+}
+
+async fn ui_cancel_run(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath(run_id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let lane_key = store
+        .get_workflow_run(&run_id)
+        .ok()
+        .flatten()
+        .map(|r| format!("{}:{}", r.repo, r.concurrency_group))
+        .unwrap_or_else(|| format!("cancel:{run_id}"));
+    let opts = MessageOptions {
+        lane_key: Some(lane_key),
+        ..Default::default()
+    };
+    let _ = st.external_hub.command(
+        topic::RUN_CANCEL,
+        Destination::Component(ComponentRef::module(component_id::COORDINATOR)),
+        CancelRunMsg {
+            run_id,
+            reason: "Cancelled via Web Admin Console".to_string(),
+        },
+        opts,
+    );
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "ok": true })),
+    )
+        .into_response()
+}
+
+#[derive(Serialize)]
+struct OrphanRepoDto {
+    repo: String,
+    size_bytes: u64,
+}
+
+async fn ui_get_storage(State(st): State<UiAppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, false) {
+        return resp;
+    }
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(git) = st.git.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let caches = store.list_cache_entries().unwrap_or_default();
+    let artifacts = store.list_artifacts(None).unwrap_or_default();
+    let active: Vec<String> = store
+        .list_projects()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.repo)
+        .collect();
+    let orphan_repos: Vec<OrphanRepoDto> = git
+        .list_orphan_repos(&active)
+        .into_iter()
+        .map(|o| OrphanRepoDto {
+            repo: o.repo,
+            size_bytes: o.size_bytes,
+        })
+        .collect();
+    Json(serde_json::json!({
+        "caches": caches,
+        "artifacts": artifacts,
+        "orphan_repos": orphan_repos
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct PruneStorageReq {
+    scope: String,
+    repo: Option<String>,
+    max_age_days: Option<u64>,
+    purge_orphans: bool,
+}
+
+impl Default for PruneStorageReq {
+    fn default() -> Self {
+        Self {
+            scope: "all".to_string(),
+            repo: None,
+            max_age_days: None,
+            purge_orphans: false,
+        }
+    }
+}
+
+async fn ui_prune_storage(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    Json(req): Json<PruneStorageReq>,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(git) = st.git.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let mut freed = 0u64;
+    if req.scope != "orphans" {
+        let all = req.scope == "all";
+        if let Ok(removed) = store.prune_caches(req.repo.as_deref(), req.max_age_days, all) {
+            let root = st.config.resolved_data_dir();
+            for (rel, sz) in removed {
+                let _ = std::fs::remove_file(root.join(rel));
+                freed = freed.saturating_add(sz);
+            }
+        }
+    }
+    if req.purge_orphans || req.scope == "orphans" {
+        if let Some(target_repo) = &req.repo {
+            if let Ok(sz) = git.purge_bare_repo(target_repo) {
+                freed = freed.saturating_add(sz);
+            }
+        } else {
+            let active: Vec<String> = store
+                .list_projects()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| p.repo)
+                .collect();
+            for o in git.list_orphan_repos(&active) {
+                if let Ok(sz) = git.purge_bare_repo(&o.repo) {
+                    freed = freed.saturating_add(sz);
+                }
+            }
+        }
+    }
+    Json(serde_json::json!({ "ok": true, "freed_bytes": freed })).into_response()
+}
+
+async fn ui_runner_config(State(st): State<UiAppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, false) {
+        return resp;
+    }
+    let profiles: HashMap<String, serde_json::Value> = st
+        .config
+        .runner
+        .host_profiles
+        .iter()
+        .map(|(k, p)| {
+            (
+                k.clone(),
+                serde_json::json!({
+                    "shell": p.shell,
+                    "inherit_host_env": p.inherit_host_env,
+                    "allow_env_keys": p.allow_env_keys
+                }),
+            )
+        })
+        .collect();
+    Json(serde_json::json!({
+        "labels": st.config.runner.labels,
+        "host_profiles": profiles,
+        "shims": st.config.shims
+    }))
+    .into_response()
+}
+
+async fn ui_run_doctor(State(st): State<UiAppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let projects = st
+        .store
+        .acquire()
+        .ok()
+        .and_then(|s| s.list_projects().ok())
+        .unwrap_or_default();
+    let checks = run_doctor_checks(&st.config, &projects, st.stub_svc.stub_addr());
+    Json(checks).into_response()
+}
+
+fn notify_projects_changed(hub: &ExternalEventHub, repo: Option<String>, reason: &str) {
+    let _ = hub.publish(
+        topic::CONFIG_PROJECTS_CHANGED,
+        Destination::Component(ComponentRef::module(component_id::POLLER)),
+        ProjectsChangedMsg {
+            repo,
+            reason: reason.to_string(),
+        },
+        MessageOptions::default(),
+        PublishPolicy::Reject,
+    );
+}
+
+fn map_store_error(err: StoreError) -> Response {
+    let (status, code) = match &err {
+        StoreError::Validation(_) => (StatusCode::BAD_REQUEST, "VALIDATION_ERROR"),
+        StoreError::VersionConflict(_) => (StatusCode::CONFLICT, "VERSION_CONFLICT"),
+        StoreError::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "STORE_ERROR"),
+    };
+    (
+        status,
+        Json(ApiErrorEnvelope::new(code, err.to_string(), false)),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jwt_token_contains_scp_claim_and_revokes_cleanly() {
+        let svc = RuntimeStubService::new(LogHub::default());
+        let (token, jti) = svc.issue_job_token(JobTokenScope {
+            run_id: "run-123".to_string(),
+            job_run_id: "job-456".to_string(),
+            repo: "example-org/demo".to_string(),
+            scope_branch: "refs/heads/main".to_string(),
+            default_branch: "refs/heads/main".to_string(),
+            allow_cache_write: true,
+        });
+
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let payload_bytes = URL_SAFE_NO_PAD.decode(parts[1]).unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).unwrap();
+        assert_eq!(payload["scp"], "Actions.Results:run-123:job-456");
+
+        let verified = svc.verify_job_token(&token).expect("valid jwt");
+        assert_eq!(verified.run_id, "run-123");
+
+        svc.revoke_job_token(&jti);
+        assert!(svc.verify_job_token(&token).is_none());
+    }
+}

@@ -1,0 +1,1331 @@
+use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use actflow_proto::{
+    JobCompletedMsg, JobDispatchMsg, JobRunStatus, StatusReportMsg, StepPhase, StepRunRecord,
+    TakeoverConfig, component_id, topic,
+};
+use actflow_workflow::{
+    ActionManifest, ExprContext, LogAnnotation, OutputPipeline, SecretMasker, StepSpec, WorkflowIr,
+    eval_if_condition, interpolate_template, map_to_json, parse_key_value_file, value_to_string,
+};
+use dashmap::DashMap;
+use modorch::prelude::*;
+use modorch::{
+    ConcurrentHandler, Destination, ExecutionPolicy, FrameworkError, FrameworkResult, HandlerReply,
+    MessageOptions, SubscriptionSpec,
+};
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+use crate::coordinator::{SharedCoordinatorState, publish_status_best_effort};
+use crate::git::{self, GitPoolService};
+use crate::runtime_http::{self, JobTokenScope, LogLineEvent, RuntimeStubService};
+use crate::sandbox::{self, CommandSpec, JobSandbox, LogSink, SandboxCreateParams, SandboxService};
+use crate::store::{self, StateStoreService, now_ms};
+
+/// Shared cancellation registry for active in-flight jobs in `ci.worker`.
+#[derive(Default)]
+pub struct SharedWorkerState {
+    pub active_jobs: DashMap<String, CancellationToken>,
+}
+
+pub struct WorkerFactory {
+    config: Arc<TakeoverConfig>,
+    coordinator_shared: Arc<SharedCoordinatorState>,
+}
+
+impl WorkerFactory {
+    pub fn new(
+        config: Arc<TakeoverConfig>,
+        coordinator_shared: Arc<SharedCoordinatorState>,
+    ) -> Self {
+        Self {
+            config,
+            coordinator_shared,
+        }
+    }
+}
+
+impl ModuleFactory for WorkerFactory {
+    fn descriptor(&self) -> ComponentDescriptor {
+        worker_descriptor(self.config.global.max_concurrent_jobs)
+    }
+
+    fn create(&self, _config: &modorch::ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
+        Ok(Box::new(WorkerModule {
+            config: self.config.clone(),
+            coordinator_shared: self.coordinator_shared.clone(),
+            worker_shared: Arc::new(SharedWorkerState::default()),
+            store: None,
+            git: None,
+            sandbox: None,
+            runtime_http: None,
+        }))
+    }
+}
+
+fn worker_descriptor(max_concurrent_jobs: usize) -> ComponentDescriptor {
+    let mut desc = ComponentDescriptor::new(ComponentRef::module(component_id::WORKER));
+    desc.requires = vec![
+        ComponentRef::initiator(component_id::STORE),
+        ComponentRef::initiator(component_id::GIT),
+        ComponentRef::initiator(component_id::SANDBOX),
+        ComponentRef::initiator(component_id::RUNTIME_HTTP),
+    ];
+    desc.execution = ExecutionPolicy::Concurrent {
+        max_in_flight: NonZeroUsize::new(max_concurrent_jobs.max(1)).expect("nonzero"),
+    };
+    desc
+}
+
+pub struct WorkerModule {
+    config: Arc<TakeoverConfig>,
+    coordinator_shared: Arc<SharedCoordinatorState>,
+    worker_shared: Arc<SharedWorkerState>,
+    store: Option<ServiceHandle<StateStoreService>>,
+    git: Option<ServiceHandle<GitPoolService>>,
+    sandbox: Option<ServiceHandle<SandboxService>>,
+    runtime_http: Option<ServiceHandle<RuntimeStubService>>,
+}
+
+#[async_trait]
+impl Lifecycle for WorkerModule {
+    async fn setup(&mut self, ctx: &SetupContext) -> FrameworkResult<()> {
+        self.store = Some(ctx.services.get(
+            &ComponentRef::initiator(component_id::STORE),
+            store::SERVICE_NAME,
+        )?);
+        self.git = Some(ctx.services.get(
+            &ComponentRef::initiator(component_id::GIT),
+            git::SERVICE_NAME,
+        )?);
+        self.sandbox = Some(ctx.services.get(
+            &ComponentRef::initiator(component_id::SANDBOX),
+            sandbox::SERVICE_NAME,
+        )?);
+        self.runtime_http = Some(ctx.services.get(
+            &ComponentRef::initiator(component_id::RUNTIME_HTTP),
+            runtime_http::SERVICE_NAME,
+        )?);
+        Ok(())
+    }
+
+    /// Cancel all in-flight jobs; framework `Phase::Drain` waits for `ConcurrentHandler`
+    /// completion and `ServiceLease` drop before teardown.
+    async fn begin_shutdown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+        for entry in self.worker_shared.active_jobs.iter() {
+            entry.value().cancel();
+        }
+        Ok(())
+    }
+}
+
+impl Module for WorkerModule {
+    fn descriptor(&self) -> ComponentDescriptor {
+        worker_descriptor(self.config.global.max_concurrent_jobs)
+    }
+
+    fn handlers(&mut self) -> FrameworkResult<Option<HandlerRegistration>> {
+        let handler = Arc::new(WorkerConcurrentHandler {
+            config: self.config.clone(),
+            coordinator_shared: self.coordinator_shared.clone(),
+            worker_shared: self.worker_shared.clone(),
+            store: self.store.clone().ok_or_else(|| {
+                FrameworkError::ServiceUnavailable(store::SERVICE_NAME.to_string())
+            })?,
+            git: self
+                .git
+                .clone()
+                .ok_or_else(|| FrameworkError::ServiceUnavailable(git::SERVICE_NAME.to_string()))?,
+            sandbox: self.sandbox.clone().ok_or_else(|| {
+                FrameworkError::ServiceUnavailable(sandbox::SERVICE_NAME.to_string())
+            })?,
+            runtime_http: self.runtime_http.clone().ok_or_else(|| {
+                FrameworkError::ServiceUnavailable(runtime_http::SERVICE_NAME.to_string())
+            })?,
+        });
+
+        Ok(Some(HandlerRegistration::Concurrent {
+            max_in_flight: NonZeroUsize::new(self.config.global.max_concurrent_jobs.max(1))
+                .expect("nonzero"),
+            handler,
+            subscriptions: vec![SubscriptionSpec::new(
+                201,
+                ComponentRef::module(component_id::WORKER),
+                topic::JOB_DISPATCH,
+            )],
+        }))
+    }
+}
+
+struct WorkerConcurrentHandler {
+    config: Arc<TakeoverConfig>,
+    coordinator_shared: Arc<SharedCoordinatorState>,
+    worker_shared: Arc<SharedWorkerState>,
+    store: ServiceHandle<StateStoreService>,
+    git: ServiceHandle<GitPoolService>,
+    sandbox: ServiceHandle<SandboxService>,
+    runtime_http: ServiceHandle<RuntimeStubService>,
+}
+
+struct DeferredPostStep {
+    action_dir_sandbox: String,
+    post_entry: String,
+    post_if: Option<String>,
+    inputs_env: BTreeMap<String, String>,
+    action_instance_key: String,
+    step_name: String,
+}
+
+#[async_trait]
+impl ConcurrentHandler for WorkerConcurrentHandler {
+    /// Executes a Job directly inside the `Concurrent` handler domain while holding `ServiceLease`s.
+    ///
+    /// Contract invariant: user build failures (non-zero step exit, checkout failure, docker pull
+    /// error, timeout, cancellation) MUST be persisted & reported via `ci/job/completed/v1` and
+    /// return `Ok(Arc::new(()))` so `FailureReporter` / `FailFast` is never tripped by user code.
+    async fn handle(
+        &self,
+        ctx: &HandlerContext,
+        message: MessageEnvelope,
+    ) -> FrameworkResult<HandlerReply> {
+        let job = message.payload::<JobDispatchMsg>()?;
+
+        // Acquire all ServiceLeases up front and keep them alive until full cleanup completes.
+        let store_lease = self.store.acquire()?;
+        let git_lease = self.git.acquire()?;
+        let sandbox_lease = self.sandbox.acquire()?;
+        let http_lease = self.runtime_http.acquire()?;
+
+        let cancel = self
+            .coordinator_shared
+            .job_cancels
+            .get(&job.job_run_id)
+            .map(|t| t.clone())
+            .unwrap_or_default();
+        self.worker_shared
+            .active_jobs
+            .insert(job.job_run_id.clone(), cancel.clone());
+
+        let outcome = self
+            .execute_job_inner(
+                ctx,
+                &job,
+                &store_lease,
+                &git_lease,
+                &sandbox_lease,
+                &http_lease,
+                cancel,
+            )
+            .await;
+
+        self.worker_shared.active_jobs.remove(&job.job_run_id);
+
+        let (final_status, outputs, error_message) = outcome;
+        if job.report_status {
+            let desc = match final_status {
+                JobRunStatus::Succeeded => "Succeeded".to_string(),
+                JobRunStatus::Cancelled => "Cancelled".to_string(),
+                JobRunStatus::Skipped => "Skipped".to_string(),
+                _ => error_message
+                    .clone()
+                    .unwrap_or_else(|| "Job failed".to_string()),
+            };
+            publish_status_best_effort(
+                ctx,
+                StatusReportMsg {
+                    repo: job.repo.clone(),
+                    run_id: job.run_id.clone(),
+                    job_run_id: job.job_run_id.clone(),
+                    status_target_sha: job.head_sha.clone(),
+                    workflow_name: job.workflow_name.clone(),
+                    job_display_name: job.display_name.clone(),
+                    state: final_status,
+                    description: desc,
+                },
+            );
+        }
+
+        let completed = JobCompletedMsg {
+            run_id: job.run_id.clone(),
+            job_run_id: job.job_run_id.clone(),
+            logical_job_id: job.logical_job_id.clone(),
+            concurrency_group: job.concurrency_group.clone(),
+            status: final_status,
+            outputs,
+            error_message,
+        };
+        let opts = MessageOptions {
+            lane_key: Some(format!("{}:{}", job.repo, job.concurrency_group)),
+            ..Default::default()
+        };
+        if let Err(err) = ctx.event_hub.command(
+            topic::JOB_COMPLETED,
+            Destination::Component(ComponentRef::module(component_id::COORDINATOR)),
+            completed,
+            opts,
+        ) {
+            tracing::warn!(job_run_id = %job.job_run_id, error = %err, "failed to send job completed");
+        }
+
+        Ok(Arc::new(()))
+    }
+}
+
+struct JobLogSink<'a> {
+    run_id: &'a str,
+    job_run_id: &'a str,
+    pipeline: OutputPipeline,
+    file: std::fs::File,
+    http: &'a RuntimeStubService,
+    bytes_written: i64,
+    legacy_outputs: BTreeMap<String, String>,
+    legacy_states: BTreeMap<String, String>,
+}
+
+impl<'a> LogSink for JobLogSink<'a> {
+    fn on_line(&mut self, line: &str) {
+        let ann = self.pipeline.process_line(line);
+        let formatted = match ann {
+            LogAnnotation::Suppressed => return,
+            LogAnnotation::Plain(s) => s,
+            LogAnnotation::GroupStart(t) => format!("::group::{t}"),
+            LogAnnotation::GroupEnd => "::endgroup::".to_string(),
+            LogAnnotation::Warning(m) => format!("::warning::{m}"),
+            LogAnnotation::Error(m) => format!("::error::{m}"),
+            LogAnnotation::Debug(m) => format!("::debug::{m}"),
+            LogAnnotation::LegacySetOutput { name, value } => {
+                self.legacy_outputs.insert(name, value);
+                return;
+            }
+            LogAnnotation::LegacySaveState { name, value } => {
+                self.legacy_states.insert(name, value);
+                return;
+            }
+        };
+        let row = format!("{formatted}\n");
+        if self.file.write_all(row.as_bytes()).is_ok() {
+            self.bytes_written += row.len() as i64;
+        }
+        self.http.publish_log_line(LogLineEvent {
+            run_id: self.run_id.to_string(),
+            job_run_id: self.job_run_id.to_string(),
+            line: formatted,
+        });
+    }
+}
+
+impl WorkerConcurrentHandler {
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_job_inner(
+        &self,
+        ctx: &HandlerContext,
+        job: &JobDispatchMsg,
+        store: &StateStoreService,
+        git: &GitPoolService,
+        sandbox_svc: &SandboxService,
+        http: &RuntimeStubService,
+        cancel: CancellationToken,
+    ) -> (JobRunStatus, BTreeMap<String, String>, Option<String>) {
+        let host_workspace = git.workspaces_dir().join(&job.run_id).join(&job.job_run_id);
+        let host_scratch = git.scratch_dir().join(&job.run_id).join(&job.job_run_id);
+        let host_temp = git
+            .runner_temp_dir()
+            .join(&job.run_id)
+            .join(&job.job_run_id);
+        let host_actions = git.actions_dir();
+        let log_dir = git.logs_dir().join(&job.run_id);
+        let log_path = log_dir.join(format!("{}.log", job.job_run_id));
+        let summary_path = log_dir.join(format!("{}.summary.md", job.job_run_id));
+
+        if let Err(e) = std::fs::create_dir_all(&log_dir) {
+            return (
+                JobRunStatus::Failed,
+                BTreeMap::new(),
+                Some(format!("failed to create log dir: {e}")),
+            );
+        }
+
+        // Issue HS256 JWT runtime token bound to this job & branch scope
+        let (runtime_token, jti) = http.issue_job_token(JobTokenScope {
+            run_id: job.run_id.clone(),
+            job_run_id: job.job_run_id.clone(),
+            repo: job.repo.clone(),
+            scope_branch: job.ref_name.clone(),
+            default_branch: job.default_branch.clone(),
+            allow_cache_write: !job.is_fork_pr,
+        });
+
+        // Build secret masker with runtime token, PAT, and resolved project secrets
+        let mut masker = SecretMasker::new();
+        masker.register_secret(&runtime_token);
+        if let Ok(pat) = std::env::var(&self.config.github.token_env) {
+            masker.register_secret(&pat);
+        }
+        let mut resolved_secrets = BTreeMap::new();
+        if !job.is_fork_pr {
+            for (k, v) in &job.project_secret_refs {
+                if let Some(env_name) = v.strip_prefix("env:")
+                    && let Ok(val) = std::env::var(env_name)
+                    && !val.is_empty()
+                {
+                    masker.register_secret(&val);
+                    resolved_secrets.insert(k.clone(), val);
+                }
+            }
+        }
+
+        // Prepare workspace (local snapshot or git worktree)
+        let prep_res = if let Some(local_src) = &job.local_workspace_source {
+            git.snapshot_local_dir(local_src, &host_workspace)
+        } else {
+            git.checkout_worktree(&job.repo, &job.checkout_sha, &host_workspace)
+        };
+        if let Err(e) = prep_res {
+            http.revoke_job_token(&jti);
+            let _ = git.cleanup_worktree(
+                if job.local_workspace_source.is_some() {
+                    None
+                } else {
+                    Some(job.repo.as_str())
+                },
+                &host_workspace,
+            );
+            return (
+                JobRunStatus::Failed,
+                BTreeMap::new(),
+                Some(format!("workspace preparation failed: {e}")),
+            );
+        }
+
+        let stub_url = http.stub_endpoint_for(job.backend);
+        let sandbox = match sandbox_svc
+            .create_sandbox(SandboxCreateParams {
+                run_id: job.run_id.clone(),
+                job_run_id: job.job_run_id.clone(),
+                backend: job.backend,
+                profile_or_image: job.profile_or_image.clone(),
+                host_workspace_dir: host_workspace.clone(),
+                host_scratch_dir: host_scratch.clone(),
+                host_runner_temp_dir: host_temp.clone(),
+                host_actions_dir: host_actions.clone(),
+                stub_base_url: stub_url.clone(),
+            })
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                http.revoke_job_token(&jti);
+                let _ = git.cleanup_worktree(None, &host_workspace);
+                return (
+                    JobRunStatus::Failed,
+                    BTreeMap::new(),
+                    Some(format!("sandbox creation failed: {e}")),
+                );
+            }
+        };
+
+        let _ = store.update_job_run_status(&job.job_run_id, JobRunStatus::Running, None, None);
+        if job.report_status {
+            publish_status_best_effort(
+                ctx,
+                StatusReportMsg {
+                    repo: job.repo.clone(),
+                    run_id: job.run_id.clone(),
+                    job_run_id: job.job_run_id.clone(),
+                    status_target_sha: job.head_sha.clone(),
+                    workflow_name: job.workflow_name.clone(),
+                    job_display_name: job.display_name.clone(),
+                    state: JobRunStatus::Running,
+                    description: format!(
+                        "Running on {} ({})",
+                        job.backend.as_str(),
+                        job.profile_or_image
+                    ),
+                },
+            );
+        }
+
+        let ir = match WorkflowIr::parse_yaml(&job.workflow_yaml) {
+            Ok(ir) => ir,
+            Err(e) => {
+                let _ = sandbox.destroy().await;
+                http.revoke_job_token(&jti);
+                return (
+                    JobRunStatus::Failed,
+                    BTreeMap::new(),
+                    Some(format!("workflow YAML parse error: {e}")),
+                );
+            }
+        };
+        let Some(job_spec) = ir.jobs.get(&job.logical_job_id) else {
+            let _ = sandbox.destroy().await;
+            http.revoke_job_token(&jti);
+            return (
+                JobRunStatus::Failed,
+                BTreeMap::new(),
+                Some(format!("logical job '{}' not found", job.logical_job_id)),
+            );
+        };
+
+        let log_file = match OpenOptions::new().create(true).append(true).open(&log_path) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = sandbox.destroy().await;
+                http.revoke_job_token(&jti);
+                return (
+                    JobRunStatus::Failed,
+                    BTreeMap::new(),
+                    Some(format!("failed to open log file: {e}")),
+                );
+            }
+        };
+
+        // Write synthesized GITHUB_EVENT_PATH
+        let host_event_path = host_scratch.join("event.json");
+        let _ = std::fs::write(&host_event_path, &job.event_payload_json);
+
+        let mut sink = JobLogSink {
+            run_id: &job.run_id,
+            job_run_id: &job.job_run_id,
+            pipeline: OutputPipeline::new(masker),
+            file: log_file,
+            http,
+            bytes_written: 0,
+            legacy_outputs: BTreeMap::new(),
+            legacy_states: BTreeMap::new(),
+        };
+
+        // Base environment & dynamic state across steps
+        let mut job_env = BTreeMap::new();
+        job_env.insert("CI".to_string(), "true".to_string());
+        job_env.insert("GITHUB_ACTIONS".to_string(), "true".to_string());
+        job_env.insert("GITHUB_REPOSITORY".to_string(), job.repo.clone());
+        job_env.insert(
+            "GITHUB_EVENT_NAME".to_string(),
+            job.event_name.as_str().to_string(),
+        );
+        job_env.insert("GITHUB_SHA".to_string(), job.checkout_sha.clone());
+        job_env.insert("GITHUB_REF".to_string(), job.ref_name.clone());
+        job_env.insert("GITHUB_RUN_ID".to_string(), job.run_id.clone());
+        job_env.insert(
+            "GITHUB_RUN_ATTEMPT".to_string(),
+            job.run_attempt.to_string(),
+        );
+        job_env.insert("GITHUB_JOB".to_string(), job.logical_job_id.clone());
+        job_env.insert(
+            "GITHUB_WORKSPACE".to_string(),
+            sandbox.sandbox_workspace_dir().to_string(),
+        );
+        job_env.insert(
+            "RUNNER_TEMP".to_string(),
+            sandbox.sandbox_runner_temp_dir().to_string(),
+        );
+        job_env.insert("RUNNER_OS".to_string(), "Linux".to_string());
+        job_env.insert(
+            "RUNNER_ARCH".to_string(),
+            std::env::consts::ARCH.to_string(),
+        );
+        job_env.insert(
+            "GITHUB_EVENT_PATH".to_string(),
+            format!("{}/event.json", sandbox.sandbox_scratch_dir()),
+        );
+        job_env.insert("ACTIONS_RUNTIME_TOKEN".to_string(), runtime_token.clone());
+        job_env.insert("ACTIONS_RESULTS_URL".to_string(), stub_url.clone());
+        job_env.insert("ACTIONS_CACHE_URL".to_string(), stub_url.clone());
+        job_env.insert("ACTIONS_CACHE_SERVICE_V2".to_string(), "true".to_string());
+
+        for (k, v) in &ir.env {
+            job_env.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &job_spec.env {
+            job_env.insert(k.clone(), v.clone());
+        }
+
+        let mut extra_paths: Vec<String> = Vec::new();
+        let mut steps_outputs: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        let mut action_states: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        let mut post_stack: Vec<DeferredPostStep> = Vec::new();
+        let mut job_failed = false;
+        let mut job_cancelled = false;
+        let mut failure_reason: Option<String> = None;
+
+        for (idx, step) in job_spec.steps.iter().enumerate() {
+            let step_seq = (idx + 1) as i64;
+            let step_name = step
+                .name
+                .clone()
+                .or_else(|| step.uses.clone())
+                .or_else(|| {
+                    step.run
+                        .as_deref()
+                        .and_then(|r| r.lines().next())
+                        .map(|l| l.chars().take(60).collect())
+                })
+                .unwrap_or_else(|| format!("Step {step_seq}"));
+
+            let expr_ctx = build_step_expr_ctx(
+                job,
+                &host_workspace,
+                &job_env,
+                &steps_outputs,
+                &resolved_secrets,
+                job_failed,
+                job_cancelled,
+            );
+
+            let should_run = eval_if_condition(step.if_expr.as_deref(), &expr_ctx).unwrap_or(false);
+            if !should_run {
+                let _ = store.upsert_step_run(&StepRunRecord {
+                    job_run_id: job.job_run_id.clone(),
+                    step_seq,
+                    phase: StepPhase::Main,
+                    step_id: step.id.clone(),
+                    step_name,
+                    status: JobRunStatus::Skipped,
+                    exit_code: None,
+                    log_byte_offset: sink.bytes_written,
+                    log_byte_len: 0,
+                    started_at_ms: Some(now_ms()),
+                    finished_at_ms: Some(now_ms()),
+                });
+                continue;
+            }
+
+            let step_start_offset = sink.bytes_written;
+            let step_started = now_ms();
+            let _ = store.upsert_step_run(&StepRunRecord {
+                job_run_id: job.job_run_id.clone(),
+                step_seq,
+                phase: StepPhase::Main,
+                step_id: step.id.clone(),
+                step_name: step_name.clone(),
+                status: JobRunStatus::Running,
+                exit_code: None,
+                log_byte_offset: step_start_offset,
+                log_byte_len: 0,
+                started_at_ms: Some(step_started),
+                finished_at_ms: None,
+            });
+
+            let action_instance_key = format!("main-{step_seq}");
+            let step_res = self
+                .run_single_step(
+                    job,
+                    &ir,
+                    job_spec,
+                    step,
+                    step_seq,
+                    &action_instance_key,
+                    sandbox.as_ref(),
+                    git,
+                    &host_workspace,
+                    &host_scratch,
+                    &summary_path,
+                    &expr_ctx,
+                    &mut job_env,
+                    &mut extra_paths,
+                    &mut action_states,
+                    &mut post_stack,
+                    &mut sink,
+                    cancel.clone(),
+                )
+                .await;
+
+            let (step_status, exit_code, step_outputs, err_msg) = step_res;
+            if let Some(sid) = &step.id {
+                steps_outputs.insert(
+                    sid.clone(),
+                    json!({
+                        "outcome": step_status.to_needs_result(),
+                        "conclusion": if step.continue_on_error && step_status == JobRunStatus::Failed { "success" } else { step_status.to_needs_result() },
+                        "outputs": map_to_json(&step_outputs),
+                    }),
+                );
+            }
+
+            let _ = store.upsert_step_run(&StepRunRecord {
+                job_run_id: job.job_run_id.clone(),
+                step_seq,
+                phase: StepPhase::Main,
+                step_id: step.id.clone(),
+                step_name: step_name.clone(),
+                status: step_status,
+                exit_code,
+                log_byte_offset: step_start_offset,
+                log_byte_len: (sink.bytes_written - step_start_offset).max(0),
+                started_at_ms: Some(step_started),
+                finished_at_ms: Some(now_ms()),
+            });
+
+            if step_status == JobRunStatus::Cancelled {
+                job_cancelled = true;
+                failure_reason = Some("Cancelled".to_string());
+                break;
+            }
+            if step_status == JobRunStatus::Failed && !step.continue_on_error {
+                job_failed = true;
+                failure_reason = err_msg.or_else(|| {
+                    Some(format!(
+                        "Failed at step '{}' (exit {})",
+                        step_name,
+                        exit_code.unwrap_or(-1)
+                    ))
+                });
+            }
+        }
+
+        // LIFO post-step execution stack (always evaluated even on failure/cancellation)
+        let mut post_seq = 0i64;
+        while let Some(post) = post_stack.pop() {
+            post_seq += 1;
+            let post_ctx = build_step_expr_ctx(
+                job,
+                &host_workspace,
+                &job_env,
+                &steps_outputs,
+                &resolved_secrets,
+                job_failed,
+                job_cancelled,
+            );
+            let post_cond = post.post_if.as_deref().unwrap_or("always()");
+            if !eval_if_condition(Some(post_cond), &post_ctx).unwrap_or(true) {
+                continue;
+            }
+            let mut env = job_env.clone();
+            for (k, v) in &post.inputs_env {
+                env.insert(k.clone(), v.clone());
+            }
+            if let Some(st) = action_states.get(&post.action_instance_key) {
+                for (sk, sv) in st {
+                    env.insert(format!("STATE_{sk}"), sv.clone());
+                }
+            }
+            let entry_path = format!("{}/{}", post.action_dir_sandbox, post.post_entry);
+            let spec = CommandSpec {
+                program: "node".to_string(),
+                args: vec![entry_path],
+                working_dir: PathBuf::from(sandbox.sandbox_workspace_dir()),
+                env,
+                timeout: Some(Duration::from_secs(300)),
+            };
+            let _ = sandbox
+                .exec(spec, &mut sink, CancellationToken::new())
+                .await;
+            let _ = store.upsert_step_run(&StepRunRecord {
+                job_run_id: job.job_run_id.clone(),
+                step_seq: post_seq,
+                phase: StepPhase::Post,
+                step_id: None,
+                step_name: format!("Post {}", post.step_name),
+                status: JobRunStatus::Succeeded,
+                exit_code: Some(0),
+                log_byte_offset: sink.bytes_written,
+                log_byte_len: 0,
+                started_at_ms: Some(now_ms()),
+                finished_at_ms: Some(now_ms()),
+            });
+        }
+
+        // Evaluate declared `jobs.<id>.outputs`
+        let final_ctx = build_step_expr_ctx(
+            job,
+            &host_workspace,
+            &job_env,
+            &steps_outputs,
+            &resolved_secrets,
+            job_failed,
+            job_cancelled,
+        );
+        let mut declared_outputs = BTreeMap::new();
+        for (ok, tmpl) in &job_spec.outputs {
+            if let Ok(val) = interpolate_template(tmpl, &final_ctx) {
+                declared_outputs.insert(ok.clone(), val);
+            }
+        }
+
+        // Unconditional teardown: destroy sandbox, clean worktree, revoke JWT token
+        let _ = sandbox.destroy().await;
+        let _ = git.cleanup_worktree(
+            if job.local_workspace_source.is_some() {
+                None
+            } else {
+                Some(job.repo.as_str())
+            },
+            &host_workspace,
+        );
+        http.revoke_job_token(&jti);
+
+        let final_status = if job_cancelled {
+            JobRunStatus::Cancelled
+        } else if job_failed {
+            JobRunStatus::Failed
+        } else {
+            JobRunStatus::Succeeded
+        };
+        (final_status, declared_outputs, failure_reason)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_single_step(
+        &self,
+        job: &JobDispatchMsg,
+        ir: &WorkflowIr,
+        job_spec: &actflow_workflow::JobSpec,
+        step: &StepSpec,
+        step_seq: i64,
+        action_instance_key: &str,
+        sandbox: &dyn JobSandbox,
+        git: &GitPoolService,
+        host_workspace: &Path,
+        host_scratch: &Path,
+        summary_path: &Path,
+        expr_ctx: &ExprContext,
+        job_env: &mut BTreeMap<String, String>,
+        extra_paths: &mut Vec<String>,
+        action_states: &mut BTreeMap<String, BTreeMap<String, String>>,
+        post_stack: &mut Vec<DeferredPostStep>,
+        sink: &mut JobLogSink<'_>,
+        cancel: CancellationToken,
+    ) -> (
+        JobRunStatus,
+        Option<i32>,
+        BTreeMap<String, String>,
+        Option<String>,
+    ) {
+        // Prepare per-step 5 protocol files
+        let step_tag = format!("step-{step_seq}");
+        let host_out = host_scratch.join(format!("{step_tag}.output"));
+        let host_env = host_scratch.join(format!("{step_tag}.env"));
+        let host_path_file = host_scratch.join(format!("{step_tag}.path"));
+        let host_state = host_scratch.join(format!("{step_tag}.state"));
+        let host_summary = host_scratch.join(format!("{step_tag}.summary"));
+        for f in [
+            &host_out,
+            &host_env,
+            &host_path_file,
+            &host_state,
+            &host_summary,
+        ] {
+            let _ = std::fs::write(f, b"");
+        }
+
+        let mut env = job_env.clone();
+        for (k, v) in &step.env {
+            let val = interpolate_template(v, expr_ctx).unwrap_or_else(|_| v.clone());
+            env.insert(k.clone(), val);
+        }
+        if !extra_paths.is_empty() {
+            let mut joined = extra_paths.clone();
+            if let Some(cur) = env.get("PATH") {
+                joined.push(cur.clone());
+            }
+            env.insert("PATH".to_string(), joined.join(":"));
+        }
+        env.insert(
+            "GITHUB_OUTPUT".to_string(),
+            format!("{}/{step_tag}.output", sandbox.sandbox_scratch_dir()),
+        );
+        env.insert(
+            "GITHUB_ENV".to_string(),
+            format!("{}/{step_tag}.env", sandbox.sandbox_scratch_dir()),
+        );
+        env.insert(
+            "GITHUB_PATH".to_string(),
+            format!("{}/{step_tag}.path", sandbox.sandbox_scratch_dir()),
+        );
+        env.insert(
+            "GITHUB_STATE".to_string(),
+            format!("{}/{step_tag}.state", sandbox.sandbox_scratch_dir()),
+        );
+        env.insert(
+            "GITHUB_STEP_SUMMARY".to_string(),
+            format!("{}/{step_tag}.summary", sandbox.sandbox_scratch_dir()),
+        );
+
+        let mut outputs = BTreeMap::new();
+        sink.legacy_outputs.clear();
+        sink.legacy_states.clear();
+
+        // Dispatch step driver
+        let (status, code, err_msg) = if let Some(uses) = &step.uses {
+            // 1. NativeShim::Checkout
+            if self.config.shims.native_checkout && uses.starts_with("actions/checkout@") {
+                let target_repo = step
+                    .with
+                    .get("repository")
+                    .map(value_to_string)
+                    .unwrap_or_default();
+                if job.local_workspace_source.is_some() && target_repo.is_empty() {
+                    sink.on_line("::group::actions/checkout (NativeShim::Checkout --local)");
+                    sink.on_line("Preserving isolated local working-tree snapshot without overwriting uncommitted edits.");
+                    sink.on_line("::endgroup::");
+                    (JobRunStatus::Succeeded, Some(0), None)
+                } else {
+                    sink.on_line("::group::actions/checkout (NativeShim::Checkout)");
+                    sink.on_line(&format!(
+                        "Workspace already checked out at {} via local bare pool.",
+                        job.checkout_sha
+                    ));
+                    sink.on_line("::endgroup::");
+                    (JobRunStatus::Succeeded, Some(0), None)
+                }
+            } else {
+                // 2. Local or Remote Action (Composite or Node)
+                self.run_uses_action(
+                    uses,
+                    step,
+                    action_instance_key,
+                    sandbox,
+                    git,
+                    host_workspace,
+                    expr_ctx,
+                    &mut env,
+                    post_stack,
+                    sink,
+                    cancel,
+                )
+                .await
+            }
+        } else if let Some(run_script) = &step.run {
+            let rendered =
+                interpolate_template(run_script, expr_ctx).unwrap_or_else(|_| run_script.clone());
+            let shell = step
+                .shell
+                .as_deref()
+                .or(job_spec.defaults.run.shell.as_deref())
+                .or(ir.defaults.run.shell.as_deref())
+                .unwrap_or("bash");
+            let script_name = format!("{step_tag}.sh");
+            let host_script = host_scratch.join(&script_name);
+            let sandbox_script = format!("{}/{script_name}", sandbox.sandbox_scratch_dir());
+            if let Err(e) = std::fs::write(&host_script, rendered.as_bytes()) {
+                (
+                    JobRunStatus::Failed,
+                    Some(-1),
+                    Some(format!("failed to write step script: {e}")),
+                )
+            } else {
+                let (program, args) = match shell {
+                    "sh" => ("sh".to_string(), vec!["-e".to_string(), sandbox_script]),
+                    "python" | "python3" => (shell.to_string(), vec![sandbox_script]),
+                    _ => (
+                        "bash".to_string(),
+                        vec![
+                            "--noprofile".to_string(),
+                            "--norc".to_string(),
+                            "-eo".to_string(),
+                            "pipefail".to_string(),
+                            sandbox_script,
+                        ],
+                    ),
+                };
+                let workdir = match step
+                    .working_directory
+                    .as_deref()
+                    .or(job_spec.defaults.run.working_directory.as_deref())
+                    .or(ir.defaults.run.working_directory.as_deref())
+                {
+                    Some(rel) => PathBuf::from(sandbox.sandbox_workspace_dir()).join(rel),
+                    None => PathBuf::from(sandbox.sandbox_workspace_dir()),
+                };
+                let timeout = step
+                    .timeout_minutes
+                    .or(job_spec.timeout_minutes)
+                    .map(|m| Duration::from_secs(m * 60));
+                let spec = CommandSpec {
+                    program,
+                    args,
+                    working_dir: workdir,
+                    env,
+                    timeout,
+                };
+                match sandbox.exec(spec, sink, cancel).await {
+                    Ok(exit) if exit.cancelled => (JobRunStatus::Cancelled, Some(exit.code), None),
+                    Ok(exit) if exit.timed_out => (
+                        JobRunStatus::Failed,
+                        Some(exit.code),
+                        Some("Step timed out".to_string()),
+                    ),
+                    Ok(exit) if exit.code == 0 => (JobRunStatus::Succeeded, Some(0), None),
+                    Ok(exit) => (
+                        JobRunStatus::Failed,
+                        Some(exit.code),
+                        Some(format!("Process completed with exit code {}", exit.code)),
+                    ),
+                    Err(e) => (
+                        JobRunStatus::Failed,
+                        Some(-1),
+                        Some(format!("sandbox exec error: {e}")),
+                    ),
+                }
+            }
+        } else {
+            (JobRunStatus::Succeeded, Some(0), None)
+        };
+
+        // Parse 5 step protocol files back into Job state
+        if let Ok(raw) = std::fs::read_to_string(&host_out)
+            && let Ok(parsed) = parse_key_value_file(&raw, false)
+        {
+            outputs.extend(parsed);
+        }
+        outputs.extend(std::mem::take(&mut sink.legacy_outputs));
+
+        if let Ok(raw) = std::fs::read_to_string(&host_env) {
+            match parse_key_value_file(&raw, true) {
+                Ok(parsed) => {
+                    for (k, v) in parsed {
+                        job_env.insert(k, v);
+                    }
+                }
+                Err(e) => {
+                    sink.on_line(&format!("::error::Rejected $GITHUB_ENV update: {e}"));
+                }
+            }
+        }
+
+        if let Ok(raw) = std::fs::read_to_string(&host_path_file) {
+            let mut new_paths: Vec<String> = raw
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            new_paths.reverse();
+            for p in new_paths {
+                extra_paths.insert(0, p);
+            }
+        }
+
+        if let Ok(raw) = std::fs::read_to_string(&host_state)
+            && let Ok(parsed) = parse_key_value_file(&raw, false)
+            && !parsed.is_empty()
+        {
+            action_states
+                .entry(action_instance_key.to_string())
+                .or_default()
+                .extend(parsed);
+        }
+        if !sink.legacy_states.is_empty() {
+            action_states
+                .entry(action_instance_key.to_string())
+                .or_default()
+                .extend(std::mem::take(&mut sink.legacy_states));
+        }
+
+        if let Ok(raw) = std::fs::read_to_string(&host_summary)
+            && !raw.trim().is_empty()
+            && let Ok(mut sf) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(summary_path)
+        {
+            let _ = sf.write_all(raw.as_bytes());
+            let _ = sf.write_all(b"\n");
+        }
+
+        (status, code, outputs, err_msg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_uses_action(
+        &self,
+        uses: &str,
+        step: &StepSpec,
+        action_instance_key: &str,
+        sandbox: &dyn JobSandbox,
+        git: &GitPoolService,
+        host_workspace: &Path,
+        expr_ctx: &ExprContext,
+        env: &mut BTreeMap<String, String>,
+        post_stack: &mut Vec<DeferredPostStep>,
+        sink: &mut JobLogSink<'_>,
+        cancel: CancellationToken,
+    ) -> (JobRunStatus, Option<i32>, Option<String>) {
+        // Resolve action directory (local `./...` or remote `owner/repo[/sub]@ref`)
+        let (host_action_dir, sandbox_action_dir) = if let Some(rel) = uses.strip_prefix("./") {
+            (
+                host_workspace.join(rel),
+                format!("{}/{rel}", sandbox.sandbox_workspace_dir()),
+            )
+        } else if let Some((coord, git_ref)) = uses.split_once('@') {
+            let parts: Vec<&str> = coord.split('/').collect();
+            if parts.len() < 2 {
+                return (
+                    JobRunStatus::Failed,
+                    Some(-1),
+                    Some(format!("invalid uses coordinate '{uses}'")),
+                );
+            }
+            let owner_repo = format!("{}/{}", parts[0], parts[1]);
+            let sub = if parts.len() > 2 {
+                Some(parts[2..].join("/"))
+            } else {
+                None
+            };
+            match git.resolve_remote_action(&owner_repo, git_ref) {
+                Ok((sha, root_dir)) => {
+                    let host_dir = match &sub {
+                        Some(s) => root_dir.join(s),
+                        None => root_dir,
+                    };
+                    let sbx_dir = match &sub {
+                        Some(s) => {
+                            format!("{}/{owner_repo}/{sha}/{s}", sandbox.sandbox_actions_dir())
+                        }
+                        None => format!("{}/{owner_repo}/{sha}", sandbox.sandbox_actions_dir()),
+                    };
+                    (host_dir, sbx_dir)
+                }
+                Err(e) => {
+                    return (
+                        JobRunStatus::Failed,
+                        Some(-1),
+                        Some(format!("failed to resolve action '{uses}': {e}")),
+                    );
+                }
+            }
+        } else {
+            return (
+                JobRunStatus::Failed,
+                Some(-1),
+                Some(format!("unsupported uses syntax '{uses}'")),
+            );
+        };
+
+        let manifest_path = if host_action_dir.join("action.yml").is_file() {
+            host_action_dir.join("action.yml")
+        } else {
+            host_action_dir.join("action.yaml")
+        };
+        let manifest_raw = match std::fs::read_to_string(&manifest_path) {
+            Ok(s) => s,
+            Err(e) => {
+                return (
+                    JobRunStatus::Failed,
+                    Some(-1),
+                    Some(format!("failed to read {}: {e}", manifest_path.display())),
+                );
+            }
+        };
+        let manifest: ActionManifest = match ActionManifest::parse_yaml(&manifest_raw) {
+            Ok(m) => m,
+            Err(e) => {
+                return (
+                    JobRunStatus::Failed,
+                    Some(-1),
+                    Some(format!("failed to parse action manifest: {e}")),
+                );
+            }
+        };
+
+        // Merge defaults + step.with into INPUT_<NAME>
+        let mut inputs_env = BTreeMap::new();
+        for (k, spec) in &manifest.inputs {
+            if let Some(def) = &spec.default {
+                let env_key = format!("INPUT_{}", k.replace(' ', "_").to_ascii_uppercase());
+                inputs_env.insert(env_key, def.clone());
+            }
+        }
+        for (k, v) in &step.with {
+            let rendered = interpolate_template(&value_to_string(v), expr_ctx)
+                .unwrap_or_else(|_| value_to_string(v));
+            let env_key = format!("INPUT_{}", k.replace(' ', "_").to_ascii_uppercase());
+            inputs_env.insert(env_key, rendered);
+        }
+        for (k, v) in &inputs_env {
+            env.insert(k.clone(), v.clone());
+        }
+        env.insert("GITHUB_ACTION_PATH".to_string(), sandbox_action_dir.clone());
+
+        match manifest.runs.using.as_str() {
+            "node16" | "node20" | "node24" => {
+                if let Some(pre) = &manifest.runs.pre {
+                    let pre_ok = eval_if_condition(manifest.runs.pre_if.as_deref(), expr_ctx)
+                        .unwrap_or(true);
+                    if pre_ok {
+                        let spec = CommandSpec {
+                            program: "node".to_string(),
+                            args: vec![format!("{sandbox_action_dir}/{pre}")],
+                            working_dir: PathBuf::from(sandbox.sandbox_workspace_dir()),
+                            env: env.clone(),
+                            timeout: Some(Duration::from_secs(600)),
+                        };
+                        if let Ok(exit) = sandbox.exec(spec, sink, cancel.clone()).await
+                            && exit.code != 0
+                        {
+                            return (
+                                JobRunStatus::Failed,
+                                Some(exit.code),
+                                Some(format!("Action pre step failed (exit {})", exit.code)),
+                            );
+                        }
+                    }
+                }
+                if let Some(post) = &manifest.runs.post {
+                    post_stack.push(DeferredPostStep {
+                        action_dir_sandbox: sandbox_action_dir.clone(),
+                        post_entry: post.clone(),
+                        post_if: manifest.runs.post_if.clone(),
+                        inputs_env,
+                        action_instance_key: action_instance_key.to_string(),
+                        step_name: uses.to_string(),
+                    });
+                }
+                let Some(main_js) = &manifest.runs.main else {
+                    return (JobRunStatus::Succeeded, Some(0), None);
+                };
+                let spec = CommandSpec {
+                    program: "node".to_string(),
+                    args: vec![format!("{sandbox_action_dir}/{main_js}")],
+                    working_dir: PathBuf::from(sandbox.sandbox_workspace_dir()),
+                    env: env.clone(),
+                    timeout: Some(Duration::from_secs(1800)),
+                };
+                match sandbox.exec(spec, sink, cancel).await {
+                    Ok(exit) if exit.cancelled => (JobRunStatus::Cancelled, Some(exit.code), None),
+                    Ok(exit) if exit.code == 0 => (JobRunStatus::Succeeded, Some(0), None),
+                    Ok(exit) => (
+                        JobRunStatus::Failed,
+                        Some(exit.code),
+                        Some(format!("Node action '{uses}' exited with {}", exit.code)),
+                    ),
+                    Err(e) => (
+                        JobRunStatus::Failed,
+                        Some(-1),
+                        Some(format!("Node action exec error: {e}")),
+                    ),
+                }
+            }
+            "composite" => {
+                // Execute composite sub-steps sequentially with GITHUB_ACTION_PATH set
+                for sub in &manifest.runs.steps {
+                    let Some(cmd_str) = &sub.run else {
+                        continue;
+                    };
+                    let mut sub_ctx = expr_ctx.clone();
+                    sub_ctx.set_scope(
+                        "github",
+                        json!({
+                            "action_path": sandbox_action_dir,
+                            "workspace": sandbox.sandbox_workspace_dir(),
+                        }),
+                    );
+                    let rendered =
+                        interpolate_template(cmd_str, &sub_ctx).unwrap_or_else(|_| cmd_str.clone());
+                    let spec = CommandSpec {
+                        program: "bash".to_string(),
+                        args: vec![
+                            "--noprofile".to_string(),
+                            "--norc".to_string(),
+                            "-eo".to_string(),
+                            "pipefail".to_string(),
+                            "-c".to_string(),
+                            rendered,
+                        ],
+                        working_dir: PathBuf::from(sandbox.sandbox_workspace_dir()),
+                        env: env.clone(),
+                        timeout: Some(Duration::from_secs(600)),
+                    };
+                    match sandbox.exec(spec, sink, cancel.clone()).await {
+                        Ok(exit) if exit.code == 0 => {}
+                        Ok(exit) => {
+                            return (
+                                JobRunStatus::Failed,
+                                Some(exit.code),
+                                Some(format!("Composite action '{uses}' sub-step failed")),
+                            );
+                        }
+                        Err(e) => {
+                            return (
+                                JobRunStatus::Failed,
+                                Some(-1),
+                                Some(format!("Composite action error: {e}")),
+                            );
+                        }
+                    }
+                }
+                (JobRunStatus::Succeeded, Some(0), None)
+            }
+            other => (
+                JobRunStatus::Failed,
+                Some(-1),
+                Some(format!("unsupported action runtime '{other}'")),
+            ),
+        }
+    }
+}
+
+fn build_step_expr_ctx(
+    job: &JobDispatchMsg,
+    host_workspace: &Path,
+    job_env: &BTreeMap<String, String>,
+    steps_outputs: &BTreeMap<String, serde_json::Value>,
+    secrets: &BTreeMap<String, String>,
+    job_failed: bool,
+    job_cancelled: bool,
+) -> ExprContext {
+    let mut ctx = ExprContext {
+        job_failed,
+        job_cancelled,
+        workspace_root: Some(host_workspace.to_path_buf()),
+        ..Default::default()
+    };
+    ctx.set_scope(
+        "github",
+        json!({
+            "repository": job.repo,
+            "event_name": job.event_name.as_str(),
+            "ref": job.ref_name,
+            "sha": job.checkout_sha,
+            "run_id": job.run_id,
+            "run_attempt": job.run_attempt,
+            "workspace": host_workspace.to_string_lossy(),
+        }),
+    );
+    ctx.set_scope("env", map_to_json(job_env));
+    ctx.set_scope("vars", map_to_json(&job.project_vars));
+    ctx.set_scope("secrets", map_to_json(secrets));
+    ctx.set_scope(
+        "matrix",
+        serde_json::Value::Object(
+            job.matrix_values
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ),
+    );
+    ctx.set_scope(
+        "needs",
+        serde_json::Value::Object(
+            job.needs_context
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ),
+    );
+    ctx.set_scope(
+        "steps",
+        serde_json::Value::Object(
+            steps_outputs
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ),
+    );
+    ctx.set_scope(
+        "runner",
+        json!({
+            "os": "Linux",
+            "arch": std::env::consts::ARCH,
+        }),
+    );
+    ctx
+}

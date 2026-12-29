@@ -1,0 +1,450 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Configuration loading and validation errors.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("failed to read config file {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse TOML config: {0}")]
+    Toml(#[from] toml::de::Error),
+    #[error("invalid configuration: {0}")]
+    Validation(String),
+}
+
+/// Top-level `takeover.toml` configuration.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TakeoverConfig {
+    pub global: GlobalConfig,
+    pub github: GithubConfig,
+    pub shims: ShimsConfig,
+    pub runner: RunnerConfig,
+    pub projects: Vec<ProjectConfig>,
+}
+
+/// Global runtime, port, storage, and recovery configuration.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GlobalConfig {
+    pub data_dir: String,
+    pub max_concurrent_jobs: usize,
+    pub poll_interval_secs: u64,
+    pub stub_bind: String,
+    pub ui_bind: String,
+    pub public_base_url: Option<String>,
+    pub admin_token_env: String,
+    pub ui_readonly: bool,
+    pub ui_public_readonly: bool,
+    pub cache_max_bytes: u64,
+    pub action_ref_ttl_secs: u64,
+    pub recovery_policy: RecoveryPolicy,
+}
+
+impl Default for GlobalConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: "$HOME/.local/share/actflow".to_string(),
+            max_concurrent_jobs: 4,
+            poll_interval_secs: 20,
+            stub_bind: "127.0.0.1:0".to_string(),
+            ui_bind: "127.0.0.1:9420".to_string(),
+            public_base_url: Some("http://127.0.0.1:9420".to_string()),
+            admin_token_env: "ACTFLOW_ADMIN_TOKEN".to_string(),
+            ui_readonly: false,
+            ui_public_readonly: true,
+            cache_max_bytes: 20 * 1024 * 1024 * 1024,
+            action_ref_ttl_secs: 3600,
+            recovery_policy: RecoveryPolicy::MarkFailed,
+        }
+    }
+}
+
+/// Recovery strategy for dangling Preparing/Running tasks found after a crash.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryPolicy {
+    #[default]
+    MarkFailed,
+    Requeue,
+}
+
+/// GitHub REST API integration configuration.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GithubConfig {
+    pub api_base: String,
+    pub token_env: String,
+    pub status_context_prefix: String,
+}
+
+impl Default for GithubConfig {
+    fn default() -> Self {
+        Self {
+            api_base: "https://api.github.com".to_string(),
+            token_env: "ACTFLOW_GITHUB_TOKEN".to_string(),
+            status_context_prefix: "actflow".to_string(),
+        }
+    }
+}
+
+/// Native action shim toggles.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShimsConfig {
+    pub native_checkout: bool,
+}
+
+impl Default for ShimsConfig {
+    fn default() -> Self {
+        Self {
+            native_checkout: true,
+        }
+    }
+}
+
+/// Runner label routing and host execution profiles.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunnerConfig {
+    pub labels: BTreeMap<String, LabelRoute>,
+    pub host_profiles: BTreeMap<String, HostProfile>,
+}
+
+impl Default for RunnerConfig {
+    fn default() -> Self {
+        let mut labels = BTreeMap::new();
+        labels.insert(
+            "ubuntu-latest".to_string(),
+            LabelRoute::Host {
+                profile: "default".to_string(),
+            },
+        );
+        labels.insert(
+            "windows-latest".to_string(),
+            LabelRoute::Skip {
+                skipped_as_success: true,
+            },
+        );
+        labels.insert(
+            "macos-latest".to_string(),
+            LabelRoute::Skip {
+                skipped_as_success: true,
+            },
+        );
+        let mut host_profiles = BTreeMap::new();
+        host_profiles.insert("default".to_string(), HostProfile::default());
+        Self {
+            labels,
+            host_profiles,
+        }
+    }
+}
+
+/// Transparent mapping from `runs-on` label to a local execution backend.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "backend", rename_all = "snake_case")]
+pub enum LabelRoute {
+    Host {
+        #[serde(default = "default_profile_name")]
+        profile: String,
+    },
+    Docker {
+        #[serde(default)]
+        image: String,
+    },
+    Skip {
+        #[serde(default = "default_true")]
+        skipped_as_success: bool,
+    },
+}
+
+fn default_profile_name() -> String {
+    "default".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Host process-group sandbox execution profile.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostProfile {
+    pub shell: String,
+    pub extra_path: Vec<String>,
+    pub inherit_host_env: bool,
+    pub allow_env_keys: Vec<String>,
+}
+
+impl Default for HostProfile {
+    fn default() -> Self {
+        Self {
+            shell: "bash".to_string(),
+            extra_path: vec![
+                "$HOME/.cargo/bin".to_string(),
+                "/usr/local/go/bin".to_string(),
+            ],
+            inherit_host_env: false,
+            allow_env_keys: vec![
+                "HOME".to_string(),
+                "USER".to_string(),
+                "LANG".to_string(),
+                "LC_ALL".to_string(),
+                "RUSTUP_HOME".to_string(),
+                "CARGO_HOME".to_string(),
+                "GOPATH".to_string(),
+            ],
+        }
+    }
+}
+
+/// Security policy for external fork pull requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForkPrPolicy {
+    #[default]
+    Skip,
+    RequireManual,
+    AllowNoSecrets,
+}
+
+impl ForkPrPolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+            Self::RequireManual => "require_manual",
+            Self::AllowNoSecrets => "allow_no_secrets",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "skip" => Some(Self::Skip),
+            "require_manual" => Some(Self::RequireManual),
+            "allow_no_secrets" => Some(Self::AllowNoSecrets),
+            _ => None,
+        }
+    }
+}
+
+/// Bootstrap project specification from `takeover.toml`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectConfig {
+    pub repo: String,
+    pub enabled: bool,
+    pub branches: Vec<String>,
+    pub tags: Vec<String>,
+    pub poll_prs: bool,
+    pub fork_pr_policy: ForkPrPolicy,
+    pub workflows: Vec<String>,
+    pub cancel_in_progress: bool,
+    pub secrets: BTreeMap<String, String>,
+    pub vars: BTreeMap<String, String>,
+}
+
+impl Default for ProjectConfig {
+    fn default() -> Self {
+        Self {
+            repo: String::new(),
+            enabled: true,
+            branches: vec!["main".to_string(), "master".to_string()],
+            tags: Vec::new(),
+            poll_prs: true,
+            fork_pr_policy: ForkPrPolicy::Skip,
+            workflows: Vec::new(),
+            cancel_in_progress: true,
+            secrets: BTreeMap::new(),
+            vars: BTreeMap::new(),
+        }
+    }
+}
+
+impl TakeoverConfig {
+    /// Load and validate a `takeover.toml` file from disk.
+    pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
+        let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let cfg: Self = toml::from_str(&raw)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Resolve expanded `data_dir` path (`~` and `$HOME`).
+    pub fn resolved_data_dir(&self) -> PathBuf {
+        expand_env_path(&self.global.data_dir)
+    }
+
+    /// Validate configuration invariants before starting any component.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.global.max_concurrent_jobs == 0 {
+            return Err(ConfigError::Validation(
+                "global.max_concurrent_jobs must be >= 1".to_string(),
+            ));
+        }
+        if self.global.poll_interval_secs == 0 {
+            return Err(ConfigError::Validation(
+                "global.poll_interval_secs must be >= 1".to_string(),
+            ));
+        }
+        if self
+            .global
+            .stub_bind
+            .parse::<std::net::SocketAddr>()
+            .is_err()
+        {
+            return Err(ConfigError::Validation(format!(
+                "invalid global.stub_bind socket addr: {}",
+                self.global.stub_bind
+            )));
+        }
+        if self.global.ui_bind.parse::<std::net::SocketAddr>().is_err() {
+            return Err(ConfigError::Validation(format!(
+                "invalid global.ui_bind socket addr: {}",
+                self.global.ui_bind
+            )));
+        }
+        for (label, route) in &self.runner.labels {
+            match route {
+                LabelRoute::Host { profile } => {
+                    if !self.runner.host_profiles.contains_key(profile) {
+                        return Err(ConfigError::Validation(format!(
+                            "runner label '{label}' references unknown host profile '{profile}'"
+                        )));
+                    }
+                }
+                LabelRoute::Docker { image } => {
+                    if image.trim().is_empty() {
+                        return Err(ConfigError::Validation(format!(
+                            "runner label '{label}' docker route requires a non-empty image"
+                        )));
+                    }
+                }
+                LabelRoute::Skip { .. } => {}
+            }
+        }
+        for proj in &self.projects {
+            validate_repo_slug(&proj.repo)?;
+            validate_secret_refs(&proj.secrets)?;
+        }
+        Ok(())
+    }
+
+    /// Whether any configured label route targets Docker.
+    pub fn has_docker_backend(&self) -> bool {
+        self.runner
+            .labels
+            .values()
+            .any(|r| matches!(r, LabelRoute::Docker { .. }))
+    }
+}
+
+/// Validate `owner/repo` format.
+pub fn validate_repo_slug(repo: &str) -> Result<(), ConfigError> {
+    let parts: Vec<&str> = repo.split('/').collect();
+    let valid_part = |p: &str| {
+        !p.is_empty()
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if parts.len() != 2 || !valid_part(parts[0]) || !valid_part(parts[1]) {
+        return Err(ConfigError::Validation(format!(
+            "invalid repository coordinate '{repo}', expected 'owner/repo'"
+        )));
+    }
+    Ok(())
+}
+
+/// Enforce that every project secret uses `env:HOST_ENV_NAME` reference syntax (zero plaintext).
+pub fn validate_secret_refs(secrets: &BTreeMap<String, String>) -> Result<(), ConfigError> {
+    for (k, v) in secrets {
+        if !is_valid_env_ident(k) {
+            return Err(ConfigError::Validation(format!(
+                "invalid secret key identifier '{k}'"
+            )));
+        }
+        let Some(env_name) = v.strip_prefix("env:") else {
+            return Err(ConfigError::Validation(format!(
+                "secret '{k}' must use 'env:HOST_ENV_NAME' reference syntax; plaintext secrets are forbidden"
+            )));
+        };
+        if !is_valid_env_ident(env_name) {
+            return Err(ConfigError::Validation(format!(
+                "secret '{k}' references invalid environment variable name '{env_name}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate POSIX-style environment variable identifier.
+pub fn is_valid_env_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Expand leading `~` and `$HOME` in configured filesystem paths.
+pub fn expand_env_path(raw: &str) -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+        format!("{home}/{rest}")
+    } else if raw == "~" {
+        home
+    } else {
+        raw.replace("$HOME", &home)
+    };
+    PathBuf::from(expanded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_config_parses_and_validates() {
+        let toml_str = r#"
+[global]
+data_dir = "$HOME/.local/share/actflow"
+max_concurrent_jobs = 2
+poll_interval_secs = 15
+stub_bind = "127.0.0.1:0"
+ui_bind = "127.0.0.1:9420"
+
+[runner.labels]
+"ubuntu-latest" = { backend = "host", profile = "default" }
+"macos-latest" = { backend = "skip", skipped_as_success = true }
+
+[[projects]]
+repo = "example-org/example-repo"
+branches = ["main"]
+
+[projects.secrets]
+CARGO_TOKEN = "env:LOCAL_CARGO_TOKEN"
+"#;
+        let cfg: TakeoverConfig = toml::from_str(toml_str).expect("parse toml");
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.projects.len(), 1);
+    }
+
+    #[test]
+    fn rejects_plaintext_secret_in_config() {
+        let mut secrets = BTreeMap::new();
+        secrets.insert("TOKEN".to_string(), "ghp_plaintext_12345".to_string());
+        let err = validate_secret_refs(&secrets).unwrap_err();
+        assert!(err.to_string().contains("env:HOST_ENV_NAME"));
+    }
+}
