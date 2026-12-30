@@ -1392,4 +1392,137 @@ jobs:
         mock_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn github_path_preserves_base_path_and_github_env_filters_per_entry_e2e() {
+        let tmp =
+            std::env::temp_dir().join(format!("actflow-path-env-e2e-{}", uuid::Uuid::new_v4()));
+        let repo_dir = tmp.join("repo");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(repo_dir.join(".github/workflows")).unwrap();
+        std::fs::write(
+            repo_dir.join(".github/workflows/ci.yml"),
+            r#"
+name: Path and Env Test
+on: push
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup custom tool and env
+        run: |
+          mkdir -p "$PWD/custom-bin"
+          printf '#!/usr/bin/env bash\necho "CUSTOM_TOOL_OK"\n' > "$PWD/custom-bin/mytool"
+          chmod +x "$PWD/custom-bin/mytool"
+          echo "$PWD/custom-bin" >> "$GITHUB_PATH"
+          echo "SAFE_BEFORE=yes" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/evil/lib" >> "$GITHUB_ENV"
+          echo "SAFE_AFTER=yes" >> "$GITHUB_ENV"
+      - name: Run tool with base PATH intact
+        run: |
+          mytool
+          echo "SAFE_BEFORE=$SAFE_BEFORE"
+          echo "SAFE_AFTER=$SAFE_AFTER"
+          echo "LD_VAL=${LD_LIBRARY_PATH:-unset}"
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = TakeoverConfig::default();
+        cfg.global.data_dir = data_dir.to_string_lossy().to_string();
+        cfg.global.stub_bind = "127.0.0.1:0".to_string();
+        let cfg = Arc::new(cfg);
+
+        let host = HostHandles::new("path-e2e-token".to_string(), false);
+        let mut log_rx = host.log_hub.subscribe();
+        let mode = AssemblyMode::RunLocal;
+        let mut builder = ApplicationBuilder::new("actflow-path-env-e2e");
+        register_all(&mut builder, cfg, host.clone(), mode).unwrap();
+        let handle = builder
+            .selection(build_selection(mode))
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        host.attach_handle(handle.clone());
+
+        let req = ExecuteOnceRequest {
+            repo: "local/path-env".to_string(),
+            trigger_source: TriggerSource::Local,
+            event_name: EventName::Push,
+            ref_name: "refs/heads/main".to_string(),
+            head_sha: "0000000000000000000000000000000000000000".to_string(),
+            checkout_sha: "0000000000000000000000000000000000000000".to_string(),
+            workflow_file: Some("ci.yml".to_string()),
+            job_filter: None,
+            matrix_filter: Default::default(),
+            backend_override: Some(actflow_proto::BackendKind::Host),
+            report_status: false,
+            local_repo_dir: Some(repo_dir),
+            event_payload_json: "{}".to_string(),
+            default_branch: "refs/heads/main".to_string(),
+        };
+
+        let ack = handle
+            .event_hub()
+            .external()
+            .request_wait::<_, ExecuteOnceAck>(
+                topic::RUN_EXECUTE_ONCE,
+                Destination::Component(ComponentRef::module(component_id::COORDINATOR)),
+                req,
+                MessageOptions {
+                    lane_key: Some("manual:local/path-env:test".to_string()),
+                    ..Default::default()
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap()
+            .wait(Duration::from_secs(10))
+            .await
+            .unwrap();
+
+        let mut rx = ack.outcome_rx.clone();
+        let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(res) = rx.borrow().clone() {
+                    break res;
+                }
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("workflow should finish");
+        assert_eq!(outcome.exit_code, 0, "summary: {}", outcome.summary);
+
+        let mut lines = Vec::new();
+        while let Ok(ev) = log_rx.try_recv() {
+            lines.push(ev.line);
+        }
+        assert!(
+            lines.iter().any(|l| l.contains("CUSTOM_TOOL_OK")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("SAFE_BEFORE=yes")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("SAFE_AFTER=yes")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("LD_VAL=unset")),
+            "{lines:?}"
+        );
+
+        host.clear_handle();
+        let receipt = handle
+            .shutdown_checked(ShutdownOptions::graceful())
+            .await
+            .unwrap();
+        assert_eq!(receipt, ShutdownReceipt::GracefullyStopped);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

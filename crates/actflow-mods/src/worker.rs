@@ -12,7 +12,8 @@ use actflow_proto::{
 };
 use actflow_workflow::{
     ActionManifest, ExprContext, LogAnnotation, OutputPipeline, SecretMasker, StepSpec, WorkflowIr,
-    eval_if_condition, interpolate_template, map_to_json, parse_key_value_file, value_to_string,
+    eval_if_condition, interpolate_template, map_to_json, parse_github_env_filtered,
+    parse_key_value_file, value_to_string,
 };
 use dashmap::DashMap;
 use modorch::prelude::*;
@@ -755,6 +756,7 @@ impl WorkerConcurrentHandler {
                 continue;
             }
             let mut env = job_env.clone();
+            apply_extra_paths(&mut env, &extra_paths, sandbox.base_path(), job.backend);
             for (k, v) in &post.inputs_env {
                 env.insert(k.clone(), v.clone());
             }
@@ -878,18 +880,7 @@ impl WorkerConcurrentHandler {
             let val = interpolate_template(v, expr_ctx).unwrap_or_else(|_| v.clone());
             env.insert(k.clone(), val);
         }
-        if !extra_paths.is_empty() {
-            let path_sep = if cfg!(windows) && job.backend == BackendKind::Host {
-                ";"
-            } else {
-                ":"
-            };
-            let mut joined = extra_paths.clone();
-            if let Some(cur) = env.get("PATH") {
-                joined.push(cur.clone());
-            }
-            env.insert("PATH".to_string(), joined.join(path_sep));
-        }
+        apply_extra_paths(&mut env, extra_paths, sandbox.base_path(), job.backend);
         env.insert(
             "GITHUB_OUTPUT".to_string(),
             format!("{}/{step_tag}.output", sandbox.sandbox_scratch_dir()),
@@ -1030,8 +1021,13 @@ impl WorkerConcurrentHandler {
         outputs.extend(std::mem::take(&mut sink.legacy_outputs));
 
         if let Ok(raw) = std::fs::read_to_string(&host_env) {
-            match parse_key_value_file(&raw, true) {
-                Ok(parsed) => {
+            match parse_github_env_filtered(&raw) {
+                Ok((parsed, skipped_blocked)) => {
+                    for blocked in skipped_blocked {
+                        sink.on_line(&format!(
+                            "::warning::Skipped blocked environment variable '{blocked}' in $GITHUB_ENV"
+                        ));
+                    }
                     for (k, v) in parsed {
                         job_env.insert(k, v);
                     }
@@ -1476,20 +1472,18 @@ impl WorkerConcurrentHandler {
                                 interpolate_template(v, &sub_ctx).unwrap_or_else(|_| v.clone());
                             sub_env.insert(k.clone(), val);
                         }
-                        if !extra_paths.is_empty() {
-                            let path_sep = if cfg!(windows)
-                                && sandbox.sandbox_workspace_dir() != "/github/workspace"
-                            {
-                                ";"
-                            } else {
-                                ":"
-                            };
-                            let mut joined = extra_paths.clone();
-                            if let Some(cur) = sub_env.get("PATH") {
-                                joined.push(cur.clone());
-                            }
-                            sub_env.insert("PATH".to_string(), joined.join(path_sep));
-                        }
+                        let sub_backend = if sandbox.sandbox_workspace_dir() == "/github/workspace"
+                        {
+                            BackendKind::Docker
+                        } else {
+                            BackendKind::Host
+                        };
+                        apply_extra_paths(
+                            &mut sub_env,
+                            extra_paths,
+                            sandbox.base_path(),
+                            sub_backend,
+                        );
                         sub_env
                             .insert("GITHUB_ACTION_PATH".to_string(), sandbox_action_dir.clone());
                         sub_env.insert(
@@ -1618,12 +1612,24 @@ impl WorkerConcurrentHandler {
                         }
                         sub_outputs.extend(std::mem::take(&mut sink.legacy_outputs));
 
-                        if let Ok(raw) = std::fs::read_to_string(&host_sub_env)
-                            && let Ok(parsed) = parse_key_value_file(&raw, true)
-                        {
-                            for (k, v) in parsed {
-                                env.insert(k.clone(), v.clone());
-                                job_env.insert(k, v);
+                        if let Ok(raw) = std::fs::read_to_string(&host_sub_env) {
+                            match parse_github_env_filtered(&raw) {
+                                Ok((parsed, skipped_blocked)) => {
+                                    for blocked in skipped_blocked {
+                                        sink.on_line(&format!(
+                                            "::warning::Skipped blocked environment variable '{blocked}' in $GITHUB_ENV"
+                                        ));
+                                    }
+                                    for (k, v) in parsed {
+                                        env.insert(k.clone(), v.clone());
+                                        job_env.insert(k, v);
+                                    }
+                                }
+                                Err(e) => {
+                                    sink.on_line(&format!(
+                                        "::error::Rejected $GITHUB_ENV update: {e}"
+                                    ));
+                                }
                             }
                         }
 
@@ -1889,5 +1895,64 @@ fn build_shell_command(shell: &str, sandbox_script: String) -> (String, Vec<Stri
                 sandbox_script,
             ],
         ),
+    }
+}
+
+fn apply_extra_paths(
+    env: &mut BTreeMap<String, String>,
+    extra_paths: &[String],
+    base_path: &str,
+    backend: BackendKind,
+) {
+    if extra_paths.is_empty() {
+        return;
+    }
+    let path_sep = if cfg!(windows) && backend == BackendKind::Host {
+        ";"
+    } else {
+        ":"
+    };
+    let mut joined = extra_paths.to_vec();
+    if let Some(cur) = env.get("PATH").filter(|s| !s.is_empty()) {
+        joined.push(cur.clone());
+    } else if !base_path.is_empty() {
+        joined.push(base_path.to_string());
+    }
+    env.insert("PATH".to_string(), joined.join(path_sep));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_extra_paths_preserves_sandbox_base_path() {
+        let mut env = BTreeMap::new();
+        let extra = vec!["/opt/hostedtoolcache/Python/3.12.16/x64/bin".to_string()];
+        apply_extra_paths(
+            &mut env,
+            &extra,
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            BackendKind::Docker,
+        );
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some(
+                "/opt/hostedtoolcache/Python/3.12.16/x64/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            )
+        );
+
+        let mut env_with_explicit =
+            BTreeMap::from([("PATH".to_string(), "/custom/base:/usr/bin".to_string())]);
+        apply_extra_paths(
+            &mut env_with_explicit,
+            &extra,
+            "/should/not/be/used",
+            BackendKind::Docker,
+        );
+        assert_eq!(
+            env_with_explicit.get("PATH").map(String::as_str),
+            Some("/opt/hostedtoolcache/Python/3.12.16/x64/bin:/custom/base:/usr/bin")
+        );
     }
 }

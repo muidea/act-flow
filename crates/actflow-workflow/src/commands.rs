@@ -217,6 +217,85 @@ pub fn parse_key_value_file(
     Ok(out)
 }
 
+/// Parse `$GITHUB_ENV` per-entry, applying safe keys and returning blocked key names
+/// (e.g. `LD_*`, `DYLD_*`, `NODE_OPTIONS`, `BASH_ENV`, `ENV`) instead of aborting the whole file.
+pub fn parse_github_env_filtered(
+    content: &str,
+) -> Result<(BTreeMap<String, String>, Vec<String>), FileCommandError> {
+    let mut out = BTreeMap::new();
+    let mut skipped_blocked = Vec::new();
+    let lines: Vec<&str> = content.lines().collect();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        if line.trim().is_empty() {
+            i += 1;
+            continue;
+        }
+        if let Some((key_raw, delim_raw)) = line.split_once("<<") {
+            let key = key_raw.trim();
+            if key.is_empty() {
+                return Err(FileCommandError::InvalidSyntax {
+                    line: i + 1,
+                    reason: "empty key before '<<'".to_string(),
+                });
+            }
+            if delim_raw.is_empty() {
+                return Err(FileCommandError::InvalidSyntax {
+                    line: i + 1,
+                    reason: "empty heredoc delimiter".to_string(),
+                });
+            }
+            let blocked = is_blocked_env_key(key);
+            i += 1;
+            let mut buf = Vec::new();
+            let mut closed = false;
+            while i < lines.len() {
+                if lines[i] == delim_raw {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                buf.push(lines[i]);
+                i += 1;
+            }
+            if !closed {
+                return Err(FileCommandError::InvalidSyntax {
+                    line: i,
+                    reason: format!("unterminated heredoc delimiter '{delim_raw}'"),
+                });
+            }
+            if blocked {
+                skipped_blocked.push(key.to_string());
+            } else {
+                out.insert(key.to_string(), buf.join("\n"));
+            }
+        } else if let Some((key_raw, val)) = line.split_once('=') {
+            let key = key_raw.trim();
+            if key.is_empty() {
+                return Err(FileCommandError::InvalidSyntax {
+                    line: i + 1,
+                    reason: "empty key before '='".to_string(),
+                });
+            }
+            if is_blocked_env_key(key) {
+                skipped_blocked.push(key.to_string());
+            } else {
+                out.insert(key.to_string(), val.to_string());
+            }
+            i += 1;
+        } else {
+            return Err(FileCommandError::InvalidSyntax {
+                line: i + 1,
+                reason: "expected KEY=VALUE or KEY<<DELIMITER".to_string(),
+            });
+        }
+    }
+
+    Ok((out, skipped_blocked))
+}
+
 /// Check whether an environment variable name is forbidden in `$GITHUB_ENV`.
 pub fn is_blocked_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
@@ -270,5 +349,35 @@ mod tests {
             parse_key_value_file("NODE_OPTIONS=--require=/x.js\n", true),
             Err(FileCommandError::BlockedEnvKey(_))
         ));
+    }
+
+    #[test]
+    fn parse_github_env_filtered_applies_safe_keys_and_skips_blocked_keys() {
+        let content = "\
+pythonLocation=/opt/python\n\
+LD_LIBRARY_PATH=/opt/python/lib\n\
+SAFE_MULTI<<EOF\n\
+line1\n\
+line2\n\
+EOF\n\
+LD_PRELOAD<<EOF\n\
+/tmp/evil.so\n\
+EOF\n\
+PKG_CONFIG_PATH=/opt/python/lib/pkgconfig\n";
+        let (safe, skipped) = parse_github_env_filtered(content).unwrap();
+        assert_eq!(
+            safe.get("pythonLocation").map(String::as_str),
+            Some("/opt/python")
+        );
+        assert_eq!(
+            safe.get("SAFE_MULTI").map(String::as_str),
+            Some("line1\nline2")
+        );
+        assert_eq!(
+            safe.get("PKG_CONFIG_PATH").map(String::as_str),
+            Some("/opt/python/lib/pkgconfig")
+        );
+        assert_eq!(safe.len(), 3);
+        assert_eq!(skipped, vec!["LD_LIBRARY_PATH", "LD_PRELOAD"]);
     }
 }

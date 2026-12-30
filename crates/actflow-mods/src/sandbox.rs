@@ -56,6 +56,8 @@ pub trait JobSandbox: Send + Sync {
     fn sandbox_runner_temp_dir(&self) -> &str;
     fn sandbox_actions_dir(&self) -> &str;
     fn runtime_stub_base_url(&self) -> &str;
+    /// Default `PATH` inside the sandbox (host profile PATH or container image PATH).
+    fn base_path(&self) -> &str;
     /// Phase 2: Published port mappings for job-level `services:` containers (`service_name -> container_port -> host_port`).
     fn service_ports(&self) -> &BTreeMap<String, BTreeMap<String, String>>;
 
@@ -112,6 +114,7 @@ impl SandboxService {
                     .get(&params.profile_or_image)
                     .cloned()
                     .unwrap_or_default();
+                let base_path = compute_host_base_path(&profile);
                 let services_rt = start_service_containers(&params, false).await?;
                 Ok(Box::new(HostSandbox {
                     profile,
@@ -120,6 +123,7 @@ impl SandboxService {
                     runner_temp_dir: params.host_runner_temp_dir.to_string_lossy().to_string(),
                     actions_dir: params.host_actions_dir.to_string_lossy().to_string(),
                     stub_base_url: params.stub_base_url,
+                    base_path,
                     services_rt,
                 }))
             }
@@ -137,12 +141,14 @@ impl SandboxService {
                         return Err(e);
                     }
                 };
+                let base_path = inspect_docker_container_path(&container_id).await;
                 Ok(Box::new(DockerSandbox {
                     container_id,
                     host_workspace_dir: params.host_workspace_dir,
                     host_scratch_dir: params.host_scratch_dir,
                     host_runner_temp_dir: params.host_runner_temp_dir,
                     stub_base_url: params.stub_base_url,
+                    base_path,
                     services_rt,
                 }))
             }
@@ -416,6 +422,33 @@ fn parse_docker_port_output(stdout: &str) -> BTreeMap<String, String> {
     map
 }
 
+const DEFAULT_CONTAINER_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+fn compute_host_base_path(profile: &HostProfile) -> String {
+    let mut path_parts: Vec<String> = profile
+        .extra_path
+        .iter()
+        .map(|p| expand_env_path(p).to_string_lossy().to_string())
+        .collect();
+    let path_sep = if cfg!(windows) { ";" } else { ":" };
+    if let Ok(sys_path) = std::env::var("PATH") {
+        path_parts.push(sys_path);
+    }
+    path_parts.join(path_sep)
+}
+
+async fn inspect_docker_container_path(container_id: &str) -> String {
+    Command::new("docker")
+        .args(["exec", container_id, "printenv", "PATH"])
+        .output()
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_CONTAINER_PATH.to_string())
+}
+
 struct HostSandbox {
     profile: HostProfile,
     workspace_dir: String,
@@ -423,6 +456,7 @@ struct HostSandbox {
     runner_temp_dir: String,
     actions_dir: String,
     stub_base_url: String,
+    base_path: String,
     services_rt: ServiceNetworkRuntime,
 }
 
@@ -440,17 +474,7 @@ impl HostSandbox {
                 }
             }
         }
-        let mut path_parts: Vec<String> = self
-            .profile
-            .extra_path
-            .iter()
-            .map(|p| expand_env_path(p).to_string_lossy().to_string())
-            .collect();
-        let path_sep = if cfg!(windows) { ";" } else { ":" };
-        if let Ok(sys_path) = std::env::var("PATH") {
-            path_parts.push(sys_path);
-        }
-        env.insert("PATH".to_string(), path_parts.join(path_sep));
+        env.insert("PATH".to_string(), self.base_path.clone());
         for (k, v) in extra {
             env.insert(k.clone(), v.clone());
         }
@@ -478,6 +502,10 @@ impl JobSandbox for HostSandbox {
 
     fn runtime_stub_base_url(&self) -> &str {
         &self.stub_base_url
+    }
+
+    fn base_path(&self) -> &str {
+        &self.base_path
     }
 
     fn service_ports(&self) -> &BTreeMap<String, BTreeMap<String, String>> {
@@ -649,6 +677,7 @@ struct DockerSandbox {
     host_scratch_dir: PathBuf,
     host_runner_temp_dir: PathBuf,
     stub_base_url: String,
+    base_path: String,
     services_rt: ServiceNetworkRuntime,
 }
 
@@ -722,6 +751,10 @@ impl JobSandbox for DockerSandbox {
 
     fn runtime_stub_base_url(&self) -> &str {
         &self.stub_base_url
+    }
+
+    fn base_path(&self) -> &str {
+        &self.base_path
     }
 
     fn service_ports(&self) -> &BTreeMap<String, BTreeMap<String, String>> {
