@@ -2,7 +2,8 @@
 data_dir = "$HOME/.local/share/actflow"
 max_concurrent_jobs = 4
 poll_interval_secs = 20
-# 内部 Runtime Stub 绑定地址（Cache/Artifact Twirp 桩）；存在 docker 后端时建议绑定 docker0 网桥 IP 或 "0.0.0.0:0"
+# 内部 Runtime Stub 绑定地址（Cache/Artifact Twirp 桩）
+# 存在 Docker 后端且宿主机启用防火墙时，建议固定端口（例如 "0.0.0.0:9421" 或 "172.17.0.1:9421"）并放行 docker0/br-+
 stub_bind = "127.0.0.1:0"
 # 观测与轻量 Web 管理台绑定地址；局域网协作时可显式配置内网 IP
 ui_bind = "127.0.0.1:9420"
@@ -20,7 +21,8 @@ recovery_policy = "mark_failed"     # 启动发现崩溃残留未终态任务策
 
 [github]
 api_base = "https://api.github.com"
-# 从指定环境变量名读取具备 repo / statuses:write 权限的 PAT
+# 从指定环境变量名读取具备 Contents/PR Read 及 Commit statuses:write 权限的 PAT
+# 若在 Web 管理台 Doctor 页热配了 <data_dir>/github.pat.json，则优先使用 Web 配置（免重启）
 token_env = "ACTFLOW_GITHUB_TOKEN"
 status_context_prefix = "actflow"
 
@@ -37,10 +39,13 @@ native_checkout = true
 
 [runner.host_profiles.default]
 shell = "bash"
+# 在 Host 后端运行 JS Action（如 setup-node/checkout）时，请按需补充 nvm 等 Node bin 目录
 extra_path = ["$HOME/.cargo/bin", "/usr/local/go/bin"]
 inherit_host_env = false
 allow_env_keys = ["HOME", "USER", "LANG", "LC_ALL", "RUSTUP_HOME", "CARGO_HOME", "GOPATH"]
 
+# 以下项目清单也可直接在 Web 管理台中增删改（支持粘贴 git@github.com:org/repo.git、HTTPS URL 或 owner/repo）
+# 并通过 GET /api/v1/admin/projects/export-toml 导出回 TOML 备份
 [[projects]]
 repo = "example-org/example-repo"
 enabled = true
