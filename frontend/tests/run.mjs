@@ -295,6 +295,9 @@ for (const rel of ['index.html', 'src/api.js', 'src/drafts.js', 'src/app.js']) {
   assert.ok(!inlineStyleAttrRe.test(txt), `inline style attribute found in ${rel}`);
   assert.ok(!inlineScriptRe.test(txt), `inline script tag found in ${rel}`);
 }
+const appJs = fs.readFileSync(path.join(frontendRoot, 'src/app.js'), 'utf8');
+assert.ok(appJs.includes('goto-projects-bind-secret'), 'missing unbound secret quick-jump action');
+assert.ok(appJs.includes('未绑定项目'), 'missing unbound secret status badge');
 
 assert.equal(formatBytes(1024 * 1024), '1.0 MiB');
 console.log('FRONTEND_UNIT_TESTS_PASSED');

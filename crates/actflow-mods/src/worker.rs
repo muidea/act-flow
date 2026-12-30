@@ -633,6 +633,7 @@ impl WorkerConcurrentHandler {
         for (k, v) in &job_spec.env {
             job_env.insert(k.clone(), v.clone());
         }
+        ensure_stub_host_in_no_proxy(&mut job_env, &stub_url, job.backend == BackendKind::Host);
 
         let mut extra_paths: Vec<String> = Vec::new();
         let mut steps_outputs: BTreeMap<String, serde_json::Value> = BTreeMap::new();
@@ -2030,6 +2031,79 @@ fn apply_extra_paths(
     env.insert("PATH".to_string(), joined.join(path_sep));
 }
 
+fn extract_stub_host(stub_url: &str) -> Option<String> {
+    let (_, rest) = stub_url.split_once("://")?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if hostport.starts_with('[') {
+        let close = hostport.find(']')?;
+        return Some(hostport[1..close].to_string());
+    }
+    let host = hostport.split(':').next()?.trim();
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+fn ensure_stub_host_in_no_proxy(
+    env: &mut BTreeMap<String, String>,
+    stub_url: &str,
+    inherit_host_no_proxy: bool,
+) {
+    let Some(stub_host) = extract_stub_host(stub_url) else {
+        return;
+    };
+    let existing = env
+        .get("NO_PROXY")
+        .or_else(|| env.get("no_proxy"))
+        .cloned()
+        .or_else(|| {
+            if inherit_host_no_proxy {
+                std::env::var("NO_PROXY")
+                    .or_else(|_| std::env::var("no_proxy"))
+                    .ok()
+            } else {
+                None
+            }
+        });
+    let has_proxy = [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|k| env.get(*k).is_some_and(|v| !v.trim().is_empty()));
+
+    if stub_host.eq_ignore_ascii_case("127.0.0.1")
+        && !has_proxy
+        && existing.as_deref().is_none_or(|s| s.trim().is_empty())
+    {
+        return;
+    }
+
+    let mut entries: Vec<String> = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !entries.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+            entries.push(trimmed.to_string());
+        }
+    };
+    if let Some(raw) = existing.as_deref() {
+        for part in raw.split(',') {
+            push_unique(part);
+        }
+    }
+    push_unique("127.0.0.1");
+    push_unique("localhost");
+    push_unique(&stub_host);
+
+    let merged = entries.join(",");
+    env.insert("NO_PROXY".to_string(), merged.clone());
+    env.insert("no_proxy".to_string(), merged);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2172,5 +2246,32 @@ mod tests {
         assert_eq!(arch, "X64");
         #[cfg(target_arch = "aarch64")]
         assert_eq!(arch, "ARM64");
+    }
+
+    #[test]
+    fn ensure_stub_host_in_no_proxy_merges_without_duplicates() {
+        let mut plain = BTreeMap::new();
+        ensure_stub_host_in_no_proxy(&mut plain, "http://127.0.0.1:45123/", false);
+        assert!(!plain.contains_key("NO_PROXY"));
+
+        let mut env = BTreeMap::new();
+        env.insert("HTTP_PROXY".to_string(), "http://proxy:8080".to_string());
+        env.insert(
+            "NO_PROXY".to_string(),
+            "LOCALHOST,.corp.internal".to_string(),
+        );
+        ensure_stub_host_in_no_proxy(&mut env, "http://172.17.0.1:45123/", false);
+        assert_eq!(
+            env.get("NO_PROXY").map(String::as_str),
+            Some("LOCALHOST,.corp.internal,127.0.0.1,172.17.0.1")
+        );
+        assert_eq!(env.get("no_proxy"), env.get("NO_PROXY"));
+
+        let mut ipv6 = BTreeMap::new();
+        ensure_stub_host_in_no_proxy(&mut ipv6, "http://[::1]:45123/", false);
+        assert_eq!(
+            ipv6.get("NO_PROXY").map(String::as_str),
+            Some("127.0.0.1,localhost,::1")
+        );
     }
 }

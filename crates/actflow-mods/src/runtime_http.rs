@@ -175,6 +175,7 @@ pub struct JobTokenScope {
 pub struct RuntimeStubService {
     stub_addr: RwLock<Option<SocketAddr>>,
     ui_addr: RwLock<Option<SocketAddr>>,
+    host_bridge_ip: RwLock<Option<std::net::IpAddr>>,
     hmac_key: [u8; 32],
     active_tokens: DashMap<String, JobTokenScope>,
     log_hub: LogHub,
@@ -187,6 +188,7 @@ impl RuntimeStubService {
         Self {
             stub_addr: RwLock::new(None),
             ui_addr: RwLock::new(None),
+            host_bridge_ip: RwLock::new(None),
             hmac_key: key,
             active_tokens: DashMap::new(),
             log_hub,
@@ -198,6 +200,10 @@ impl RuntimeStubService {
         *self.ui_addr.write().unwrap() = ui;
     }
 
+    pub fn set_host_bridge_ip(&self, ip: Option<std::net::IpAddr>) {
+        *self.host_bridge_ip.write().unwrap() = ip;
+    }
+
     pub fn stub_addr(&self) -> Option<SocketAddr> {
         *self.stub_addr.read().unwrap()
     }
@@ -207,11 +213,27 @@ impl RuntimeStubService {
     }
 
     /// Return the internal protocol stub base URL reachable from the target sandbox backend.
+    /// For `Host` jobs when `stub_bind` is unspecified (`0.0.0.0`/`::`), prefers a verified
+    /// reachable Docker bridge gateway IP so nested BuildKit (`type=gha`) containers can reach it.
     pub fn stub_endpoint_for(&self, backend: BackendKind) -> String {
-        let port = self.stub_addr().map(|a| a.port()).unwrap_or(0);
+        let Some(addr) = self.stub_addr() else {
+            return match backend {
+                BackendKind::Docker => "http://host.docker.internal:0/".to_string(),
+                _ => "http://127.0.0.1:0/".to_string(),
+            };
+        };
+        let port = addr.port();
         match backend {
             BackendKind::Docker => format!("http://host.docker.internal:{port}/"),
-            _ => format!("http://127.0.0.1:{port}/"),
+            _ => {
+                if !addr.ip().is_unspecified() {
+                    return format_stub_url(addr.ip(), port);
+                }
+                if let Some(bridge_ip) = *self.host_bridge_ip.read().unwrap() {
+                    return format_stub_url(bridge_ip, port);
+                }
+                format!("http://127.0.0.1:{port}/")
+            }
         }
     }
 
@@ -482,6 +504,25 @@ impl Initiator for RuntimeHttpInitiator {
                 Ok(())
             })?;
             self.server_tasks.push(task);
+            if let Some(addr) = stub_svc.stub_addr()
+                && addr.ip().is_unspecified()
+            {
+                let stub_port = addr.port();
+                let bridge_ip = tokio::task::spawn_blocking(move || {
+                    detect_reachable_docker_bridge_ip(stub_port)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(ip) = bridge_ip {
+                    stub_svc.set_host_bridge_ip(Some(ip));
+                    tracing::info!(
+                        bridge_ip = %ip,
+                        port = stub_port,
+                        "using reachable Docker bridge IP for host runtime stub endpoint"
+                    );
+                }
+            }
         }
 
         // 2. Activate Web Management & Read-Only Observation UI listener
@@ -591,6 +632,37 @@ fn extract_job_scope(
         .and_then(|s| s.strip_prefix("Bearer "))
         .ok_or(StatusCode::UNAUTHORIZED)?;
     svc.verify_job_token(auth).ok_or(StatusCode::UNAUTHORIZED)
+}
+
+fn format_stub_url(ip: std::net::IpAddr, port: u16) -> String {
+    match ip {
+        std::net::IpAddr::V4(v4) => format!("http://{v4}:{port}/"),
+        std::net::IpAddr::V6(v6) => format!("http://[{v6}]:{port}/"),
+    }
+}
+
+fn detect_reachable_docker_bridge_ip(port: u16) -> Option<std::net::IpAddr> {
+    let out = std::process::Command::new("docker")
+        .args([
+            "network",
+            "inspect",
+            "bridge",
+            "--format",
+            "{{(index .IPAM.Config 0).Gateway}}",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let ip: std::net::IpAddr = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    if ip.is_loopback() || ip.is_unspecified() {
+        return None;
+    }
+    let target = SocketAddr::new(ip, port);
+    std::net::TcpStream::connect_timeout(&target, Duration::from_millis(300))
+        .ok()
+        .map(|_| ip)
 }
 
 /// Resolve the reachable internal stub base URL (`http://<host>:<port>/`) for signed Blob URLs.
@@ -3865,6 +3937,39 @@ mod tests {
         assert_eq!(
             stub_base_url_for_request(&svc, &custom, &docker_scope),
             "http://172.17.0.1:45123/"
+        );
+    }
+
+    #[test]
+    fn stub_endpoint_for_host_uses_explicit_ip_or_docker_bridge_fallback() {
+        let svc = RuntimeStubService::new(LogHub::default());
+        svc.set_bound_addrs("127.0.0.1:45123".parse().unwrap(), None);
+        assert_eq!(
+            svc.stub_endpoint_for(BackendKind::Host),
+            "http://127.0.0.1:45123/"
+        );
+
+        svc.set_bound_addrs("172.17.0.1:45123".parse().unwrap(), None);
+        assert_eq!(
+            svc.stub_endpoint_for(BackendKind::Host),
+            "http://172.17.0.1:45123/"
+        );
+
+        svc.set_bound_addrs("0.0.0.0:45123".parse().unwrap(), None);
+        svc.set_host_bridge_ip(None);
+        assert_eq!(
+            svc.stub_endpoint_for(BackendKind::Host),
+            "http://127.0.0.1:45123/"
+        );
+
+        svc.set_host_bridge_ip(Some("172.17.0.1".parse().unwrap()));
+        assert_eq!(
+            svc.stub_endpoint_for(BackendKind::Host),
+            "http://172.17.0.1:45123/"
+        );
+        assert_eq!(
+            svc.stub_endpoint_for(BackendKind::Docker),
+            "http://host.docker.internal:45123/"
         );
     }
 

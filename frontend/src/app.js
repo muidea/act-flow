@@ -768,7 +768,9 @@ function renderHostSecretsTableInner() {
                     `<span class="tag ${s.source === 'missing' ? 'tag-warn' : 'tag-blue'}" title="${escapeHtml(r.secret_name)}">${escapeHtml(r.repo)}${r.environment ? `/${escapeHtml(r.environment)}` : ''} → ${escapeHtml(r.secret_name)}</span>`
                 )
                 .join('')}</div>`
-            : '<span class="cell-meta">未被项目引用</span>';
+            : s.source !== 'missing'
+              ? `<div class="action-group"><span class="tag tag-warn" title="宿主机凭据默认隔离，需在目标项目设置中绑定 secret_refs 后才会注入">未绑定项目</span>${isWritable() && state.projects.length > 0 ? `<button type="button" class="btn btn-xs btn-ghost" data-action="goto-projects-bind-secret" data-key="${escapeHtml(s.key)}">去项目绑定</button>` : ''}</div>`
+              : '<span class="cell-meta">未被项目引用</span>';
         const actionsHtml =
           s.source === 'missing'
             ? `<button type="button" class="btn btn-primary btn-xs" data-action="open-host-secret-modal" data-key="${escapeHtml(s.key)}" data-mode="fill">补齐密文</button>`
@@ -930,7 +932,16 @@ function renderCredentialsShellHtml() {
 
   let subtabBodyHtml = '';
   if (state.secretsSubtab === 'secrets') {
+    const unreferencedSecrets = state.hostSecrets.filter((s) => s.source !== 'missing' && (!s.refs || !s.refs.length));
+    const unboundBannerHtml =
+      isWritable() && unreferencedSecrets.length > 0 && state.projects.length > 0
+        ? `<div class="inline-alert is-warn">
+            <span><strong>${unreferencedSecrets.length} 项已配置 Secret 尚未绑定到项目</strong>：<code class="mono">${escapeHtml(unreferencedSecrets.slice(0, 3).map((s) => `env:${s.key}`).join(', '))}${unreferencedSecrets.length > 3 ? '…' : ''}</code>（宿主机凭据默认隔离，须在目标项目编辑弹窗中显式映射后才会注入运行）。</span>
+            <button type="button" class="btn btn-xs" data-action="switch-tab" data-tab="projects">前往项目管理</button>
+          </div>`
+        : '';
     subtabBodyHtml = `
+      ${unboundBannerHtml}
       <div class="toolbar">
         <input type="search" id="inp-secret-search" class="input input-search" placeholder="搜索 Secret 键名、用途或引用项目…" value="${escapeHtml(state.filters.secretQuery)}" data-filter="secretQuery" aria-label="搜索托管 Secret">
         <select class="select" data-filter="secretStatus" aria-label="Secret 来源筛选">
@@ -2497,8 +2508,20 @@ async function submitActiveModal() {
         description: res.payload.description,
       });
       const key = res.payload.key;
+      const targetRef = `env:${key}`;
+      const isBound = state.projects.some(
+        (p) =>
+          Object.values(p.secret_refs || {}).some((v) => String(v || '').trim() === targetRef) ||
+          Object.values(p.environments || {}).some((envCfg) =>
+            Object.values(envCfg?.secrets || {}).some((v) => String(v || '').trim() === targetRef)
+          )
+      );
       closeModal();
-      toast(`托管 Secret env:${key} 已保存并热生效（已注册 SecretMasker）`);
+      if (isBound) {
+        toast(`托管 Secret env:${key} 已保存并热生效（已注册 SecretMasker）`);
+      } else {
+        toast(`托管 Secret env:${key} 已保存；请前往「项目管理 → 编辑」绑定 env:${key} 后生效`);
+      }
       await refreshAll();
     } catch (err) {
       if (state.modal.open && state.modal.kind === 'host-secret' && state.draftStore.getState().hostSecret === draft) {
@@ -2762,6 +2785,14 @@ document.addEventListener('click', async (ev) => {
       dom.mainScroll.scrollTop = 0;
       renderMainView();
       updateHash();
+      break;
+    case 'goto-projects-bind-secret':
+      state.openRowMenuRepo = null;
+      state.tab = 'projects';
+      dom.mainScroll.scrollTop = 0;
+      renderMainView();
+      updateHash();
+      toast(`请选择目标项目点击「编辑」，在 Secrets 映射中添加 env:${el.dataset.key || ''}`);
       break;
     case 'switch-secrets-subtab':
       state.secretsSubtab = el.dataset.subtab;
