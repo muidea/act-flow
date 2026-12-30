@@ -12,6 +12,7 @@ import {
 } from './api.js';
 import {
   createDraftStore,
+  normalizeRepoInput,
   validateGithubPatDraft,
   validateProjectDraft,
   validateTriggerDraft,
@@ -292,8 +293,16 @@ function renderProjectsView() {
   }
 
   const q = state.filters.projectQuery.trim().toLowerCase();
+  const qNorm = q ? normalizeRepoInput(state.filters.projectQuery) : null;
   const filtered = state.projects.filter((p) => {
-    if (q && !p.repo.toLowerCase().includes(q)) return false;
+    const repoLower = p.repo.toLowerCase();
+    if (
+      q &&
+      !repoLower.includes(q) &&
+      !(qNorm && qNorm.ok && repoLower.includes(qNorm.repo.toLowerCase()))
+    ) {
+      return false;
+    }
     if (state.filters.projectEnabled === 'enabled' && !p.enabled) return false;
     if (state.filters.projectEnabled === 'disabled' && p.enabled) return false;
     return true;
@@ -884,6 +893,24 @@ function closeModal() {
   state.modal.triggerEl = null;
 }
 
+function describeRepoPreview(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) {
+    return {
+      text: '支持直接粘贴 owner/repo、git@github.com:owner/repo.git 或 https://github.com/owner/repo.git，保存时自动解析。',
+      cls: 'form-hint',
+    };
+  }
+  const parsed = normalizeRepoInput(trimmed);
+  if (!parsed.ok) {
+    return { text: parsed.error, cls: 'form-hint is-error' };
+  }
+  if (parsed.transformed) {
+    return { text: `将自动识别为托管坐标：${parsed.repo}`, cls: 'form-hint is-ok' };
+  }
+  return { text: `有效仓库坐标：${parsed.repo}`, cls: 'form-hint is-ok' };
+}
+
 function renderModalContent() {
   const kind = state.modal.kind;
   const dState = state.draftStore.getState();
@@ -912,12 +939,18 @@ function renderModalContent() {
   if (kind === 'project') {
     const draft = dState.project;
     const isEdit = draft.mode === 'edit';
+    const repoPreview = describeRepoPreview(draft.repo);
     dom.modalTitle.textContent = isEdit ? `编辑托管项目 · ${draft.repo}` : '新增托管 Git 项目';
     dom.modalBody.innerHTML = `
       <div class="form-grid">
         <div class="form-field is-full">
-          <label class="form-label" for="fld-proj-repo">仓库坐标 (owner/repo)</label>
-          <input id="fld-proj-repo" class="input mono" type="text" value="${escapeHtml(draft.repo)}" data-draft="project.repo" ${isEdit ? 'disabled' : ''}>
+          <label class="form-label" for="fld-proj-repo">GitHub 仓库地址或坐标</label>
+          <input id="fld-proj-repo" class="input mono" type="text" autocomplete="off" spellcheck="false" placeholder="例如 owner/repo 或 git@github.com:muidea/magicDataHub.git" value="${escapeHtml(draft.repo)}" data-draft="project.repo" ${isEdit ? 'disabled' : ''}>
+          ${
+            isEdit
+              ? '<div class="form-hint">托管坐标创建后不可修改</div>'
+              : `<div id="fld-proj-repo-preview" class="${repoPreview.cls}">${escapeHtml(repoPreview.text)}</div>`
+          }
         </div>
         <div class="form-field">
           <label class="form-label" for="fld-proj-branches">监听分支（逗号分隔）</label>
@@ -1136,7 +1169,17 @@ document.addEventListener('input', (ev) => {
     renderMainView();
     return;
   }
-  if (el.dataset.draft) updateDraftField(el.dataset.draft, el.value);
+  if (el.dataset.draft) {
+    updateDraftField(el.dataset.draft, el.value);
+    if (el.dataset.draft === 'project.repo') {
+      const previewEl = document.getElementById('fld-proj-repo-preview');
+      if (previewEl) {
+        const preview = describeRepoPreview(el.value);
+        previewEl.textContent = preview.text;
+        previewEl.className = preview.cls;
+      }
+    }
+  }
 });
 
 document.addEventListener('change', (ev) => {

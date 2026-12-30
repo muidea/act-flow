@@ -17,6 +17,7 @@ import {
   createGithubPatDraft,
   createProjectDraft,
   createTriggerDraft,
+  normalizeRepoInput,
   validateGithubPatDraft,
   validateProjectDraft,
   validateTriggerDraft,
@@ -98,6 +99,52 @@ envProjDraft.environmentsText = JSON.stringify({
 const envBad = validateProjectDraft(envProjDraft);
 assert.equal(envBad.valid, false);
 assert.ok(envBad.errors.some((e) => e.includes('env:HOST_ENV_NAME')));
+
+// 2c. GitHub SSH/HTTPS repo URL normalization (isomorphic with Rust normalize_repo_slug)
+for (const urlInput of [
+  'git@github.com:muidea/magicDataHub.git',
+  'git@github.com:muidea/magicDataHub',
+  '  git@github.com:muidea/magicDataHub.git  ',
+  'ssh://git@github.com/muidea/magicDataHub.git',
+  'ssh://git@github.com:22/muidea/magicDataHub.git',
+  'https://github.com/muidea/magicDataHub.git',
+  'https://github.com/muidea/magicDataHub/',
+  'https://www.github.com/muidea/magicDataHub',
+  'http://github.com/muidea/magicDataHub.GIT',
+  'git://github.com/muidea/magicDataHub.git',
+  'github.com/muidea/magicDataHub.git',
+  'muidea/magicDataHub.git',
+]) {
+  const res = normalizeRepoInput(urlInput);
+  assert.equal(res.ok, true, `expected ok for ${urlInput}: ${res.error}`);
+  assert.equal(res.repo, 'muidea/magicDataHub');
+}
+assert.deepEqual(normalizeRepoInput('git@github.com:muidea/magicDataHub.git'), {
+  ok: true,
+  repo: 'muidea/magicDataHub',
+  transformed: true,
+});
+assert.deepEqual(normalizeRepoInput('muidea/magicDataHub'), {
+  ok: true,
+  repo: 'muidea/magicDataHub',
+  transformed: false,
+});
+for (const badUrl of [
+  '',
+  'git@gitlab.com:muidea/magicDataHub.git',
+  'https://gitee.com/muidea/magicDataHub.git',
+  'https://github.com/muidea/magicDataHub/tree/main',
+  'muidea/..',
+  '../magicDataHub',
+  'https://github.com/muidea/.git',
+]) {
+  assert.equal(normalizeRepoInput(badUrl).ok, false, `expected reject for ${badUrl}`);
+}
+const sshProj = createProjectDraft(null);
+sshProj.repo = 'git@github.com:muidea/magicDataHub.git';
+const sshProjRes = validateProjectDraft(sshProj);
+assert.equal(sshProjRes.valid, true);
+assert.equal(sshProjRes.payload.repo, 'muidea/magicDataHub');
 
 // 3. Draft store reset on modal close/cancel
 const store = createDraftStore();

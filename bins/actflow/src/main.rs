@@ -661,9 +661,10 @@ async fn cmd_run(args: RunArgs) -> Result<i32, String> {
         };
         (AssemblyMode::RunLocal, req)
     } else {
-        let repo = args
+        let raw_repo = args
             .repo
             .ok_or_else(|| "either --local or --repo <owner/name> must be specified".to_string())?;
+        let repo = actflow_proto::normalize_repo_slug(&raw_repo).map_err(|e| e.to_string())?;
         let (event_name, ref_name, sha) = if let Some(pr_num) = args.pr {
             (
                 EventName::PullRequest,

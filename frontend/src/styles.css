@@ -1129,8 +1129,17 @@ pre {
 }
 
 .form-hint {
+  min-height: 16px;
   font-size: 11px;
   color: var(--ink-muted);
+}
+
+.form-hint.is-ok {
+  color: var(--st-succeeded-fg);
+}
+
+.form-hint.is-error {
+  color: var(--danger);
 }
 
 .form-error {

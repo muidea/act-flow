@@ -6,7 +6,7 @@ use actflow_proto::{
     ApprovalStatus, ArtifactRecord, BackendKind, CacheEntryRecord, EnvironmentApprovalRecord,
     EventName, ForkPrPolicy, JobRunRecord, JobRunStatus, ManagedProjectRecord, ProjectConfig,
     StepPhase, StepRunRecord, TakeoverConfig, TriggerSource, UpsertProjectRequest,
-    WorkflowRunRecord, WorkflowRunStatus, component_id, validate_repo_slug, validate_secret_refs,
+    WorkflowRunRecord, WorkflowRunStatus, component_id, normalize_repo_slug, validate_secret_refs,
 };
 use modorch::prelude::*;
 use modorch::{FrameworkError, FrameworkResult, ServicePublisher};
@@ -217,7 +217,8 @@ impl StateStoreService {
         let now = now_ms();
         let conn = self.conn.lock().unwrap();
         for p in projects {
-            validate_repo_slug(&p.repo).map_err(|e| StoreError::Validation(e.to_string()))?;
+            let canonical_repo =
+                normalize_repo_slug(&p.repo).map_err(|e| StoreError::Validation(e.to_string()))?;
             validate_secret_refs(&p.secrets).map_err(|e| StoreError::Validation(e.to_string()))?;
             for env_cfg in p.environments.values() {
                 validate_secret_refs(&env_cfg.secrets)
@@ -226,7 +227,7 @@ impl StateStoreService {
             let existing: Option<i64> = conn
                 .query_row(
                     "SELECT deleted_tombstone FROM managed_projects WHERE repo = ?1",
-                    params![p.repo],
+                    params![canonical_repo],
                     |row| row.get(0),
                 )
                 .optional()?;
@@ -240,7 +241,7 @@ impl StateStoreService {
                     environments_json, config_version, deleted_tombstone, updated_at_ms
                  ) VALUES (?1, 'bootstrap', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, 0, ?12)",
                 params![
-                    p.repo,
+                    canonical_repo,
                     bool_to_int(p.enabled),
                     serde_json::to_string(&p.branches)?,
                     serde_json::to_string(&p.tags)?,
@@ -297,7 +298,8 @@ impl StateStoreService {
         &self,
         req: &UpsertProjectRequest,
     ) -> Result<ManagedProjectRecord, StoreError> {
-        validate_repo_slug(&req.repo).map_err(|e| StoreError::Validation(e.to_string()))?;
+        let canonical_repo =
+            normalize_repo_slug(&req.repo).map_err(|e| StoreError::Validation(e.to_string()))?;
         validate_secret_refs(&req.secret_refs)
             .map_err(|e| StoreError::Validation(e.to_string()))?;
         for env_cfg in req.environments.values() {
@@ -314,15 +316,14 @@ impl StateStoreService {
         let existing: Option<(i64, i64)> = conn
             .query_row(
                 "SELECT deleted_tombstone, config_version FROM managed_projects WHERE repo = ?1",
-                params![req.repo],
+                params![canonical_repo],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
         match existing {
             Some((0, _)) => {
                 return Err(StoreError::Validation(format!(
-                    "project '{}' already exists",
-                    req.repo
+                    "project '{canonical_repo}' already exists"
                 )));
             }
             Some((_, prev_ver)) => {
@@ -336,7 +337,7 @@ impl StateStoreService {
                          updated_at_ms = ?13
                      WHERE repo = ?1",
                     params![
-                        req.repo,
+                        canonical_repo,
                         bool_to_int(req.enabled),
                         serde_json::to_string(&req.branches)?,
                         serde_json::to_string(&req.tags)?,
@@ -360,7 +361,7 @@ impl StateStoreService {
                         environments_json, config_version, deleted_tombstone, updated_at_ms
                      ) VALUES (?1, 'web', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, 0, ?12)",
                     params![
-                        req.repo,
+                        canonical_repo,
                         bool_to_int(req.enabled),
                         serde_json::to_string(&req.branches)?,
                         serde_json::to_string(&req.tags)?,
@@ -377,8 +378,8 @@ impl StateStoreService {
             }
         }
         drop(conn);
-        self.get_project(&req.repo)?
-            .ok_or_else(|| StoreError::NotFound(req.repo.clone()))
+        self.get_project(&canonical_repo)?
+            .ok_or_else(|| StoreError::NotFound(canonical_repo))
     }
 
     /// Update an existing managed project with optimistic locking on `config_version`.
@@ -1904,6 +1905,49 @@ mod tests {
         assert_eq!(
             prod.secrets.get("DEPLOY_KEY").map(String::as_str),
             Some("env:LOCAL_DEPLOY_KEY")
+        );
+    }
+
+    #[test]
+    fn create_project_normalizes_ssh_url_and_deduplicates_https_url() {
+        let store = StateStoreService::open_in_memory().unwrap();
+        let saved = store
+            .create_project(&UpsertProjectRequest {
+                repo: "git@github.com:muidea/magicDataHub.git".to_string(),
+                enabled: true,
+                branches: vec!["master".to_string()],
+                tags: vec![],
+                poll_prs: true,
+                fork_pr_policy: ForkPrPolicy::Skip,
+                workflows: vec![],
+                cancel_in_progress: true,
+                secret_refs: BTreeMap::new(),
+                vars: BTreeMap::new(),
+                environments: BTreeMap::new(),
+                config_version: 0,
+            })
+            .unwrap();
+        assert_eq!(saved.repo, "muidea/magicDataHub");
+
+        let dup_err = store
+            .create_project(&UpsertProjectRequest {
+                repo: "https://github.com/muidea/magicDataHub.git".to_string(),
+                enabled: true,
+                branches: vec!["master".to_string()],
+                tags: vec![],
+                poll_prs: true,
+                fork_pr_policy: ForkPrPolicy::Skip,
+                workflows: vec![],
+                cancel_in_progress: true,
+                secret_refs: BTreeMap::new(),
+                vars: BTreeMap::new(),
+                environments: BTreeMap::new(),
+                config_version: 0,
+            })
+            .unwrap_err();
+        assert!(
+            dup_err.to_string().contains("muidea/magicDataHub"),
+            "unexpected dup error: {dup_err}"
         );
     }
 }

@@ -7,6 +7,82 @@ export const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 export const ENV_REF_RE = /^env:[A-Za-z_][A-Za-z0-9_]*$/;
 export const VALID_FORK_POLICIES = Object.freeze(['skip', 'require_manual', 'allow_no_secrets']);
 
+function isValidRepoSegment(seg) {
+  return Boolean(seg) && seg !== '.' && seg !== '..' && /^[A-Za-z0-9_.-]+$/.test(seg);
+}
+
+/**
+ * Normalize plain `owner/repo[.git]`, SCP SSH `git@github.com:owner/repo.git`,
+ * `ssh://`, `https://`, `http://`, `git://`, or `github.com/owner/repo[.git]`
+ * into canonical `owner/repo`.
+ */
+export function normalizeRepoInput(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) {
+    return { ok: false, error: '请输入仓库地址或 owner/repo 坐标' };
+  }
+
+  const checkGithubHost = (host) => {
+    const h = String(host || '').toLowerCase();
+    if (h !== 'github.com' && h !== 'www.github.com') {
+      return { ok: false, error: `仅支持 GitHub 仓库地址（github.com），不支持主机 '${host}'` };
+    }
+    return null;
+  };
+
+  const lower = trimmed.toLowerCase();
+  let rawPath = trimmed;
+  const scheme = ['https://', 'http://', 'ssh://', 'git://'].find((p) => lower.startsWith(p));
+  if (scheme) {
+    const rest = trimmed.slice(scheme.length);
+    const slashIdx = rest.indexOf('/');
+    if (slashIdx < 0) {
+      return { ok: false, error: `仓库地址 '${trimmed}' 缺少 owner/repo 路径` };
+    }
+    const authority = rest.slice(0, slashIdx);
+    const atIdx = authority.lastIndexOf('@');
+    const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+    const colonIdx = hostPort.indexOf(':');
+    const host = colonIdx >= 0 ? hostPort.slice(0, colonIdx) : hostPort;
+    const hostErr = checkGithubHost(host);
+    if (hostErr) return hostErr;
+    rawPath = rest.slice(slashIdx + 1);
+  } else if (!trimmed.includes('://')) {
+    const scpMatch = /^([A-Za-z0-9._-]+)@([^/:]+):(.*)$/.exec(trimmed);
+    if (scpMatch) {
+      const hostErr = checkGithubHost(scpMatch[2]);
+      if (hostErr) return hostErr;
+      rawPath = scpMatch[3];
+    } else if (lower.startsWith('github.com/')) {
+      rawPath = trimmed.slice('github.com/'.length);
+    } else if (lower.startsWith('www.github.com/')) {
+      rawPath = trimmed.slice('www.github.com/'.length);
+    }
+  }
+
+  const stripped = (rawPath.startsWith('/') ? rawPath.slice(1) : rawPath).replace(/\/+$/, '');
+  const parts = stripped.split('/');
+  if (parts.length !== 2) {
+    return {
+      ok: false,
+      error: '仓库地址必须可解析为 owner/repo（支持 git@github.com:owner/repo.git 或 https://github.com/owner/repo.git）',
+    };
+  }
+  const owner = parts[0];
+  let name = parts[1];
+  if (name.length >= 4 && name.slice(-4).toLowerCase() === '.git') {
+    name = name.slice(0, -4);
+  }
+  if (!isValidRepoSegment(owner) || !isValidRepoSegment(name)) {
+    return {
+      ok: false,
+      error: '仓库坐标中的 owner 与 repo 仅允许字母、数字、下划线、点与连字符（且不能为 . 或 ..）',
+    };
+  }
+  const repo = `${owner}/${name}`;
+  return { ok: true, repo, transformed: repo !== trimmed };
+}
+
 export function parseCsvList(raw) {
   return String(raw || '')
     .split(',')
@@ -90,10 +166,11 @@ export function createProjectDraft(existing) {
 
 export function validateProjectDraft(draft) {
   const errors = [];
-  const repo = String(draft.repo || '').trim();
-  if (!REPO_RE.test(repo)) {
-    errors.push('仓库坐标必须符合 owner/repo 格式');
+  const repoParsed = normalizeRepoInput(draft.repo);
+  if (!repoParsed.ok) {
+    errors.push(repoParsed.error);
   }
+  const repo = repoParsed.ok ? repoParsed.repo : String(draft.repo || '').trim();
 
   const branches = parseCsvList(draft.branchesText);
   const tags = parseCsvList(draft.tagsText);
@@ -200,10 +277,11 @@ export function createTriggerDraft(repo) {
 
 export function validateTriggerDraft(draft) {
   const errors = [];
-  const repo = String(draft.repo || '').trim();
-  if (!REPO_RE.test(repo)) {
-    errors.push('请选择有效的目标仓库');
+  const repoParsed = normalizeRepoInput(draft.repo);
+  if (!repoParsed.ok) {
+    errors.push(repoParsed.error);
   }
+  const repo = repoParsed.ok ? repoParsed.repo : String(draft.repo || '').trim();
   const targetValue = String(draft.target_value || '').trim();
   if (!targetValue) {
     errors.push('目标值不能为空');

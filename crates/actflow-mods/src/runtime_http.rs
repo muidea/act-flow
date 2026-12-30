@@ -12,7 +12,7 @@ use actflow_proto::{
     JobDetailDto, ManagedProjectView, PollNowMsg, ProjectsChangedMsg, RunDetailDto,
     StorageSummaryDto, TakeoverConfig, TestGithubPatRequest, TriggerRunRequest, TriggerSource,
     UpdateGithubPatRequest, UpdateGithubPatResponse, UpsertProjectRequest, WorkflowRunStatus,
-    component_id, topic,
+    component_id, normalize_repo_slug, topic,
 };
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -2461,6 +2461,16 @@ async fn ui_trigger_run(
     if let Err(resp) = check_admin_guard(&st, &headers, true) {
         return resp;
     }
+    let repo = match normalize_repo_slug(&req.repo) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorEnvelope::new("INVALID_REPO", e.to_string(), false)),
+            )
+                .into_response();
+        }
+    };
     let (event_name, ref_name, sha) = match req.target_kind.as_str() {
         "pr" => (
             EventName::PullRequest,
@@ -2484,7 +2494,7 @@ async fn ui_trigger_run(
         ),
     };
     let exec_req = ExecuteOnceRequest {
-        repo: req.repo.clone(),
+        repo: repo.clone(),
         trigger_source: TriggerSource::Manual,
         event_name,
         ref_name,
@@ -2496,12 +2506,11 @@ async fn ui_trigger_run(
         backend_override: None,
         report_status: req.report_status,
         local_repo_dir: None,
-        event_payload_json: serde_json::json!({ "repository": { "full_name": req.repo } })
-            .to_string(),
+        event_payload_json: serde_json::json!({ "repository": { "full_name": repo } }).to_string(),
         default_branch: "refs/heads/main".to_string(),
     };
     let opts = MessageOptions {
-        lane_key: Some(format!("manual:{}:web", req.repo)),
+        lane_key: Some(format!("manual:{repo}:web")),
         ..Default::default()
     };
     match st

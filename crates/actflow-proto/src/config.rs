@@ -288,7 +288,10 @@ impl TakeoverConfig {
             path: path.to_path_buf(),
             source,
         })?;
-        let cfg: Self = toml::from_str(&raw)?;
+        let mut cfg: Self = toml::from_str(&raw)?;
+        for proj in &mut cfg.projects {
+            proj.repo = normalize_repo_slug(&proj.repo)?;
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -370,6 +373,8 @@ pub fn validate_repo_slug(repo: &str) -> Result<(), ConfigError> {
     let parts: Vec<&str> = repo.split('/').collect();
     let valid_part = |p: &str| {
         !p.is_empty()
+            && p != "."
+            && p != ".."
             && p.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     };
@@ -379,6 +384,82 @@ pub fn validate_repo_slug(repo: &str) -> Result<(), ConfigError> {
         )));
     }
     Ok(())
+}
+
+/// Normalize a GitHub repository input (plain `owner/repo[.git]`, SCP SSH `git@github.com:owner/repo.git`,
+/// `ssh://`, `https://`, `http://`, `git://`, or `github.com/owner/repo[.git]`) into canonical `owner/repo`.
+pub fn normalize_repo_slug(raw: &str) -> Result<String, ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::Validation(
+            "repository coordinate cannot be empty".to_string(),
+        ));
+    }
+
+    let check_github_host = |host: &str| -> Result<(), ConfigError> {
+        let lower = host.to_ascii_lowercase();
+        if lower != "github.com" && lower != "www.github.com" {
+            return Err(ConfigError::Validation(format!(
+                "unsupported git host '{host}', only github.com is supported"
+            )));
+        }
+        Ok(())
+    };
+
+    let lower = trimmed.to_ascii_lowercase();
+    let raw_path = if let Some(scheme_len) = ["https://", "http://", "ssh://", "git://"]
+        .into_iter()
+        .find(|p| lower.starts_with(p))
+        .map(str::len)
+    {
+        let rest = &trimmed[scheme_len..];
+        let Some((authority, path)) = rest.split_once('/') else {
+            return Err(ConfigError::Validation(format!(
+                "invalid repository URL '{trimmed}', expected 'owner/repo' path"
+            )));
+        };
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+        let host = host_port.split_once(':').map_or(host_port, |(h, _)| h);
+        check_github_host(host)?;
+        path
+    } else if !trimmed.contains("://")
+        && let Some((user, after_at)) = trimmed.split_once('@')
+        && !user.is_empty()
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && let Some((host, path)) = after_at.split_once(':')
+        && !host.is_empty()
+        && !host.contains('/')
+    {
+        check_github_host(host)?;
+        path
+    } else if lower.starts_with("github.com/") {
+        &trimmed["github.com/".len()..]
+    } else if lower.starts_with("www.github.com/") {
+        &trimmed["www.github.com/".len()..]
+    } else {
+        trimmed
+    };
+
+    let path = raw_path
+        .strip_prefix('/')
+        .unwrap_or(raw_path)
+        .trim_end_matches('/');
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() != 2 {
+        return Err(ConfigError::Validation(format!(
+            "invalid repository coordinate '{trimmed}', expected 'owner/repo' or GitHub clone URL"
+        )));
+    }
+    let owner = parts[0];
+    let mut name = parts[1];
+    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".git") {
+        name = &name[..name.len() - 4];
+    }
+    let candidate = format!("{owner}/{name}");
+    validate_repo_slug(&candidate)?;
+    Ok(candidate)
 }
 
 /// Enforce that every project secret uses `env:HOST_ENV_NAME` reference syntax (zero plaintext).
@@ -485,5 +566,51 @@ CARGO_TOKEN = "env:LOCAL_CARGO_TOKEN"
         let p = expand_env_path("~/actflow-data");
         assert!(p.to_string_lossy().ends_with("actflow-data"));
         assert!(!p.to_string_lossy().starts_with('~'));
+    }
+
+    #[test]
+    fn normalizes_github_clone_urls_and_rejects_invalid_inputs() {
+        for input in [
+            "muidea/magicDataHub",
+            "muidea/magicDataHub.git",
+            "muidea/magicDataHub/",
+            "git@github.com:muidea/magicDataHub.git",
+            "git@github.com:muidea/magicDataHub",
+            "  git@github.com:muidea/magicDataHub.git  ",
+            "ssh://git@github.com/muidea/magicDataHub.git",
+            "ssh://git@github.com:22/muidea/magicDataHub.git",
+            "https://github.com/muidea/magicDataHub.git",
+            "https://github.com/muidea/magicDataHub/",
+            "https://www.github.com/muidea/magicDataHub",
+            "https://user@github.com/muidea/magicDataHub.git",
+            "http://github.com/muidea/magicDataHub.GIT",
+            "git://github.com/muidea/magicDataHub.git",
+            "github.com/muidea/magicDataHub.git",
+        ] {
+            assert_eq!(
+                normalize_repo_slug(input).unwrap(),
+                "muidea/magicDataHub",
+                "failed for input: {input}"
+            );
+        }
+
+        for bad in [
+            "",
+            "   ",
+            "git@gitlab.com:muidea/magicDataHub.git",
+            "https://gitee.com/muidea/magicDataHub.git",
+            "https://github.com/muidea/magicDataHub/issues",
+            "https://github.com/muidea/magicDataHub/tree/main",
+            "muidea/..",
+            "../magicDataHub",
+            "./magicDataHub",
+            "https://github.com/muidea/.git",
+            "https://github.com",
+        ] {
+            assert!(
+                normalize_repo_slug(bad).is_err(),
+                "expected error for bad input: {bad}"
+            );
+        }
     }
 }
