@@ -775,10 +775,161 @@ mod pb {
     }
 }
 
+fn twirp_bad_request(msg: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "code": "invalid_argument", "msg": msg })),
+    )
+        .into_response()
+}
+
+fn value_to_u64_lenient(v: &serde_json::Value) -> Result<u64, String> {
+    match v {
+        serde_json::Value::Null => Ok(0),
+        serde_json::Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                Ok(u)
+            } else if let Some(i) = n.as_i64()
+                && i >= 0
+            {
+                Ok(i as u64)
+            } else {
+                Err(format!("expected non-negative integer, got {n}"))
+            }
+        }
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Ok(0)
+            } else {
+                t.parse::<u64>()
+                    .map_err(|e| format!("invalid integer string '{t}': {e}"))
+            }
+        }
+        serde_json::Value::Object(map) => match map.get("value") {
+            Some(inner) => value_to_u64_lenient(inner),
+            None => Err("expected integer, string, or {value} wrapper".to_string()),
+        },
+        other => Err(format!("expected integer or string, got {other}")),
+    }
+}
+
+fn deserialize_u64_lenient<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    value_to_u64_lenient(&val).map_err(serde::de::Error::custom)
+}
+
+fn deserialize_opt_string_or_wrapper<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s)),
+        Some(serde_json::Value::Object(map)) => match map.get("value") {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+            Some(other) => Err(serde::de::Error::custom(format!(
+                "expected string wrapper value, got {other}"
+            ))),
+        },
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "expected string or {{value}} wrapper, got {other}"
+        ))),
+    }
+}
+
+fn value_to_opt_i64_lenient(v: &serde_json::Value) -> Result<Option<i64>, String> {
+    match v {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| format!("expected i64 integer, got {n}")),
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Ok(None)
+            } else {
+                t.parse::<i64>()
+                    .map(Some)
+                    .map_err(|e| format!("invalid i64 string '{t}': {e}"))
+            }
+        }
+        serde_json::Value::Object(map) => match map.get("value") {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(inner) => value_to_opt_i64_lenient(inner),
+        },
+        other => Err(format!("expected i64 or string, got {other}")),
+    }
+}
+
+fn deserialize_opt_i64_or_wrapper<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None => Ok(None),
+        Some(v) => value_to_opt_i64_lenient(&v).map_err(serde::de::Error::custom),
+    }
+}
+
+fn deserialize_opt_timestamp_ms<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => n
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid timestamp number {n}"))),
+        Some(serde_json::Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Ok(None);
+            }
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(t) {
+                return Ok(Some(dt.timestamp_millis()));
+            }
+            t.parse::<i64>().map(Some).map_err(|e| {
+                serde::de::Error::custom(format!("invalid RFC3339/epoch timestamp '{t}': {e}"))
+            })
+        }
+        Some(serde_json::Value::Object(map)) => {
+            let secs = match map.get("seconds") {
+                None | Some(serde_json::Value::Null) => 0i64,
+                Some(v) => value_to_opt_i64_lenient(v)
+                    .map_err(serde::de::Error::custom)?
+                    .unwrap_or(0),
+            };
+            let nanos = match map.get("nanos") {
+                None | Some(serde_json::Value::Null) => 0i64,
+                Some(v) => value_to_opt_i64_lenient(v)
+                    .map_err(serde::de::Error::custom)?
+                    .unwrap_or(0),
+            };
+            Ok(Some(
+                secs.saturating_mul(1000).saturating_add(nanos / 1_000_000),
+            ))
+        }
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "invalid timestamp value {other}"
+        ))),
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct TwirpGetCacheReq {
     key: String,
+    #[serde(alias = "restoreKeys")]
     restore_keys: Vec<String>,
     version: String,
 }
@@ -817,7 +968,7 @@ async fn twirp_cache_get_url(
     };
     let is_pb = is_protobuf_request(&headers);
     let Ok(req) = TwirpGetCacheReq::decode(is_pb, &body) else {
-        return StatusCode::BAD_REQUEST.into_response();
+        return twirp_bad_request("invalid Twirp request body");
     };
     let Ok(store) = st.store.acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -903,7 +1054,7 @@ async fn twirp_cache_create(
     };
     let is_pb = is_protobuf_request(&headers);
     let Ok(req) = TwirpCreateCacheReq::decode(is_pb, &body) else {
-        return StatusCode::BAD_REQUEST.into_response();
+        return twirp_bad_request("invalid Twirp request body");
     };
     if !scope.allow_cache_write {
         return (
@@ -950,6 +1101,7 @@ async fn twirp_cache_create(
 struct TwirpFinalizeCacheReq {
     key: String,
     version: String,
+    #[serde(alias = "sizeBytes", deserialize_with = "deserialize_u64_lenient")]
     size_bytes: u64,
 }
 
@@ -984,7 +1136,7 @@ async fn twirp_cache_finalize(
     };
     let is_pb = is_protobuf_request(&headers);
     let Ok(req) = TwirpFinalizeCacheReq::decode(is_pb, &body) else {
-        return StatusCode::BAD_REQUEST.into_response();
+        return twirp_bad_request("invalid Twirp request body");
     };
     let Ok(store) = st.store.acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -995,8 +1147,15 @@ async fn twirp_cache_finalize(
         .flatten();
     let entry_id = target.as_ref().map(|e| e.cache_id).unwrap_or(0);
     if let Some(entry) = target {
-        let dest = st.data_dir.join(&entry.blob_rel_path);
-        let (disk_size, sha) = hash_file(&dest).unwrap_or((req.size_bytes, String::new()));
+        let (disk_size, sha) = if entry.committed
+            && entry.size_bytes > 0
+            && let Some(existing_sha) = entry.blob_sha256.as_deref().filter(|s| !s.is_empty())
+        {
+            (entry.size_bytes, existing_sha.to_string())
+        } else {
+            let dest = st.data_dir.join(&entry.blob_rel_path);
+            hash_file(&dest).unwrap_or((req.size_bytes, String::new()))
+        };
         let effective_size = if req.size_bytes > 0 {
             req.size_bytes
         } else {
@@ -1216,6 +1375,7 @@ async fn v1_cache_commit(
 #[serde(default)]
 struct CreateArtifactReq {
     name: String,
+    #[serde(alias = "expiresAt", deserialize_with = "deserialize_opt_timestamp_ms")]
     expires_at: Option<i64>,
 }
 
@@ -1247,7 +1407,7 @@ async fn twirp_artifact_create(
     };
     let is_pb = is_protobuf_request(&headers);
     let Ok(req) = CreateArtifactReq::decode(is_pb, &body) else {
-        return StatusCode::BAD_REQUEST.into_response();
+        return twirp_bad_request("invalid Twirp request body");
     };
     let Ok(store) = st.store.acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -1291,7 +1451,9 @@ async fn twirp_artifact_create(
 #[serde(default)]
 struct FinalizeArtifactReq {
     name: String,
+    #[serde(deserialize_with = "deserialize_u64_lenient")]
     size: u64,
+    #[serde(deserialize_with = "deserialize_opt_string_or_wrapper")]
     hash: Option<String>,
 }
 
@@ -1324,7 +1486,7 @@ async fn twirp_artifact_finalize(
     };
     let is_pb = is_protobuf_request(&headers);
     let Ok(req) = FinalizeArtifactReq::decode(is_pb, &body) else {
-        return StatusCode::BAD_REQUEST.into_response();
+        return twirp_bad_request("invalid Twirp request body");
     };
     let Ok(store) = st.store.acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -1335,8 +1497,14 @@ async fn twirp_artifact_finalize(
         .flatten();
     let artifact_id = target.as_ref().map(|a| a.artifact_id).unwrap_or(0);
     if let Some(art) = target {
-        let dest = st.data_dir.join(&art.rel_path);
-        let (disk_size, disk_sha) = hash_file(&dest).unwrap_or((req.size, String::new()));
+        let (disk_size, disk_sha) = if art.size_bytes > 0
+            && let Some(existing_sha) = art.digest_sha256.as_deref().filter(|s| !s.is_empty())
+        {
+            (art.size_bytes, existing_sha.to_string())
+        } else {
+            let dest = st.data_dir.join(&art.rel_path);
+            hash_file(&dest).unwrap_or((req.size, String::new()))
+        };
         let effective_size = if req.size > 0 { req.size } else { disk_size };
         let digest = req
             .hash
@@ -1359,7 +1527,15 @@ async fn twirp_artifact_finalize(
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct ListArtifactsReq {
+    #[serde(
+        alias = "nameFilter",
+        deserialize_with = "deserialize_opt_string_or_wrapper"
+    )]
     name_filter: Option<String>,
+    #[serde(
+        alias = "idFilter",
+        deserialize_with = "deserialize_opt_i64_or_wrapper"
+    )]
     id_filter: Option<i64>,
 }
 
@@ -1463,7 +1639,7 @@ async fn twirp_artifact_download_url(
     };
     let is_pb = is_protobuf_request(&headers);
     let Ok(req) = GetArtifactUrlReq::decode(is_pb, &body) else {
-        return StatusCode::BAD_REQUEST.into_response();
+        return twirp_bad_request("invalid Twirp request body");
     };
     let Ok(store) = st.store.acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -3547,6 +3723,52 @@ mod tests {
         assert_eq!(pruned.len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn twirp_proto3_json_decodes_string_int64_timestamps_and_wrappers() {
+        let c1 = TwirpFinalizeCacheReq::decode(
+            false,
+            br#"{"key":"k1","version":"v1","size_bytes":"32706900"}"#,
+        )
+        .expect("snake string size_bytes");
+        assert_eq!(c1.size_bytes, 32_706_900);
+
+        let c2 = TwirpFinalizeCacheReq::decode(
+            false,
+            br#"{"key":"k1","version":"v1","sizeBytes":"510556583"}"#,
+        )
+        .expect("camel string sizeBytes");
+        assert_eq!(c2.size_bytes, 510_556_583);
+
+        let c3 = TwirpFinalizeCacheReq::decode(
+            false,
+            br#"{"key":"k1","version":"v1","size_bytes":1024}"#,
+        )
+        .expect("numeric size_bytes");
+        assert_eq!(c3.size_bytes, 1024);
+
+        let a1 = FinalizeArtifactReq::decode(
+            false,
+            br#"{"name":"dist","size":"4096","hash":{"value":"sha256:abc"}}"#,
+        )
+        .expect("finalize artifact proto3 json");
+        assert_eq!(a1.size, 4096);
+        assert_eq!(a1.hash.as_deref(), Some("sha256:abc"));
+
+        let cr = CreateArtifactReq::decode(
+            false,
+            br#"{"name":"dist","expiresAt":"2027-01-29T07:58:24.000Z"}"#,
+        )
+        .expect("create artifact rfc3339");
+        assert!(cr.expires_at.is_some());
+
+        let lst = ListArtifactsReq::decode(
+            false,
+            br#"{"nameFilter":{"value":"dist"},"idFilter":{"value":"42"}}"#,
+        );
+        assert_eq!(lst.name_filter.as_deref(), Some("dist"));
+        assert_eq!(lst.id_filter, Some(42));
     }
 
     #[tokio::test]
