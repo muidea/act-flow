@@ -392,7 +392,7 @@ impl GitPoolService {
         self.run_git(cmd, "git show file")
     }
 
-    /// Derive a detached transient worktree from the shared bare repository.
+    /// Derive a detached transient worktree from the shared bare repository (Host backend).
     pub fn checkout_worktree(&self, repo: &str, sha: &str, dest: &Path) -> Result<(), GitError> {
         let bare = self.bare_repo_path(repo)?;
         if dest.exists() {
@@ -413,6 +413,49 @@ impl GitPoolService {
         Ok(())
     }
 
+    /// Materialize a self-contained, credential-free `.git` clone for Docker workspaces
+    /// so in-container `git` commands (`rev-parse`, `ls-files`, `status`) work without
+    /// mounting host bare repositories or leaking host paths/PATs.
+    pub fn checkout_standalone_clone(
+        &self,
+        repo: &str,
+        sha: &str,
+        dest: &Path,
+    ) -> Result<(), GitError> {
+        let bare = self.bare_repo_path(repo)?;
+        if dest.exists() {
+            let _ = std::fs::remove_dir_all(dest);
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut clone = self.git_cmd(false);
+        clone.args([
+            "clone",
+            "--no-checkout",
+            "--no-hardlinks",
+            "--local",
+            bare.to_str().unwrap_or_default(),
+            dest.to_str().unwrap_or_default(),
+        ]);
+        self.run_git(clone, "git clone --local standalone")?;
+
+        let mut co = self.git_cmd(false);
+        co.arg("-C")
+            .arg(dest)
+            .args(["checkout", "--detach", "--force", sha]);
+        self.run_git(co, "git checkout --detach standalone")?;
+
+        let public_origin = format!("https://github.com/{repo}.git");
+        let mut set_url = self.git_cmd(false);
+        set_url
+            .arg("-C")
+            .arg(dest)
+            .args(["remote", "set-url", "origin", &public_origin]);
+        self.run_git(set_url, "git remote set-url origin")?;
+        Ok(())
+    }
+
     /// Checkout a specific repository/ref into `dest` for `NativeShim::Checkout`
     /// supporting `with.repository`, `with.ref`, `with.path`, `with.clean`, and `with.submodules`.
     pub fn checkout_action_target(
@@ -422,6 +465,20 @@ impl GitPoolService {
         dest: &Path,
         clean: bool,
         submodules: Option<&str>,
+    ) -> Result<String, GitError> {
+        self.checkout_action_target_with_mode(repo, git_ref, dest, clean, submodules, false)
+    }
+
+    /// Checkout a specific repository/ref into `dest`, optionally creating a standalone
+    /// credential-free `.git` clone (for Docker container workspaces).
+    pub fn checkout_action_target_with_mode(
+        &self,
+        repo: &str,
+        git_ref: &str,
+        dest: &Path,
+        clean: bool,
+        submodules: Option<&str>,
+        standalone: bool,
     ) -> Result<String, GitError> {
         let bare = self.bare_repo_path(repo)?;
         if !bare.exists() {
@@ -471,18 +528,22 @@ impl GitPoolService {
             std::fs::create_dir_all(parent)?;
         }
 
-        // Use detached worktree when target dir does not exist; otherwise checkout into existing worktree.
+        // Use standalone credential-free clone for Docker, detached worktree for Host.
         if !dest.exists() {
-            let mut cmd = self.git_cmd(false);
-            cmd.arg("-C").arg(&bare).args([
-                "worktree",
-                "add",
-                "--detach",
-                "--force",
-                dest.to_str().unwrap_or_default(),
-                &resolved_sha,
-            ]);
-            self.run_git(cmd, "git worktree add target")?;
+            if standalone {
+                self.checkout_standalone_clone(repo, &resolved_sha, dest)?;
+            } else {
+                let mut cmd = self.git_cmd(false);
+                cmd.arg("-C").arg(&bare).args([
+                    "worktree",
+                    "add",
+                    "--detach",
+                    "--force",
+                    dest.to_str().unwrap_or_default(),
+                    &resolved_sha,
+                ]);
+                self.run_git(cmd, "git worktree add target")?;
+            }
         } else {
             let mut cmd = self.git_cmd(false);
             cmd.arg("-C")
@@ -1207,6 +1268,90 @@ mod tests {
         assert_eq!(
             svc.detect_default_branch("example-org/main-repo"),
             "refs/heads/main"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn checkout_standalone_clone_creates_self_contained_git_dir_without_host_pointer() {
+        let tmp =
+            std::env::temp_dir().join(format!("actflow-git-standalone-{}", uuid::Uuid::new_v4()));
+        let data_dir = tmp.join("data");
+        let src_repo = tmp.join("src");
+        std::fs::create_dir_all(&src_repo).unwrap();
+
+        let run = |args: &[&str], dir: &Path| {
+            let st = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+
+        run(&["init", "-b", "main"], &src_repo);
+        run(&["config", "user.email", "test@actflow.local"], &src_repo);
+        run(&["config", "user.name", "ActFlow Test"], &src_repo);
+        std::fs::write(src_repo.join("hello.txt"), "world\n").unwrap();
+        run(&["add", "."], &src_repo);
+        run(&["commit", "-m", "init"], &src_repo);
+        let head_out = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&src_repo)
+            .output()
+            .unwrap();
+        let expected_sha = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+
+        let svc = GitPoolService::new(data_dir.clone(), "ACTFLOW_TEST_TOKEN".to_string());
+        svc.ensure_layout().unwrap();
+        let bare = svc.bare_repo_path("example-org/docker-demo").unwrap();
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        run(
+            &[
+                "clone",
+                "--bare",
+                src_repo.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+            &tmp,
+        );
+
+        let dest = tmp.join("workspace/job");
+        svc.checkout_standalone_clone("example-org/docker-demo", &expected_sha, &dest)
+            .expect("standalone clone should succeed");
+        assert!(
+            dest.join(".git").is_dir(),
+            "expected self-contained .git dir"
+        );
+
+        // Remove bare repo completely to prove zero host-path dependency
+        std::fs::remove_dir_all(&bare).unwrap();
+        let rev_out = Command::new("git")
+            .args(["-C", dest.to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(rev_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&rev_out.stdout).trim(),
+            expected_sha
+        );
+
+        let ls_out = Command::new("git")
+            .args(["-C", dest.to_str().unwrap(), "ls-files"])
+            .output()
+            .unwrap();
+        assert!(ls_out.status.success());
+        assert!(String::from_utf8_lossy(&ls_out.stdout).contains("hello.txt"));
+
+        let url_out = Command::new("git")
+            .args(["-C", dest.to_str().unwrap(), "remote", "get-url", "origin"])
+            .output()
+            .unwrap();
+        assert!(url_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&url_out.stdout).trim(),
+            "https://github.com/example-org/docker-demo.git"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

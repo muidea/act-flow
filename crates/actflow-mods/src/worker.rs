@@ -398,16 +398,18 @@ impl WorkerConcurrentHandler {
             }
         }
 
-        // Prepare workspace (local snapshot or git worktree)
+        // Prepare workspace (local snapshot, standalone credential-free clone for Docker, or git worktree for Host)
         let prep_res = if let Some(local_src) = &job.local_workspace_source {
             git.snapshot_local_dir(local_src, &host_workspace)
+        } else if job.backend == BackendKind::Docker {
+            git.checkout_standalone_clone(&job.repo, &job.checkout_sha, &host_workspace)
         } else {
             git.checkout_worktree(&job.repo, &job.checkout_sha, &host_workspace)
         };
         if let Err(e) = prep_res {
             http.revoke_job_token(&jti);
             let _ = git.cleanup_worktree(
-                if job.local_workspace_source.is_some() {
+                if job.local_workspace_source.is_some() || job.backend == BackendKind::Docker {
                     None
                 } else {
                     Some(job.repo.as_str())
@@ -812,7 +814,7 @@ impl WorkerConcurrentHandler {
         // Unconditional teardown: destroy sandbox, clean worktree, revoke JWT token
         let _ = sandbox.destroy().await;
         let _ = git.cleanup_worktree(
-            if job.local_workspace_source.is_some() {
+            if job.local_workspace_source.is_some() || job.backend == BackendKind::Docker {
                 None
             } else {
                 Some(job.repo.as_str())
@@ -1177,7 +1179,14 @@ impl WorkerConcurrentHandler {
         sink.on_line(&format!(
             "::group::actions/checkout (NativeShim::Checkout {effective_repo}@{effective_ref})"
         ));
-        match git.checkout_action_target(effective_repo, effective_ref, &dest, clean, submodules) {
+        match git.checkout_action_target_with_mode(
+            effective_repo,
+            effective_ref,
+            &dest,
+            clean,
+            submodules,
+            job.backend == BackendKind::Docker,
+        ) {
             Ok(sha) => {
                 sink.on_line(&format!(
                     "Checked out {effective_repo}@{sha} into {}",

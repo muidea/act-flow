@@ -142,6 +142,16 @@ impl SandboxService {
                     }
                 };
                 let base_path = inspect_docker_container_path(&container_id).await;
+                let _ = Command::new("docker")
+                    .args([
+                        "exec",
+                        &container_id,
+                        "sh",
+                        "-c",
+                        "command -v git >/dev/null 2>&1 && git config --global --add safe.directory '*' || true",
+                    ])
+                    .output()
+                    .await;
                 Ok(Box::new(DockerSandbox {
                     container_id,
                     host_workspace_dir: params.host_workspace_dir,
