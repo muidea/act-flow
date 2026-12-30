@@ -375,27 +375,31 @@ impl WorkerConcurrentHandler {
             backend: job.backend,
         });
 
-        // Build secret masker with runtime token, active/env PAT, and resolved project secrets
+        // Build secret masker with runtime token, active/env PAT, managed host secrets, and resolved project secrets
+        let data_dir = self.config.resolved_data_dir();
         let mut masker = SecretMasker::new();
         masker.register_secret(&runtime_token);
-        if let Some(pat) = crate::pat_store::resolve_github_pat(
-            &self.config.resolved_data_dir(),
-            &self.config.github.token_env,
-        ) {
+        if let Some(pat) =
+            crate::pat_store::resolve_github_pat(&data_dir, &self.config.github.token_env)
+        {
             masker.register_secret(&pat);
         }
         if let Ok(pat) = std::env::var(&self.config.github.token_env) {
             masker.register_secret(&pat);
         }
+        for managed_secret in crate::credentials_store::all_managed_secret_values(&data_dir) {
+            masker.register_secret(managed_secret.as_str());
+        }
         let mut resolved_secrets = BTreeMap::new();
         if !job.is_fork_pr {
             for (k, v) in &job.project_secret_refs {
                 if let Some(env_name) = v.strip_prefix("env:")
-                    && let Ok(val) = std::env::var(env_name)
+                    && let Some(val) =
+                        crate::credentials_store::resolve_host_secret(&data_dir, env_name)
                     && !val.is_empty()
                 {
-                    masker.register_secret(&val);
-                    resolved_secrets.insert(k.clone(), val);
+                    masker.register_secret(val.as_str());
+                    resolved_secrets.insert(k.clone(), val.as_str().to_string());
                 }
             }
         }
@@ -574,7 +578,8 @@ impl WorkerConcurrentHandler {
         let repo_owner = job.repo.split('/').next().unwrap_or("");
         let api_base = self.config.github.api_base.trim_end_matches('/');
 
-        let mut job_env = BTreeMap::new();
+        let mut job_env =
+            crate::credentials_store::resolve_runtime_env_for_backend(&data_dir, job.backend);
         job_env.insert("CI".to_string(), "true".to_string());
         job_env.insert("GITHUB_ACTIONS".to_string(), "true".to_string());
         job_env.insert("GITHUB_REPOSITORY".to_string(), job.repo.clone());

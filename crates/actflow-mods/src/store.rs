@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex};
 use actflow_proto::{
     ApprovalStatus, ArtifactRecord, BackendKind, CacheEntryRecord, EnvironmentApprovalRecord,
     EventName, ForkPrPolicy, JobRunRecord, JobRunStatus, ManagedProjectRecord, ProjectConfig,
-    StepPhase, StepRunRecord, TakeoverConfig, TriggerSource, UpsertProjectRequest,
-    WorkflowRunRecord, WorkflowRunStatus, component_id, normalize_repo_slug, validate_secret_refs,
+    RunJobSummaryDto, StepPhase, StepRunRecord, TakeoverConfig, TriggerSource,
+    UpsertProjectRequest, WorkflowRunRecord, WorkflowRunStatus, component_id, normalize_repo_slug,
+    validate_secret_refs,
 };
 use modorch::prelude::*;
 use modorch::{FrameworkError, FrameworkResult, ServicePublisher};
@@ -889,6 +890,61 @@ impl StateStoreService {
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Aggregate job counts and first failure reason per `run_id` in a single query.
+    pub fn summarize_jobs_for_runs(
+        &self,
+        run_ids: &[String],
+    ) -> Result<BTreeMap<String, RunJobSummaryDto>, StoreError> {
+        let mut out = BTreeMap::new();
+        if run_ids.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.conn.lock().unwrap();
+        let placeholders = (1..=run_ids.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT run_id, status, error_message
+             FROM job_runs
+             WHERE run_id IN ({placeholders})
+             ORDER BY rowid ASC"
+        );
+        let params_refs: Vec<&dyn rusqlite::ToSql> =
+            run_ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_refs.as_slice(), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for r in rows {
+            let (run_id, status_str, err_msg) = r?;
+            let summary = out.entry(run_id).or_insert_with(RunJobSummaryDto::default);
+            summary.total += 1;
+            match JobRunStatus::parse_str(&status_str) {
+                Some(JobRunStatus::Succeeded) => summary.succeeded += 1,
+                Some(JobRunStatus::Failed) => {
+                    summary.failed += 1;
+                    if summary.first_error.is_none()
+                        && let Some(msg) = err_msg.filter(|s| !s.trim().is_empty())
+                    {
+                        summary.first_error = Some(msg);
+                    }
+                }
+                Some(JobRunStatus::WaitingApproval) => summary.waiting_approval += 1,
+                Some(JobRunStatus::Queued | JobRunStatus::Preparing | JobRunStatus::Running) => {
+                    summary.running += 1;
+                }
+                Some(JobRunStatus::Skipped | JobRunStatus::Cancelled) => summary.skipped += 1,
+                None => {}
+            }
         }
         Ok(out)
     }

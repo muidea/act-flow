@@ -79,6 +79,7 @@ pub struct WorkflowCallInputSpec {
     #[serde(rename = "type")]
     pub value_type: Option<String>,
     pub default: Option<serde_json::Value>,
+    pub options: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

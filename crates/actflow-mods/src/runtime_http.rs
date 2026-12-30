@@ -11,8 +11,9 @@ use actflow_proto::{
     ExecuteOnceAck, ExecuteOnceRequest, HealthSnapshotDto, JobApprovalDecidedMsg, JobDetailDto,
     ManagedProjectView, PollNowMsg, ProjectsChangedMsg, RunDetailDto, StorageSummaryDto,
     TakeoverConfig, TestGithubPatRequest, TriggerRunRequest, TriggerSource, UpdateGithubPatRequest,
-    UpdateGithubPatResponse, UpsertProjectRequest, WorkflowRunStatus, component_id,
-    normalize_repo_slug, topic,
+    UpdateGithubPatResponse, UpsertHostSecretRequest, UpsertProjectRequest,
+    UpsertRuntimeEnvRequest, UpsertRuntimeEnvResponse, WorkflowRunListItemDto, WorkflowRunStatus,
+    component_id, normalize_repo_slug, topic,
 };
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
@@ -41,6 +42,7 @@ use tokio::net::TcpSocket;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::credentials_store;
 use crate::doctor::run_doctor_checks;
 use crate::git::{self, GitPoolService};
 use crate::pat_store;
@@ -2129,6 +2131,10 @@ fn build_ui_router(state: UiAppState) -> Router {
             "/api/v1/admin/projects/{owner}/{name}/repo-maintain",
             post(ui_maintain_repo),
         )
+        .route(
+            "/api/v1/admin/projects/{owner}/{name}/catalog",
+            get(ui_project_catalog),
+        )
         .route("/api/v1/admin/runs/trigger", post(ui_trigger_run))
         .route("/api/v1/admin/runs/{run_id}/cancel", post(ui_cancel_run))
         .route(
@@ -2143,6 +2149,16 @@ fn build_ui_router(state: UiAppState) -> Router {
         .route("/api/v1/admin/storage/prune", post(ui_prune_storage))
         .route("/api/v1/admin/runner-config", get(ui_runner_config))
         .route("/api/v1/admin/doctor", post(ui_run_doctor))
+        .route("/api/v1/admin/secrets", get(ui_list_host_secrets))
+        .route(
+            "/api/v1/admin/secrets/{key}",
+            put(ui_put_host_secret).delete(ui_delete_host_secret),
+        )
+        .route("/api/v1/admin/runtime-env", get(ui_list_runtime_env))
+        .route(
+            "/api/v1/admin/runtime-env/{key}",
+            put(ui_put_runtime_env).delete(ui_delete_runtime_env),
+        )
         .route(
             "/api/v1/admin/github-pat",
             get(ui_get_github_pat)
@@ -2491,7 +2507,18 @@ async fn ui_list_runs(
     };
     let status = q.status.as_deref().and_then(WorkflowRunStatus::parse_str);
     match store.list_workflow_runs(q.repo.as_deref(), status, None, q.limit.unwrap_or(50)) {
-        Ok(runs) => Json(runs).into_response(),
+        Ok(runs) => {
+            let run_ids: Vec<String> = runs.iter().map(|r| r.run_id.clone()).collect();
+            let summaries = store.summarize_jobs_for_runs(&run_ids).unwrap_or_default();
+            let items: Vec<WorkflowRunListItemDto> = runs
+                .into_iter()
+                .map(|run| {
+                    let job_summary = summaries.get(&run.run_id).cloned().unwrap_or_default();
+                    WorkflowRunListItemDto { run, job_summary }
+                })
+                .collect();
+            Json(items).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ApiErrorEnvelope::new("STORE_ERROR", e.to_string(), false)),
@@ -2670,6 +2697,7 @@ async fn ui_list_projects(State(st): State<UiAppState>, headers: HeaderMap) -> R
     let Ok(git) = st.git.acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let data_dir = st.config.resolved_data_dir();
     let projects = store.list_projects().unwrap_or_default();
     let mut views = Vec::with_capacity(projects.len());
     for p in projects {
@@ -2677,8 +2705,8 @@ async fn ui_list_projects(State(st): State<UiAppState>, headers: HeaderMap) -> R
         for (k, v) in &p.secret_refs {
             let ok = v
                 .strip_prefix("env:")
-                .and_then(|e| std::env::var(e).ok())
-                .is_some_and(|val| !val.trim().is_empty());
+                .map(str::trim)
+                .is_some_and(|e| credentials_store::resolve_host_secret(&data_dir, e).is_some());
             present.insert(k.clone(), ok);
         }
         let (last_sync_at_ms, cursor_sha) = store
@@ -2912,6 +2940,16 @@ async fn ui_trigger_run(
                 .into_response();
         }
     };
+    let mut event_payload = serde_json::json!({
+        "ref": resolved.ref_name,
+        "after": resolved.head_sha,
+        "repository": { "full_name": repo }
+    });
+    if !req.inputs.is_empty()
+        && let Some(obj) = event_payload.as_object_mut()
+    {
+        obj.insert("inputs".to_string(), serde_json::json!(req.inputs));
+    }
     let exec_req = ExecuteOnceRequest {
         repo: repo.clone(),
         trigger_source: TriggerSource::Manual,
@@ -2925,12 +2963,7 @@ async fn ui_trigger_run(
         backend_override: None,
         report_status: req.report_status,
         local_repo_dir: None,
-        event_payload_json: serde_json::json!({
-            "ref": resolved.ref_name,
-            "after": resolved.head_sha,
-            "repository": { "full_name": repo }
-        })
-        .to_string(),
+        event_payload_json: event_payload.to_string(),
         default_branch: resolved.default_branch,
     };
     let opts = MessageOptions {
@@ -3040,6 +3073,7 @@ async fn ui_get_storage(State(st): State<UiAppState>, headers: HeaderMap) -> Res
         .into_iter()
         .map(|p| p.repo)
         .collect();
+    let bare_repo_bytes: u64 = active.iter().map(|r| git.bare_repo_size_bytes(r)).sum();
     let orphan_repos: Vec<OrphanRepoDto> = git
         .list_orphan_repos(&active)
         .into_iter()
@@ -3049,6 +3083,8 @@ async fn ui_get_storage(State(st): State<UiAppState>, headers: HeaderMap) -> Res
         })
         .collect();
     Json(serde_json::json!({
+        "cache_max_bytes": st.config.global.cache_max_bytes,
+        "bare_repo_bytes": bare_repo_bytes,
         "caches": caches,
         "artifacts": artifacts,
         "orphan_repos": orphan_repos
@@ -3158,6 +3194,7 @@ async fn ui_runner_config(State(st): State<UiAppState>, headers: HeaderMap) -> R
                 k.clone(),
                 serde_json::json!({
                     "shell": p.shell,
+                    "extra_path": p.extra_path,
                     "inherit_host_env": p.inherit_host_env,
                     "allow_env_keys": p.allow_env_keys
                 }),
@@ -3188,6 +3225,284 @@ async fn ui_run_doctor(State(st): State<UiAppState>, headers: HeaderMap) -> Resp
         .await
         .unwrap_or_default();
     Json(checks).into_response()
+}
+
+async fn ui_project_catalog(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath((owner, name)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, false) {
+        return resp;
+    }
+    let repo = match normalize_repo_slug(&format!("{owner}/{name}")) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorEnvelope::new("INVALID_REPO", e.to_string(), false)),
+            )
+                .into_response();
+        }
+    };
+    let git_handle = st.git.clone();
+    match tokio::task::spawn_blocking(move || {
+        let git = git_handle.acquire().map_err(|e| e.to_string())?;
+        git.discover_repo_catalog(&repo).map_err(|e| e.to_string())
+    })
+    .await
+    {
+        Ok(Ok(catalog)) => Json(catalog).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("CATALOG_ERROR", e, true)),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new(
+                "CATALOG_TASK_ERROR",
+                format!("catalog discovery task failed: {e}"),
+                true,
+            )),
+        )
+            .into_response(),
+    }
+}
+
+async fn ui_list_host_secrets(State(st): State<UiAppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, false) {
+        return resp;
+    }
+    let projects = match st.store.acquire() {
+        Ok(s) => match s.list_projects() {
+            Ok(list) => list,
+            Err(e) => return map_store_error(e),
+        },
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let data_dir = st.config.resolved_data_dir();
+    match credentials_store::list_host_secret_statuses(&data_dir, &projects) {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("SECRETS_STORE_ERROR", e, false)),
+        )
+            .into_response(),
+    }
+}
+
+async fn ui_put_host_secret(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath(key): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let req: UpsertHostSecretRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorEnvelope::new(
+                    "INVALID_JSON",
+                    format!("invalid request payload: {e}"),
+                    false,
+                )),
+            )
+                .into_response();
+        }
+    };
+    if let Err(msg) = credentials_store::validate_host_secret_key(&key) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorEnvelope::new("INVALID_SECRET_KEY", msg, false)),
+        )
+            .into_response();
+    }
+    if let Err(msg) = credentials_store::validate_host_secret_value(&req.value) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorEnvelope::new("INVALID_SECRET_VALUE", msg, false)),
+        )
+            .into_response();
+    }
+    let projects = match st.store.acquire() {
+        Ok(s) => match s.list_projects() {
+            Ok(list) => list,
+            Err(e) => return map_store_error(e),
+        },
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let data_dir = st.config.resolved_data_dir();
+    match credentials_store::upsert_host_secret(
+        &data_dir,
+        &key,
+        &req.value,
+        &req.description,
+        &projects,
+    ) {
+        Ok(saved) => Json(saved).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("SECRETS_STORE_ERROR", e, false)),
+        )
+            .into_response(),
+    }
+}
+
+async fn ui_delete_host_secret(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath(key): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    if let Err(msg) = credentials_store::validate_host_secret_key(&key) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorEnvelope::new("INVALID_SECRET_KEY", msg, false)),
+        )
+            .into_response();
+    }
+    let data_dir = st.config.resolved_data_dir();
+    if let Err(e) = credentials_store::delete_host_secret(&data_dir, &key) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("SECRETS_STORE_ERROR", e, false)),
+        )
+            .into_response();
+    }
+    let projects = match st.store.acquire() {
+        Ok(s) => match s.list_projects() {
+            Ok(list) => list,
+            Err(e) => return map_store_error(e),
+        },
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    match credentials_store::list_host_secret_statuses(&data_dir, &projects) {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("SECRETS_STORE_ERROR", e, false)),
+        )
+            .into_response(),
+    }
+}
+
+fn collect_host_allow_keys(config: &TakeoverConfig) -> Vec<String> {
+    let mut keys = Vec::new();
+    for p in config.runner.host_profiles.values() {
+        keys.extend(p.allow_env_keys.iter().cloned());
+    }
+    keys
+}
+
+async fn ui_list_runtime_env(State(st): State<UiAppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, false) {
+        return resp;
+    }
+    let data_dir = st.config.resolved_data_dir();
+    let allow_keys = collect_host_allow_keys(&st.config);
+    match credentials_store::list_runtime_env_entries(&data_dir, &allow_keys) {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("RUNTIME_ENV_STORE_ERROR", e, false)),
+        )
+            .into_response(),
+    }
+}
+
+async fn ui_put_runtime_env(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath(key): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let req: UpsertRuntimeEnvRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorEnvelope::new(
+                    "INVALID_JSON",
+                    format!("invalid request payload: {e}"),
+                    false,
+                )),
+            )
+                .into_response();
+        }
+    };
+    if let Err(msg) = credentials_store::validate_runtime_env_key(&key) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorEnvelope::new("INVALID_ENV_KEY", msg, false)),
+        )
+            .into_response();
+    }
+    if let Err(msg) = credentials_store::validate_runtime_env_value(&req.value) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorEnvelope::new("INVALID_ENV_VALUE", msg, false)),
+        )
+            .into_response();
+    }
+    let data_dir = st.config.resolved_data_dir();
+    match credentials_store::upsert_runtime_env(
+        &data_dir,
+        &key,
+        &req.value,
+        req.scope,
+        &req.description,
+    ) {
+        Ok((entry, warning)) => Json(UpsertRuntimeEnvResponse { entry, warning }).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("RUNTIME_ENV_STORE_ERROR", e, false)),
+        )
+            .into_response(),
+    }
+}
+
+async fn ui_delete_runtime_env(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath(key): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    if let Err(msg) = credentials_store::validate_runtime_env_key(&key) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorEnvelope::new("INVALID_ENV_KEY", msg, false)),
+        )
+            .into_response();
+    }
+    let data_dir = st.config.resolved_data_dir();
+    if let Err(e) = credentials_store::delete_runtime_env(&data_dir, &key) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("RUNTIME_ENV_STORE_ERROR", e, false)),
+        )
+            .into_response();
+    }
+    let allow_keys = collect_host_allow_keys(&st.config);
+    match credentials_store::list_runtime_env_entries(&data_dir, &allow_keys) {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("RUNTIME_ENV_STORE_ERROR", e, false)),
+        )
+            .into_response(),
+    }
 }
 
 async fn ui_get_github_pat(State(st): State<UiAppState>, headers: HeaderMap) -> Response {

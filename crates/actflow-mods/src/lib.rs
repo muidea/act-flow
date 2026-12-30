@@ -4,6 +4,7 @@
 //! side-effect-free `register_all`, and explicit `ComponentSelection` builders.
 
 pub mod coordinator;
+pub mod credentials_store;
 pub mod doctor;
 pub mod git;
 pub mod github;
@@ -1697,6 +1698,472 @@ jobs:
         #[cfg(target_arch = "x86_64")]
         assert!(
             lines.iter().any(|l| l.contains("RUNNER_ARCH_VAL=X64")),
+            "{lines:?}"
+        );
+
+        host.clear_handle();
+        let receipt = handle
+            .shutdown_checked(ShutdownOptions::graceful())
+            .await
+            .unwrap();
+        assert_eq!(receipt, ShutdownReceipt::GracefullyStopped);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn daemon_mode_credentials_runtime_env_and_catalog_apis_end_to_end() {
+        use actflow_proto::{
+            DoctorCheckDto, HostSecretStatusDto, ManagedProjectView, RepoCatalogDto,
+            RuntimeEnvEntryDto, RuntimeEnvScope, UpsertRuntimeEnvResponse, WorkflowRunListItemDto,
+        };
+
+        let tmp = std::env::temp_dir().join(format!("actflow-creds-e2e-{}", uuid::Uuid::new_v4()));
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let mut cfg = TakeoverConfig::default();
+        cfg.global.data_dir = data_dir.to_string_lossy().to_string();
+        cfg.global.stub_bind = "127.0.0.1:0".to_string();
+        cfg.global.ui_bind = "127.0.0.1:0".to_string();
+        cfg.global.poll_interval_secs = 3600;
+        let cfg = Arc::new(cfg);
+
+        let token = "e2e-creds-admin-token".to_string();
+        let host = HostHandles::new(token.clone(), true);
+        let mode = AssemblyMode::Daemon {
+            trigger_head_on_init: false,
+        };
+        let mut builder = ApplicationBuilder::new("actflow-creds-e2e");
+        register_all(&mut builder, cfg.clone(), host.clone(), mode).unwrap();
+        let handle = builder
+            .selection(build_selection(mode))
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        host.attach_handle(handle.clone());
+
+        let ui_addr = host.bound_ui_addr().expect("ui bound");
+        let stub_addr = host.bound_stub_addr().expect("stub bound");
+        let base = format!("http://127.0.0.1:{}", ui_addr.port());
+        let data_dir_chk = data_dir.clone();
+        let tok_clone = token.clone();
+        let raw_secret = "super-managed-e2e-secret-9999";
+
+        tokio::task::spawn_blocking(move || {
+            let auth = format!("Bearer {tok_clone}");
+            let client = || {
+                ureq::Agent::config_builder()
+                    .http_status_as_error(false)
+                    .proxy(None)
+                    .build()
+                    .new_agent()
+            };
+            let agent = client();
+
+            // 1. Auth & CSRF guards on /api/v1/admin/secrets
+            assert_eq!(
+                agent
+                    .get(&format!("{base}/api/v1/admin/secrets"))
+                    .call()
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                401
+            );
+            assert_eq!(
+                agent
+                    .put(&format!("{base}/api/v1/admin/secrets/LOCAL_E2E_DEMO"))
+                    .header("Authorization", &auth)
+                    .send_json(serde_json::json!({ "value": raw_secret, "description": "no csrf" }))
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                403
+            );
+
+            // 2. Create project referencing env:LOCAL_E2E_DEMO -> appears missing
+            assert_eq!(
+                agent
+                    .post(&format!("{base}/api/v1/admin/projects"))
+                    .header("Authorization", &auth)
+                    .header("X-ActFlow-Admin", "1")
+                    .send_json(serde_json::json!({
+                        "repo": "example-org/creds-app",
+                        "enabled": true,
+                        "branches": ["main"],
+                        "secret_refs": { "DOCKER_PASS": "env:LOCAL_E2E_DEMO" }
+                    }))
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                201
+            );
+
+            let mut list_resp = agent
+                .get(&format!("{base}/api/v1/admin/secrets"))
+                .header("Authorization", &auth)
+                .call()
+                .unwrap();
+            assert_eq!(list_resp.status().as_u16(), 200);
+            let secrets_before: Vec<HostSecretStatusDto> =
+                serde_json::from_str(&list_resp.body_mut().read_to_string().unwrap()).unwrap();
+            let miss = secrets_before
+                .iter()
+                .find(|s| s.key == "LOCAL_E2E_DEMO")
+                .expect("missing ref listed");
+            assert_eq!(miss.source, "missing");
+            assert_eq!(miss.refs.len(), 1);
+            assert_eq!(miss.refs[0].repo, "example-org/creds-app");
+
+            // Doctor reports FAIL with action linking to secrets tab
+            let mut doc1 = agent
+                .post(&format!("{base}/api/v1/admin/doctor"))
+                .header("Authorization", &auth)
+                .header("X-ActFlow-Admin", "1")
+                .send_empty()
+                .unwrap();
+            let checks1: Vec<DoctorCheckDto> =
+                serde_json::from_str(&doc1.body_mut().read_to_string().unwrap()).unwrap();
+            let sec_chk1 = checks1
+                .iter()
+                .find(|c| c.name == "项目 Secret 环境变量就绪检查")
+                .unwrap();
+            assert_eq!(sec_chk1.status, "FAIL");
+            assert_eq!(sec_chk1.action_tab.as_deref(), Some("secrets"));
+
+            // 3. PUT host secret -> masked response, 0600 file, project & doctor flip green
+            let mut put_resp = agent
+                .put(&format!("{base}/api/v1/admin/secrets/LOCAL_E2E_DEMO"))
+                .header("Authorization", &auth)
+                .header("X-ActFlow-Admin", "1")
+                .send_json(serde_json::json!({ "value": raw_secret, "description": "e2e" }))
+                .unwrap();
+            assert_eq!(put_resp.status().as_u16(), 200);
+            let put_body = put_resp.body_mut().read_to_string().unwrap();
+            assert!(!put_body.contains(raw_secret));
+            let saved: HostSecretStatusDto = serde_json::from_str(&put_body).unwrap();
+            assert_eq!(saved.source, "ui_override");
+            assert_eq!(saved.masked_preview.as_deref(), Some("sup••••••999"));
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(credentials_store::secrets_file_path(&data_dir_chk))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+
+            let mut projs_resp = agent
+                .get(&format!("{base}/api/v1/admin/projects"))
+                .header("Authorization", &auth)
+                .call()
+                .unwrap();
+            let projs: Vec<ManagedProjectView> =
+                serde_json::from_str(&projs_resp.body_mut().read_to_string().unwrap()).unwrap();
+            assert_eq!(
+                projs
+                    .iter()
+                    .find(|p| p.project.repo == "example-org/creds-app")
+                    .unwrap()
+                    .secret_env_present
+                    .get("DOCKER_PASS")
+                    .copied(),
+                Some(true)
+            );
+
+            let mut doc2 = agent
+                .post(&format!("{base}/api/v1/admin/doctor"))
+                .header("Authorization", &auth)
+                .header("X-ActFlow-Admin", "1")
+                .send_empty()
+                .unwrap();
+            let checks2: Vec<DoctorCheckDto> =
+                serde_json::from_str(&doc2.body_mut().read_to_string().unwrap()).unwrap();
+            assert_eq!(
+                checks2
+                    .iter()
+                    .find(|c| c.name == "项目 Secret 环境变量就绪检查")
+                    .unwrap()
+                    .status,
+                "PASS"
+            );
+
+            // 4. DELETE host secret -> reverts to missing
+            let mut del_resp = agent
+                .delete(&format!("{base}/api/v1/admin/secrets/LOCAL_E2E_DEMO"))
+                .header("Authorization", &auth)
+                .header("X-ActFlow-Admin", "1")
+                .call()
+                .unwrap();
+            assert_eq!(del_resp.status().as_u16(), 200);
+            let after_del: Vec<HostSecretStatusDto> =
+                serde_json::from_str(&del_resp.body_mut().read_to_string().unwrap()).unwrap();
+            assert_eq!(
+                after_del
+                    .iter()
+                    .find(|s| s.key == "LOCAL_E2E_DEMO")
+                    .unwrap()
+                    .source,
+                "missing"
+            );
+
+            // 5. Runtime Env CRUD: reject LD_PRELOAD, warn MY_API_TOKEN, delete cleanly
+            assert_eq!(
+                agent
+                    .put(&format!("{base}/api/v1/admin/runtime-env/LD_PRELOAD"))
+                    .header("Authorization", &auth)
+                    .header("X-ActFlow-Admin", "1")
+                    .send_json(serde_json::json!({
+                        "value": "/tmp/x.so",
+                        "scope": "all",
+                        "description": "blocked"
+                    }))
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                400
+            );
+            let mut env_put = agent
+                .put(&format!("{base}/api/v1/admin/runtime-env/MY_API_TOKEN"))
+                .header("Authorization", &auth)
+                .header("X-ActFlow-Admin", "1")
+                .send_json(serde_json::json!({
+                    "value": "demo",
+                    "scope": "host",
+                    "description": "warn"
+                }))
+                .unwrap();
+            assert_eq!(env_put.status().as_u16(), 200);
+            let env_res: UpsertRuntimeEnvResponse =
+                serde_json::from_str(&env_put.body_mut().read_to_string().unwrap()).unwrap();
+            assert!(env_res.warning.is_some());
+            assert_eq!(env_res.entry.scope, RuntimeEnvScope::Host);
+
+            let mut env_del = agent
+                .delete(&format!("{base}/api/v1/admin/runtime-env/MY_API_TOKEN"))
+                .header("Authorization", &auth)
+                .header("X-ActFlow-Admin", "1")
+                .call()
+                .unwrap();
+            assert_eq!(env_del.status().as_u16(), 200);
+            let env_list: Vec<RuntimeEnvEntryDto> =
+                serde_json::from_str(&env_del.body_mut().read_to_string().unwrap()).unwrap();
+            assert!(!env_list.iter().any(|e| e.key == "MY_API_TOKEN"));
+
+            // 6. Repo catalog discovery (bare not initialized -> bare_exists: false), runner-config extra_path & runs summary DTO
+            let mut cat_resp = agent
+                .get(&format!(
+                    "{base}/api/v1/admin/projects/example-org/creds-app/catalog"
+                ))
+                .header("Authorization", &auth)
+                .call()
+                .unwrap();
+            assert_eq!(cat_resp.status().as_u16(), 200);
+            let cat: RepoCatalogDto =
+                serde_json::from_str(&cat_resp.body_mut().read_to_string().unwrap()).unwrap();
+            assert!(!cat.bare_exists);
+
+            let mut rc_resp = agent
+                .get(&format!("{base}/api/v1/admin/runner-config"))
+                .header("Authorization", &auth)
+                .call()
+                .unwrap();
+            let rc_json: serde_json::Value =
+                serde_json::from_str(&rc_resp.body_mut().read_to_string().unwrap()).unwrap();
+            assert!(
+                rc_json["host_profiles"]["default"]["extra_path"]
+                    .as_array()
+                    .is_some()
+            );
+
+            let mut runs_resp = agent
+                .get(&format!("{base}/api/v1/readonly/runs"))
+                .call()
+                .unwrap();
+            assert_eq!(runs_resp.status().as_u16(), 200);
+            let _runs: Vec<WorkflowRunListItemDto> =
+                serde_json::from_str(&runs_resp.body_mut().read_to_string().unwrap()).unwrap();
+            let _ = stub_addr;
+        })
+        .await
+        .unwrap();
+
+        host.clear_handle();
+        let receipt = handle
+            .shutdown_checked(ShutdownOptions::graceful())
+            .await
+            .unwrap();
+        assert_eq!(receipt, ShutdownReceipt::GracefullyStopped);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn managed_host_secret_and_global_runtime_env_inject_and_mask_in_worker_e2e() {
+        use actflow_proto::{ProjectConfig, RuntimeEnvScope};
+
+        let tmp =
+            std::env::temp_dir().join(format!("actflow-worker-creds-e2e-{}", uuid::Uuid::new_v4()));
+        let repo_dir = tmp.join("repo");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(repo_dir.join(".github/workflows")).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        std::fs::write(
+            repo_dir.join(".github/workflows/creds.yml"),
+            r#"
+name: Managed Creds Smoke
+on: push
+env:
+  OVERRIDE_ME: from-workflow
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "SEC_LEN=${#MY_SEC}"
+          echo "LEAK_TEST=$MY_SEC"
+          echo "GLOBAL_ENV=$ACTFLOW_TEST_GLOBAL"
+          echo "OVERRIDE_ENV=$OVERRIDE_ME"
+        env:
+          MY_SEC: "${{ secrets.MY_SEC }}"
+"#,
+        )
+        .unwrap();
+
+        let secret_val = "s3cr3t_managed_pool_token_987654";
+        credentials_store::upsert_host_secret(
+            &data_dir,
+            "LOCAL_E2E_SEC",
+            secret_val,
+            "e2e secret",
+            &[],
+        )
+        .unwrap();
+        credentials_store::upsert_runtime_env(
+            &data_dir,
+            "ACTFLOW_TEST_GLOBAL",
+            "global-ok",
+            RuntimeEnvScope::Host,
+            "e2e global env",
+        )
+        .unwrap();
+        credentials_store::upsert_runtime_env(
+            &data_dir,
+            "OVERRIDE_ME",
+            "from-global",
+            RuntimeEnvScope::All,
+            "e2e override check",
+        )
+        .unwrap();
+
+        let mut cfg = TakeoverConfig::default();
+        cfg.global.data_dir = data_dir.to_string_lossy().to_string();
+        cfg.global.stub_bind = "127.0.0.1:0".to_string();
+        cfg.global.ui_bind = "127.0.0.1:0".to_string();
+        cfg.global.poll_interval_secs = 3600;
+        let mut proj = ProjectConfig {
+            repo: "local/creds-worker".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        proj.secrets
+            .insert("MY_SEC".to_string(), "env:LOCAL_E2E_SEC".to_string());
+        cfg.projects.push(proj);
+        let cfg = Arc::new(cfg);
+
+        let host = HostHandles::new("worker-creds-token".to_string(), false);
+        let mut log_rx = host.log_hub.subscribe();
+        let mode = AssemblyMode::Daemon {
+            trigger_head_on_init: false,
+        };
+        let mut builder = ApplicationBuilder::new("actflow-worker-creds-e2e");
+        register_all(&mut builder, cfg, host.clone(), mode).unwrap();
+        let handle = builder
+            .selection(build_selection(mode))
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+
+        let req = ExecuteOnceRequest {
+            repo: "local/creds-worker".to_string(),
+            trigger_source: TriggerSource::Local,
+            event_name: EventName::Push,
+            ref_name: "refs/heads/main".to_string(),
+            head_sha: "0000000000000000000000000000000000000000".to_string(),
+            checkout_sha: "0000000000000000000000000000000000000000".to_string(),
+            workflow_file: Some("creds.yml".to_string()),
+            report_status: false,
+            local_repo_dir: Some(repo_dir),
+            event_payload_json: "{}".to_string(),
+            default_branch: "refs/heads/main".to_string(),
+            ..Default::default()
+        };
+
+        let ack = handle
+            .event_hub()
+            .external()
+            .request_wait::<_, ExecuteOnceAck>(
+                topic::RUN_EXECUTE_ONCE,
+                Destination::Component(ComponentRef::module(component_id::COORDINATOR)),
+                req,
+                MessageOptions {
+                    lane_key: Some("manual:local/creds-worker:test".to_string()),
+                    ..Default::default()
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap()
+            .wait(Duration::from_secs(10))
+            .await
+            .unwrap();
+
+        let mut rx = ack.outcome_rx.clone();
+        let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(res) = rx.borrow().clone() {
+                    break res;
+                }
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("workflow finishes");
+        assert_eq!(outcome.exit_code, 0, "summary: {}", outcome.summary);
+
+        let mut lines = Vec::new();
+        while let Ok(ev) = log_rx.try_recv() {
+            lines.push(ev.line);
+        }
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains(&format!("SEC_LEN={}", secret_val.len()))),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("LEAK_TEST=***")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains(secret_val)),
+            "secret leaked in logs: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("GLOBAL_ENV=global-ok")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("OVERRIDE_ENV=from-workflow")),
             "{lines:?}"
         );
 

@@ -132,7 +132,30 @@ pub struct TriggerRunRequest {
     pub workflow: Option<String>,
     pub job: Option<String>,
     pub matrix: BTreeMap<String, String>,
+    pub inputs: BTreeMap<String, String>,
     pub report_status: bool,
+}
+
+/// Aggregated Job execution counts & first failure preview for run list views.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunJobSummaryDto {
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub running: usize,
+    pub waiting_approval: usize,
+    pub skipped: usize,
+    pub first_error: Option<String>,
+}
+
+/// Enriched run list item returned by `GET /api/v1/readonly/runs`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkflowRunListItemDto {
+    #[serde(flatten)]
+    pub run: WorkflowRunRecord,
+    pub job_summary: RunJobSummaryDto,
 }
 
 /// SQLite `workflow_runs` record.
@@ -315,6 +338,145 @@ pub struct DoctorCheckDto {
     pub name: String,
     pub status: String,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_tab: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_subtab: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_label: Option<String>,
+}
+
+impl DoctorCheckDto {
+    pub fn new(
+        name: impl Into<String>,
+        status: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            status: status.into(),
+            detail: detail.into(),
+            action_tab: None,
+            action_subtab: None,
+            action_label: None,
+        }
+    }
+
+    pub fn with_action(
+        mut self,
+        tab: impl Into<String>,
+        subtab: impl Into<String>,
+        label: impl Into<String>,
+    ) -> Self {
+        self.action_tab = Some(tab.into());
+        self.action_subtab = Some(subtab.into());
+        self.action_label = Some(label.into());
+        self
+    }
+}
+
+/// Reverse reference describing where a managed host secret `env:KEY` is consumed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostSecretRefDto {
+    pub repo: String,
+    pub environment: Option<String>,
+    pub secret_name: String,
+}
+
+/// Masked status record for a managed host secret (never contains plaintext value).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostSecretStatusDto {
+    pub key: String,
+    pub source: String,
+    pub masked_preview: Option<String>,
+    pub env_present: bool,
+    pub description: String,
+    pub updated_at_ms: Option<i64>,
+    pub refs: Vec<HostSecretRefDto>,
+}
+
+/// Request payload for `PUT /api/v1/admin/secrets/{key}`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpsertHostSecretRequest {
+    pub value: String,
+    pub description: String,
+}
+
+/// Execution backend scope for non-sensitive global runtime environment variables.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEnvScope {
+    #[default]
+    All,
+    Host,
+    Docker,
+}
+
+/// Non-sensitive global runtime environment entry returned by `GET /api/v1/admin/runtime-env`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeEnvEntryDto {
+    pub key: String,
+    pub value: String,
+    pub scope: RuntimeEnvScope,
+    pub source: String,
+    pub env_present: bool,
+    pub description: String,
+    pub updated_at_ms: Option<i64>,
+}
+
+/// Request payload for `PUT /api/v1/admin/runtime-env/{key}`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpsertRuntimeEnvRequest {
+    pub value: String,
+    pub scope: RuntimeEnvScope,
+    pub description: String,
+}
+
+/// Response payload for `PUT /api/v1/admin/runtime-env/{key}`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpsertRuntimeEnvResponse {
+    pub entry: RuntimeEnvEntryDto,
+    pub warning: Option<String>,
+}
+
+/// Discovered `workflow_dispatch.inputs` field metadata for the Smart Trigger modal.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RepoWorkflowInputDto {
+    pub name: String,
+    pub input_type: String,
+    pub default_value: String,
+    pub required: bool,
+    pub description: String,
+    pub options: Vec<String>,
+}
+
+/// Discovered workflow summary inside a repository's local bare clone.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RepoWorkflowInfoDto {
+    pub file: String,
+    pub name: String,
+    pub jobs: Vec<String>,
+    pub inputs: Vec<RepoWorkflowInputDto>,
+}
+
+/// Zero-network catalog discovered from a project's local bare repository.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RepoCatalogDto {
+    pub repo: String,
+    pub bare_exists: bool,
+    pub default_branch: String,
+    pub branches: Vec<String>,
+    pub tags: Vec<String>,
+    pub workflows: Vec<RepoWorkflowInfoDto>,
 }
 
 /// Masked GitHub PAT status returned by `GET /api/v1/admin/github-pat` (never contains plaintext token).

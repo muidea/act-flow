@@ -1,11 +1,75 @@
 /* ActFlow Web Management Console — Form Drafts, Validation & Reset State Machine
- * Enforces env:HOST_ENV_NAME secret reference syntax (zero plaintext secrets)
- * and guarantees complete draft reset on modal close/cancel/submit.
+ * Enforces env:HOST_ENV_NAME secret reference syntax (zero plaintext secrets),
+ * blocks dangerous/reserved global runtime env vars, and guarantees complete draft reset.
  */
 
 export const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 export const ENV_REF_RE = /^env:[A-Za-z_][A-Za-z0-9_]*$/;
+export const UPPER_ENV_KEY_RE = /^[A-Z_][A-Z0-9_]*$/;
 export const VALID_FORK_POLICIES = Object.freeze(['skip', 'require_manual', 'allow_no_secrets']);
+
+export const BLOCKED_ENV_KEYS = Object.freeze([
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH',
+  'BASH_ENV',
+  'ENV',
+  'NODE_OPTIONS',
+]);
+
+export const RESERVED_ENV_KEYS = Object.freeze([
+  'ACTIONS_RUNTIME_TOKEN',
+  'ACTIONS_RUNTIME_URL',
+  'ACTIONS_RESULTS_URL',
+  'ACTIONS_CACHE_URL',
+  'ACTIONS_CACHE_SERVICE_V2',
+]);
+
+const SENSITIVE_ENV_RE = /TOKEN|PASSWORD|SECRET|KEY/i;
+
+export function isSensitiveEnvName(key) {
+  return SENSITIVE_ENV_RE.test(String(key || '').trim());
+}
+
+export function isReservedEnvKey(key) {
+  const upper = String(key || '').trim().toUpperCase();
+  return (
+    RESERVED_ENV_KEYS.includes(upper) ||
+    upper.startsWith('GITHUB_') ||
+    upper.startsWith('RUNNER_')
+  );
+}
+
+export function isBlockedEnvKey(key) {
+  const upper = String(key || '').trim().toUpperCase();
+  return (
+    BLOCKED_ENV_KEYS.includes(upper) ||
+    upper.startsWith('LD_') ||
+    upper.startsWith('DYLD_')
+  );
+}
+
+export function checkGlobalEnvKeyWarning(rawKey) {
+  const key = String(rawKey || '').trim();
+  if (!key) return null;
+  if (isBlockedEnvKey(key)) {
+    return { level: 'error', message: `安全策略禁止设置危险环境变量：${key}` };
+  }
+  if (isReservedEnvKey(key)) {
+    return { level: 'error', message: `安全策略禁止覆盖内置保留环境变量：${key}` };
+  }
+  if (!UPPER_ENV_KEY_RE.test(key)) {
+    return { level: 'error', message: '变量名仅支持 [A-Z_][A-Z0-9_]*（大写字母、数字与下划线）' };
+  }
+  if (isSensitiveEnvName(key)) {
+    return {
+      level: 'warn',
+      message: '键名含敏感词（TOKEN/PASSWORD/SECRET/KEY），建议改用「托管 Secrets 池」以防止明文落入日志',
+    };
+  }
+  return null;
+}
 
 function isValidRepoSegment(seg) {
   return Boolean(seg) && seg !== '.' && seg !== '..' && /^[A-Za-z0-9_.-]+$/.test(seg);
@@ -120,9 +184,94 @@ export function formatKvLines(map) {
     .join('\n');
 }
 
+export function kvMapToList(map) {
+  return Object.entries(map || {}).map(([key, value]) => ({
+    key,
+    value: String(value == null ? '' : value),
+  }));
+}
+
+export function kvListToMap(list, label, opts = {}) {
+  const map = {};
+  const errors = [];
+  const requireEnvPrefix = Boolean(opts.requireEnvPrefix);
+  for (let i = 0; i < (list || []).length; i += 1) {
+    const row = list[i] || {};
+    const key = String(row.key || '').trim();
+    const val = String(row.value || '').trim();
+    if (!key && !val) continue;
+    if (!key) {
+      errors.push(`${label} 第 ${i + 1} 行键名不能为空`);
+      continue;
+    }
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      errors.push(`${label} 键名 "${key}" 不合法`);
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(map, key)) {
+      errors.push(`${label} 键名重复：${key}`);
+      continue;
+    }
+    if (requireEnvPrefix && !ENV_REF_RE.test(val)) {
+      errors.push(`安全红线：${label} "${key}" 仅允许 env:HOST_ENV_NAME 引用格式，严禁填写明文密钥`);
+      continue;
+    }
+    map[key] = val;
+  }
+  return { map, errors };
+}
+
 export function formatEnvironmentsJson(envs) {
   if (!envs || typeof envs !== 'object' || Object.keys(envs).length === 0) return '';
   return JSON.stringify(envs, null, 2);
+}
+
+export function environmentsMapToList(envs) {
+  return Object.entries(envs || {}).map(([name, cfg]) => ({
+    name,
+    require_approval: Boolean(cfg && cfg.require_approval),
+    varsText: formatKvLines((cfg && cfg.vars) || {}),
+    secretRefsText: formatKvLines((cfg && cfg.secrets) || {}),
+  }));
+}
+
+export function environmentsListToMap(list) {
+  const map = {};
+  const errors = [];
+  for (let i = 0; i < (list || []).length; i += 1) {
+    const item = list[i] || {};
+    const name = String(item.name || '').trim();
+    if (!name) {
+      errors.push(`环境 #${i + 1} 名称不能为空`);
+      continue;
+    }
+    if (!/^[A-Za-z0-9_.-]+$/.test(name)) {
+      errors.push(`环境名 "${name}" 不合法`);
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(map, name)) {
+      errors.push(`环境名称重复：${name}`);
+      continue;
+    }
+    const varsRes = parseKvLines(item.varsText);
+    const secRes = parseKvLines(item.secretRefsText);
+    varsRes.errors.forEach((e) => errors.push(`环境 "${name}" Vars：${e}`));
+    secRes.errors.forEach((e) => errors.push(`环境 "${name}" Secrets：${e}`));
+    const cleanSecrets = {};
+    for (const [sk, sv] of Object.entries(secRes.map)) {
+      if (!ENV_REF_RE.test(sv)) {
+        errors.push(`安全红线：环境 "${name}" 的 Secret "${sk}" 仅允许 env:HOST_ENV_NAME 引用格式`);
+      } else {
+        cleanSecrets[sk] = sv;
+      }
+    }
+    map[name] = {
+      require_approval: Boolean(item.require_approval),
+      vars: varsRes.map,
+      secrets: cleanSecrets,
+    };
+  }
+  return { map, errors };
 }
 
 export function createProjectDraft(existing) {
@@ -137,14 +286,20 @@ export function createProjectDraft(existing) {
       fork_pr_policy: 'skip',
       workflowsText: '',
       cancel_in_progress: true,
+      kvEditorMode: 'visual',
+      secretRefsList: [],
+      varsList: [],
       secretRefsText: '',
       varsText: '',
+      envEditorMode: 'visual',
+      environmentsList: [],
       environmentsText: '',
       config_version: 0,
       dirty: false,
       errors: [],
     };
   }
+  const envsMap = existing.environments || {};
   return {
     mode: 'edit',
     repo: existing.repo,
@@ -155,9 +310,14 @@ export function createProjectDraft(existing) {
     fork_pr_policy: existing.fork_pr_policy || 'skip',
     workflowsText: (existing.workflows || []).join(', '),
     cancel_in_progress: Boolean(existing.cancel_in_progress),
+    kvEditorMode: 'visual',
+    secretRefsList: kvMapToList(existing.secret_refs || {}),
+    varsList: kvMapToList(existing.vars || {}),
     secretRefsText: formatKvLines(existing.secret_refs || {}),
     varsText: formatKvLines(existing.vars || {}),
-    environmentsText: formatEnvironmentsJson(existing.environments || {}),
+    envEditorMode: 'visual',
+    environmentsList: environmentsMapToList(envsMap),
+    environmentsText: formatEnvironmentsJson(envsMap),
     config_version: Number(existing.config_version || 1),
     dirty: false,
     errors: [],
@@ -182,63 +342,79 @@ export function validateProjectDraft(draft) {
     errors.push('非法的 Fork PR 安全策略');
   }
 
-  const secretParsed = parseKvLines(draft.secretRefsText);
-  for (const err of secretParsed.errors) {
-    errors.push(`Secrets 引用：${err}`);
-  }
-  for (const [k, v] of Object.entries(secretParsed.map)) {
-    if (!ENV_REF_RE.test(v)) {
-      errors.push(`安全红线：Secret "${k}" 仅允许 env:HOST_ENV_NAME 引用格式，严禁填写明文密钥`);
-    }
-  }
-
-  const varsParsed = parseKvLines(draft.varsText);
-  for (const err of varsParsed.errors) {
-    errors.push(`Vars 变量：${err}`);
-  }
-
-  const environments = {};
-  const rawEnvs = String(draft.environmentsText || '').trim();
-  if (rawEnvs) {
-    try {
-      const parsed = JSON.parse(rawEnvs);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        errors.push('受保护环境配置必须为 JSON 对象（例如 {"production":{"require_approval":true}}）');
-      } else {
-        for (const [envName, cfg] of Object.entries(parsed)) {
-          if (!/^[A-Za-z0-9_.-]+$/.test(envName)) {
-            errors.push(`环境名 "${envName}" 不合法`);
-            continue;
-          }
-          if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
-            errors.push(`环境 "${envName}" 配置必须为对象`);
-            continue;
-          }
-          const envVars = {};
-          for (const [vk, vv] of Object.entries(cfg.vars || {})) {
-            envVars[vk] = String(vv);
-          }
-          const envSecrets = {};
-          for (const [sk, sv] of Object.entries(cfg.secrets || {})) {
-            const svStr = String(sv);
-            if (!ENV_REF_RE.test(svStr)) {
-              errors.push(
-                `安全红线：环境 "${envName}" 的 Secret "${sk}" 仅允许 env:HOST_ENV_NAME 引用格式`
-              );
-            } else {
-              envSecrets[sk] = svStr;
-            }
-          }
-          environments[envName] = {
-            require_approval: Boolean(cfg.require_approval),
-            vars: envVars,
-            secrets: envSecrets,
-          };
-        }
+  let secretRefsMap = {};
+  let varsMap = {};
+  if (draft.kvEditorMode === 'text') {
+    const secretParsed = parseKvLines(draft.secretRefsText);
+    for (const err of secretParsed.errors) errors.push(`Secrets 引用：${err}`);
+    for (const [k, v] of Object.entries(secretParsed.map)) {
+      if (!ENV_REF_RE.test(v)) {
+        errors.push(`安全红线：Secret "${k}" 仅允许 env:HOST_ENV_NAME 引用格式，严禁填写明文密钥`);
       }
-    } catch (e) {
-      errors.push(`受保护环境 JSON 语法错误：${e.message}`);
     }
+    secretRefsMap = secretParsed.map;
+
+    const varsParsed = parseKvLines(draft.varsText);
+    for (const err of varsParsed.errors) errors.push(`Vars 变量：${err}`);
+    varsMap = varsParsed.map;
+  } else {
+    const secListRes = kvListToMap(draft.secretRefsList, 'Secrets 引用', { requireEnvPrefix: true });
+    secListRes.errors.forEach((e) => errors.push(e));
+    secretRefsMap = secListRes.map;
+
+    const varListRes = kvListToMap(draft.varsList, 'Vars 变量', { requireEnvPrefix: false });
+    varListRes.errors.forEach((e) => errors.push(e));
+    varsMap = varListRes.map;
+  }
+
+  let environments = {};
+  if (draft.envEditorMode === 'json') {
+    const rawEnvs = String(draft.environmentsText || '').trim();
+    if (rawEnvs) {
+      try {
+        const parsed = JSON.parse(rawEnvs);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          errors.push('受保护环境配置必须为 JSON 对象（例如 {"production":{"require_approval":true}}）');
+        } else {
+          for (const [envName, cfg] of Object.entries(parsed)) {
+            if (!/^[A-Za-z0-9_.-]+$/.test(envName)) {
+              errors.push(`环境名 "${envName}" 不合法`);
+              continue;
+            }
+            if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+              errors.push(`环境 "${envName}" 配置必须为对象`);
+              continue;
+            }
+            const envVars = {};
+            for (const [vk, vv] of Object.entries(cfg.vars || {})) {
+              envVars[vk] = String(vv);
+            }
+            const envSecrets = {};
+            for (const [sk, sv] of Object.entries(cfg.secrets || {})) {
+              const svStr = String(sv);
+              if (!ENV_REF_RE.test(svStr)) {
+                errors.push(
+                  `安全红线：环境 "${envName}" 的 Secret "${sk}" 仅允许 env:HOST_ENV_NAME 引用格式`
+                );
+              } else {
+                envSecrets[sk] = svStr;
+              }
+            }
+            environments[envName] = {
+              require_approval: Boolean(cfg.require_approval),
+              vars: envVars,
+              secrets: envSecrets,
+            };
+          }
+        }
+      } catch (e) {
+        errors.push(`受保护环境 JSON 语法错误：${e.message}`);
+      }
+    }
+  } else {
+    const envRes = environmentsListToMap(draft.environmentsList);
+    envRes.errors.forEach((e) => errors.push(e));
+    environments = envRes.map;
   }
 
   return {
@@ -253,23 +429,25 @@ export function validateProjectDraft(draft) {
       fork_pr_policy: draft.fork_pr_policy,
       workflows: parseCsvList(draft.workflowsText),
       cancel_in_progress: Boolean(draft.cancel_in_progress),
-      secret_refs: secretParsed.map,
-      vars: varsParsed.map,
+      secret_refs: secretRefsMap,
+      vars: varsMap,
       environments,
       config_version: Number(draft.config_version || 0),
     },
   };
 }
 
-export function createTriggerDraft(repo) {
+export function createTriggerDraft(preset) {
+  const p = typeof preset === 'string' ? { repo: preset } : preset || {};
   return {
-    repo: repo || '',
-    target_kind: 'branch',
-    target_value: 'main',
-    workflow: '',
-    job: '',
-    matrixText: '',
-    report_status: true,
+    repo: p.repo || '',
+    target_kind: p.target_kind || 'branch',
+    target_value: p.target_value || 'main',
+    workflow: p.workflow || '',
+    job: p.job || '',
+    matrixText: p.matrixText || '',
+    inputs: { ...(p.inputs || {}) },
+    report_status: p.report_status !== undefined ? Boolean(p.report_status) : false,
     dirty: false,
     errors: [],
   };
@@ -301,6 +479,10 @@ export function validateTriggerDraft(draft) {
       matrix[pair.slice(0, idx).trim()] = pair.slice(idx + 1).trim();
     }
   }
+  const inputs = {};
+  for (const [k, v] of Object.entries(draft.inputs || {})) {
+    if (v !== undefined && v !== null) inputs[k] = String(v);
+  }
 
   return {
     valid: errors.length === 0,
@@ -312,8 +494,34 @@ export function validateTriggerDraft(draft) {
       workflow: String(draft.workflow || '').trim() || null,
       job: String(draft.job || '').trim() || null,
       matrix,
+      inputs,
       report_status: Boolean(draft.report_status),
     },
+  };
+}
+
+export function createApprovalDraft(approval, action) {
+  return {
+    job_run_id: approval?.job_run_id || '',
+    action: action === 'reject' ? 'reject' : 'approve',
+    environment_name: approval?.environment_name || '',
+    repo: approval?.repo || '',
+    workflow_name: approval?.workflow_name || '',
+    job_display_name: approval?.job_display_name || '',
+    note: '',
+    submitting: false,
+    errors: [],
+  };
+}
+
+export function createPruneDraft() {
+  return {
+    scope: 'expired',
+    repo: 'all',
+    max_age_days: '14',
+    purge_orphans: true,
+    submitting: false,
+    errors: [],
   };
 }
 
@@ -347,11 +555,106 @@ export function validateGithubPatDraft(draft) {
   };
 }
 
+export function createHostSecretDraft(existing, presetMode) {
+  const key = (existing && existing.key) || '';
+  const mode =
+    presetMode || (existing && existing.source === 'missing' ? 'fill' : existing ? 'edit' : 'create');
+  return {
+    mode,
+    isKeyLocked: mode === 'fill' || mode === 'edit',
+    key,
+    value: '',
+    description: (existing && existing.source !== 'missing' && existing.description) || '',
+    saving: false,
+    errors: [],
+  };
+}
+
+export function validateHostSecretDraft(draft) {
+  const errors = [];
+  const key = String(draft?.key || '').trim();
+  const value = String(draft?.value || '');
+  const description = String(draft?.description || '').trim();
+  if (!key) {
+    errors.push('宿主机 Secret 键名不能为空');
+  } else if (!UPPER_ENV_KEY_RE.test(key)) {
+    errors.push('键名仅支持 [A-Z_][A-Z0-9_]*（全大写字母、数字、下划线）');
+  }
+  if (!value) {
+    errors.push('请输入 Secret 密文值');
+  } else if (/[\s\x00-\x1f\x7f]/.test(value)) {
+    errors.push('Secret 值不能包含空白或控制字符');
+  }
+  return {
+    valid: errors.length === 0,
+    errors,
+    payload: { key, value, description },
+  };
+}
+
+export function createGlobalEnvDraft(existing) {
+  return existing
+    ? {
+        mode: 'edit',
+        key: existing.key,
+        value: existing.value || '',
+        scope: existing.scope || 'all',
+        description: existing.description || '',
+        saving: false,
+        errors: [],
+      }
+    : {
+        mode: 'create',
+        key: '',
+        value: '',
+        scope: 'all',
+        description: '',
+        saving: false,
+        errors: [],
+      };
+}
+
+export function validateGlobalEnvDraft(draft) {
+  const errors = [];
+  const key = String(draft?.key || '').trim();
+  const value = String(draft?.value || '');
+  const scope = String(draft?.scope || 'all');
+  const description = String(draft?.description || '').trim();
+  if (!key) {
+    errors.push('环境变量名不能为空');
+  } else if (isBlockedEnvKey(key)) {
+    errors.push(`安全策略禁止设置危险环境变量：${key}`);
+  } else if (isReservedEnvKey(key)) {
+    errors.push(`安全策略禁止覆盖内置保留环境变量：${key}`);
+  } else if (!UPPER_ENV_KEY_RE.test(key)) {
+    errors.push('变量名仅支持 [A-Z_][A-Z0-9_]*（全大写字母、数字、下划线）');
+  }
+  if (!['all', 'host', 'docker'].includes(scope)) {
+    errors.push('作用域仅支持 all / host / docker');
+  }
+  if (/[\r\n]/.test(value)) {
+    errors.push('变量值不能包含换行符');
+  }
+  const warnings = isSensitiveEnvName(key)
+    ? [`${key} 含敏感词命名，建议改用「托管 Secrets 池」`]
+    : [];
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    payload: { key, value, scope, description },
+  };
+}
+
 export function createDraftStore() {
   let state = {
     project: null,
     trigger: null,
+    approval: null,
+    prune: null,
     githubPat: null,
+    hostSecret: null,
+    globalEnv: null,
     authToken: '',
     authError: '',
     confirmPurgeBareRepo: false,
@@ -364,19 +667,39 @@ export function createDraftStore() {
       state.project = createProjectDraft(existing);
       return state.project;
     },
-    openTrigger(repo) {
-      state.trigger = createTriggerDraft(repo);
+    openTrigger(preset) {
+      state.trigger = createTriggerDraft(preset);
       return state.trigger;
+    },
+    openApproval(approval, action) {
+      state.approval = createApprovalDraft(approval, action);
+      return state.approval;
+    },
+    openPrune() {
+      state.prune = createPruneDraft();
+      return state.prune;
     },
     openGithubPat() {
       state.githubPat = createGithubPatDraft();
       return state.githubPat;
     },
+    openHostSecret(existing, presetMode) {
+      state.hostSecret = createHostSecretDraft(existing, presetMode);
+      return state.hostSecret;
+    },
+    openGlobalEnv(existing) {
+      state.globalEnv = createGlobalEnvDraft(existing);
+      return state.globalEnv;
+    },
     resetAll() {
       state = {
         project: null,
         trigger: null,
+        approval: null,
+        prune: null,
         githubPat: null,
+        hostSecret: null,
+        globalEnv: null,
         authToken: '',
         authError: '',
         confirmPurgeBareRepo: false,

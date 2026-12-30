@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use actflow_proto::{EventName, TakeoverConfig, component_id, validate_repo_slug};
+use actflow_proto::{
+    EventName, RepoCatalogDto, RepoWorkflowInfoDto, RepoWorkflowInputDto, TakeoverConfig,
+    component_id, validate_repo_slug,
+};
 use base64::Engine;
 use modorch::prelude::*;
 use modorch::{FrameworkError, FrameworkResult, ServicePublisher};
@@ -691,6 +694,108 @@ impl GitPoolService {
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
+    }
+
+    /// Zero-network catalog discovery of branches, tags, workflows, jobs, and `workflow_dispatch.inputs`
+    /// directly from a project's local bare repository.
+    pub fn discover_repo_catalog(&self, repo: &str) -> Result<RepoCatalogDto, GitError> {
+        let bare = self.bare_repo_path(repo)?;
+        if !bare.exists() {
+            return Ok(RepoCatalogDto {
+                repo: repo.to_string(),
+                bare_exists: false,
+                default_branch: "main".to_string(),
+                branches: Vec::new(),
+                tags: Vec::new(),
+                workflows: Vec::new(),
+            });
+        }
+
+        let list_refs = |prefix: &str| -> Vec<String> {
+            let mut cmd = self.git_cmd(false);
+            cmd.arg("-C").arg(&bare).args([
+                "for-each-ref",
+                "--sort=-committerdate",
+                "--format=%(refname:short)",
+                prefix,
+            ]);
+            self.run_git(cmd, "git for-each-ref")
+                .map(|out| {
+                    out.lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(50)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        let branches = list_refs("refs/heads");
+        let tags = list_refs("refs/tags");
+        let detected = self.detect_default_branch(repo);
+        let detected_short = detected.strip_prefix("refs/heads/").unwrap_or(&detected);
+        let default_branch = if branches.iter().any(|b| b == detected_short) {
+            detected_short.to_string()
+        } else {
+            branches
+                .first()
+                .cloned()
+                .unwrap_or_else(|| detected_short.to_string())
+        };
+
+        let mut workflows = Vec::new();
+        if let Ok(head_sha) =
+            self.resolve_ref_to_commit(repo, &format!("refs/heads/{default_branch}"))
+            && let Ok(files) = self.read_bare_workflows(repo, &head_sha, &[])
+        {
+            for (file, yaml) in files {
+                let Ok(ir) = actflow_workflow::WorkflowIr::parse_yaml(&yaml) else {
+                    continue;
+                };
+                let name = ir.display_name(&file).to_string();
+                let jobs = ir.jobs.keys().cloned().collect();
+                let inputs = ir
+                    .on
+                    .get("workflow_dispatch")
+                    .map(|spec| {
+                        spec.inputs
+                            .iter()
+                            .map(|(inp_name, inp)| RepoWorkflowInputDto {
+                                name: inp_name.clone(),
+                                input_type: inp
+                                    .value_type
+                                    .clone()
+                                    .unwrap_or_else(|| "string".to_string()),
+                                default_value: inp
+                                    .default
+                                    .as_ref()
+                                    .map(actflow_workflow::value_to_string)
+                                    .unwrap_or_default(),
+                                required: inp.required,
+                                description: inp.description.clone().unwrap_or_default(),
+                                options: inp.options.clone(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                workflows.push(RepoWorkflowInfoDto {
+                    file,
+                    name,
+                    jobs,
+                    inputs,
+                });
+            }
+        }
+
+        Ok(RepoCatalogDto {
+            repo: repo.to_string(),
+            bare_exists: true,
+            default_branch,
+            branches,
+            tags,
+            workflows,
+        })
     }
 
     /// Remove a transient worktree directory and prune bare-repo worktree bookkeeping.

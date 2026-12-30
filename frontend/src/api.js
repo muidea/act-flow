@@ -93,6 +93,17 @@ export function formatBytes(bytes) {
   return `${n} B`;
 }
 
+export function formatDurationMs(startMs, endMs) {
+  if (!startMs) return '-';
+  const ms = Math.max(0, (endMs || Date.now()) - Number(startMs));
+  if (ms < 1000) return `${ms}ms`;
+  const totalSec = ms / 1000;
+  if (totalSec < 60) return `${totalSec.toFixed(1)}s`;
+  const m = Math.floor(totalSec / 60);
+  const s = Math.round(totalSec % 60);
+  return `${m}m ${s}s`;
+}
+
 export function formatRelativeMs(tsMs) {
   if (!tsMs) return '-';
   const diffSec = Math.max(0, Math.floor((Date.now() - Number(tsMs)) / 1000));
@@ -102,12 +113,20 @@ export function formatRelativeMs(tsMs) {
   return `${Math.floor(diffSec / 86400)} 天前`;
 }
 
+export function formatClock(tsMs) {
+  if (!tsMs) return '-';
+  const d = new Date(tsMs);
+  const pad = (x) => String(x).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 export const api = {
   ping: () => apiRequest('/api/v1/readonly/ping'),
   login: (token) => apiRequest('/api/v1/auth/login', { method: 'POST', body: { token } }),
   logout: () => apiRequest('/api/v1/auth/logout', { method: 'POST' }),
   overview: () => apiRequest('/api/v1/admin/overview'),
   listProjects: () => apiRequest('/api/v1/admin/projects'),
+  getProjectCatalog: (repo) => apiRequest(`/api/v1/admin/projects/${repo}/catalog`),
   createProject: (body) => apiRequest('/api/v1/admin/projects', { method: 'POST', body }),
   updateProject: (repo, body) => apiRequest(`/api/v1/admin/projects/${repo}`, { method: 'PUT', body }),
   toggleProject: (repo) => apiRequest(`/api/v1/admin/projects/${repo}/toggle`, { method: 'PATCH' }),
@@ -148,6 +167,16 @@ export const api = {
   pruneStorage: (body) => apiRequest('/api/v1/admin/storage/prune', { method: 'POST', body }),
   getRunnerConfig: () => apiRequest('/api/v1/admin/runner-config'),
   runDoctor: () => apiRequest('/api/v1/admin/doctor', { method: 'POST' }),
+  listHostSecrets: () => apiRequest('/api/v1/admin/secrets'),
+  saveHostSecret: (key, body) =>
+    apiRequest(`/api/v1/admin/secrets/${encodeURIComponent(key)}`, { method: 'PUT', body }),
+  deleteHostSecret: (key) =>
+    apiRequest(`/api/v1/admin/secrets/${encodeURIComponent(key)}`, { method: 'DELETE' }),
+  listRuntimeEnv: () => apiRequest('/api/v1/admin/runtime-env'),
+  saveRuntimeEnv: (key, body) =>
+    apiRequest(`/api/v1/admin/runtime-env/${encodeURIComponent(key)}`, { method: 'PUT', body }),
+  deleteRuntimeEnv: (key) =>
+    apiRequest(`/api/v1/admin/runtime-env/${encodeURIComponent(key)}`, { method: 'DELETE' }),
   getGithubPat: () => apiRequest('/api/v1/admin/github-pat'),
   saveGithubPat: (body) => apiRequest('/api/v1/admin/github-pat', { method: 'PUT', body }),
   clearGithubPat: () => apiRequest('/api/v1/admin/github-pat', { method: 'DELETE' }),

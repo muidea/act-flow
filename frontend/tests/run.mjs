@@ -10,15 +10,27 @@ import {
   apiRequest,
   buildRequestHeaders,
   formatBytes,
+  formatClock,
+  formatDurationMs,
   getStatusMeta,
 } from '../src/api.js';
 import {
+  BLOCKED_ENV_KEYS,
+  checkGlobalEnvKeyWarning,
   createDraftStore,
   createGithubPatDraft,
+  createGlobalEnvDraft,
+  createHostSecretDraft,
   createProjectDraft,
   createTriggerDraft,
+  environmentsListToMap,
+  environmentsMapToList,
+  kvListToMap,
+  kvMapToList,
   normalizeRepoInput,
   validateGithubPatDraft,
+  validateGlobalEnvDraft,
+  validateHostSecretDraft,
   validateProjectDraft,
   validateTriggerDraft,
 } from '../src/drafts.js';
@@ -48,26 +60,46 @@ assert.deepEqual(Object.keys(JOB_STATUS_META), [
 assert.equal(getStatusMeta('workflow', 'UnknownState').cls, 'badge-unknown');
 assert.equal(getStatusMeta('job', 'WaitingApproval').cls, 'badge-waiting-approval');
 assert.equal(getStatusMeta('job', 'Preparing').cls, 'badge-preparing');
+assert.equal(formatDurationMs(1000, 1500), '500ms');
+assert.equal(formatDurationMs(0, 65000), '-');
+assert.equal(formatDurationMs(1000, 66000), '1m 5s');
+assert.match(formatClock(Date.now()), /^\d{2}:\d{2}:\d{2}$/);
 
-// 2. Drafts validation & security invariants (zero plaintext secret)
+// 2. Drafts validation & security invariants (visual + text/json modes, zero plaintext secret)
 const badProj = createProjectDraft(null);
 badProj.repo = 'example-org/demo';
+badProj.kvEditorMode = 'text';
 badProj.secretRefsText = 'TOKEN=ghp_plaintext_secret';
 const badRes = validateProjectDraft(badProj);
 assert.equal(badRes.valid, false);
 assert.ok(badRes.errors.some((e) => e.includes('env:HOST_ENV_NAME')));
 
+const badProjVisual = createProjectDraft(null);
+badProjVisual.repo = 'example-org/demo';
+badProjVisual.secretRefsList = [{ key: 'TOKEN', value: 'plaintext_bad' }];
+assert.equal(validateProjectDraft(badProjVisual).valid, false);
+
 const goodProj = createProjectDraft(null);
 goodProj.repo = 'example-org/demo';
 goodProj.branchesText = 'main, release/*';
-goodProj.secretRefsText = 'CARGO_TOKEN=env:LOCAL_CARGO_TOKEN';
-goodProj.varsText = 'CI_TAKEOVER_MODE=true';
+goodProj.secretRefsList = [{ key: 'CARGO_TOKEN', value: 'env:LOCAL_CARGO_TOKEN' }];
+goodProj.varsList = [{ key: 'CI_TAKEOVER_MODE', value: 'true' }];
 const goodRes = validateProjectDraft(goodProj);
 assert.equal(goodRes.valid, true);
 assert.deepEqual(goodRes.payload.secret_refs, { CARGO_TOKEN: 'env:LOCAL_CARGO_TOKEN' });
 assert.deepEqual(goodRes.payload.vars, { CI_TAKEOVER_MODE: 'true' });
 
-// 2b. Phase 2 Environments preservation on edit + plaintext secret rejection inside environments
+// 2a. KV & Environments bidirectional conversion helpers
+assert.deepEqual(kvMapToList({ A: '1' }), [{ key: 'A', value: '1' }]);
+assert.equal(kvListToMap([{ key: 'A', value: '1' }, { key: 'A', value: '2' }], 'Vars').errors.length, 1);
+const envList = environmentsMapToList({
+  staging: { require_approval: true, vars: { RING: 'stg' }, secrets: { K: 'env:LOCAL_K' } },
+});
+assert.equal(envList.length, 1);
+assert.equal(environmentsListToMap(envList).errors.length, 0);
+assert.equal(environmentsListToMap(envList).map.staging.secrets.K, 'env:LOCAL_K');
+
+// 2b. Phase 2 Environments preservation on edit + plaintext secret rejection inside environments (JSON & visual)
 const envProjDraft = createProjectDraft({
   repo: 'example-org/prod-app',
   enabled: true,
@@ -93,6 +125,7 @@ assert.equal(envGood.valid, true);
 assert.equal(envGood.payload.environments.production.require_approval, true);
 assert.equal(envGood.payload.environments.production.secrets.DEPLOY_KEY, 'env:LOCAL_DEPLOY_KEY');
 
+envProjDraft.envEditorMode = 'json';
 envProjDraft.environmentsText = JSON.stringify({
   production: { require_approval: true, secrets: { DEPLOY_KEY: 'plaintext_bad' } },
 });
@@ -146,15 +179,53 @@ const sshProjRes = validateProjectDraft(sshProj);
 assert.equal(sshProjRes.valid, true);
 assert.equal(sshProjRes.payload.repo, 'muidea/magicDataHub');
 
-// 3. Draft store reset on modal close/cancel
+// 2d. Managed Host Secrets & Global Runtime Env drafts validation
+const secBadKey = createHostSecretDraft(null, 'create');
+secBadKey.key = 'bad-key';
+secBadKey.value = 'abc';
+assert.equal(validateHostSecretDraft(secBadKey).valid, false);
+const secBadVal = createHostSecretDraft({ key: 'LOCAL_DOCKER_USER', source: 'missing' }, 'fill');
+secBadVal.value = 'has space';
+assert.equal(validateHostSecretDraft(secBadVal).valid, false);
+const secGood = createHostSecretDraft({ key: 'LOCAL_DOCKER_USER', source: 'missing' }, 'fill');
+secGood.value = 'demo-user-value';
+secGood.description = 'DockerHub user';
+assert.equal(validateHostSecretDraft(secGood).valid, true);
+assert.equal(secGood.isKeyLocked, true);
+
+for (const blocked of BLOCKED_ENV_KEYS.concat(['LD_AUDIT', 'GITHUB_TOKEN', 'RUNNER_TEMP', 'ACTIONS_RUNTIME_TOKEN'])) {
+  const d = createGlobalEnvDraft(null);
+  d.key = blocked;
+  d.value = 'x';
+  assert.equal(validateGlobalEnvDraft(d).valid, false, `expected blocked env key ${blocked}`);
+  assert.equal(checkGlobalEnvKeyWarning(blocked)?.level, 'error');
+}
+const envWarn = createGlobalEnvDraft(null);
+envWarn.key = 'MY_API_TOKEN';
+envWarn.value = 'val';
+envWarn.scope = 'docker';
+const envWarnRes = validateGlobalEnvDraft(envWarn);
+assert.equal(envWarnRes.valid, true);
+assert.equal(envWarnRes.warnings.length, 1);
+assert.equal(checkGlobalEnvKeyWarning('MY_API_TOKEN')?.level, 'warn');
+
+// 3. Draft store full reset on modal close/cancel
 const store = createDraftStore();
 store.openProject(null);
 store.openGithubPat().token = 'ghp_ephemeral_token_123456';
+store.openHostSecret(null, 'create').value = 'ephemeral_sec';
+store.openGlobalEnv(null).key = 'TZ';
+store.openApproval({ job_run_id: 'j1', environment_name: 'prod', repo: 'a/b' }, 'approve');
+store.openPrune();
 store.getState().authToken = 'ephemeral';
 store.getState().confirmPurgeBareRepo = true;
 store.resetAll();
 assert.equal(store.getState().project, null);
 assert.equal(store.getState().githubPat, null);
+assert.equal(store.getState().hostSecret, null);
+assert.equal(store.getState().globalEnv, null);
+assert.equal(store.getState().approval, null);
+assert.equal(store.getState().prune, null);
 assert.equal(store.getState().authToken, '');
 assert.equal(store.getState().confirmPurgeBareRepo, false);
 
@@ -171,27 +242,31 @@ const okPatRes = validateGithubPatDraft(okPat);
 assert.equal(okPatRes.valid, true);
 assert.deepEqual(okPatRes.payload, { token: 'ghp_valid_1234567890', verify: false });
 
-// 4. Trigger validation
+// 4. Trigger validation (with workflow_dispatch inputs)
 const badTrig = createTriggerDraft('example-org/demo');
 badTrig.target_kind = 'pr';
 badTrig.target_value = 'abc';
 assert.equal(validateTriggerDraft(badTrig).valid, false);
 
-const goodTrig = createTriggerDraft('example-org/demo');
-goodTrig.target_kind = 'pr';
-goodTrig.target_value = '42';
+const goodTrig = createTriggerDraft({
+  repo: 'example-org/demo',
+  target_kind: 'pr',
+  target_value: '42',
+  workflow: '.github/workflows/release.yml',
+  inputs: { push: 'false', target: 'linux' },
+});
 goodTrig.matrixText = 'os=ubuntu-latest';
 const trigRes = validateTriggerDraft(goodTrig);
 assert.equal(trigRes.valid, true);
 assert.deepEqual(trigRes.payload.matrix, { os: 'ubuntu-latest' });
+assert.deepEqual(trigRes.payload.inputs, { push: 'false', target: 'linux' });
 
 // 5. API CSRF header injection & normalized errors
-const postHeaders = buildRequestHeaders('POST');
-assert.equal(postHeaders['X-ActFlow-Admin'], '1');
+assert.equal(buildRequestHeaders('POST')['X-ActFlow-Admin'], '1');
 assert.equal(buildRequestHeaders('PUT')['X-ActFlow-Admin'], '1');
+assert.equal(buildRequestHeaders('PATCH')['X-ActFlow-Admin'], '1');
 assert.equal(buildRequestHeaders('DELETE')['X-ActFlow-Admin'], '1');
-const getHeaders = buildRequestHeaders('GET');
-assert.equal(getHeaders['X-ActFlow-Admin'], undefined);
+assert.equal(buildRequestHeaders('GET')['X-ActFlow-Admin'], undefined);
 
 await assert.rejects(
   () =>
@@ -210,13 +285,15 @@ await assert.rejects(
   (err) => err instanceof ApiError && err.code === 'FORBIDDEN_READONLY' && err.status === 403
 );
 
-// 6. Zero-inline CSP & zero inline style check across all production frontend files
+// 6. Zero-inline CSP, zero inline style attr & zero inline script check across all production frontend files
 const inlineHandlerRe = /<[a-z][^>]*[\s]+on[a-z]+[\s]*=/i;
 const inlineStyleAttrRe = /<[a-z][^>]*[\s]+style[\s]*=/i;
+const inlineScriptRe = /<script(?![^>]*\bsrc=)[^>]*>/i;
 for (const rel of ['index.html', 'src/api.js', 'src/drafts.js', 'src/app.js']) {
   const txt = fs.readFileSync(path.join(frontendRoot, rel), 'utf8');
   assert.ok(!inlineHandlerRe.test(txt), `inline event handler found in ${rel}`);
   assert.ok(!inlineStyleAttrRe.test(txt), `inline style attribute found in ${rel}`);
+  assert.ok(!inlineScriptRe.test(txt), `inline script tag found in ${rel}`);
 }
 
 assert.equal(formatBytes(1024 * 1024), '1.0 MiB');
