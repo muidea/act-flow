@@ -1251,7 +1251,8 @@ async fn twirp_cache_finalize(
         pb::write_int64(&mut out, 2, entry_id);
         protobuf_response(out)
     } else {
-        Json(serde_json::json!({ "ok": entry_id > 0, "entry_id": entry_id })).into_response()
+        Json(serde_json::json!({ "ok": entry_id > 0, "entry_id": entry_id.to_string() }))
+            .into_response()
     }
 }
 
@@ -1515,7 +1516,7 @@ async fn twirp_artifact_create(
             } else {
                 Json(serde_json::json!({
                     "ok": true,
-                    "artifact_id": artifact_id,
+                    "artifact_id": artifact_id.to_string(),
                     "signed_upload_url": url
                 }))
                 .into_response()
@@ -1601,7 +1602,7 @@ async fn twirp_artifact_finalize(
         pb::write_int64(&mut out, 2, artifact_id);
         protobuf_response(out)
     } else {
-        Json(serde_json::json!({ "ok": artifact_id > 0, "artifact_id": artifact_id }))
+        Json(serde_json::json!({ "ok": artifact_id > 0, "artifact_id": artifact_id.to_string() }))
             .into_response()
     }
 }
@@ -1753,9 +1754,35 @@ struct BlobQuery {
     blockid: Option<String>,
 }
 
+fn azure_blob_created_response(headers: &HeaderMap, etag_seed: Option<&str>) -> Response {
+    let etag = match etag_seed.filter(|s| !s.is_empty()) {
+        Some(seed) => format!("\"0x{}\"", &seed[..seed.len().min(16)]),
+        None => format!("\"0x{}\"", &Uuid::new_v4().simple().to_string()[..16]),
+    };
+    let last_modified = chrono::Utc::now()
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string();
+    let version = headers
+        .get("x-ms-version")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("2024-11-04");
+    Response::builder()
+        .status(StatusCode::CREATED)
+        .header(header::ETAG, etag)
+        .header(header::LAST_MODIFIED, last_modified)
+        .header("x-ms-request-id", Uuid::new_v4().to_string())
+        .header("x-ms-version", version)
+        .header("x-ms-request-server-encrypted", "true")
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::CREATED.into_response())
+}
+
 async fn blob_cache_upload(
     State(st): State<StubAppState>,
     AxumPath(cache_id): AxumPath<i64>,
+    headers: HeaderMap,
     Query(q): Query<BlobQuery>,
     body: Body,
 ) -> Response {
@@ -1773,9 +1800,9 @@ async fn blob_cache_upload(
             if let Ok(store) = st.store.acquire() {
                 let _ = store.finalize_cache_entry(cache_id, size, &sha);
             }
-            StatusCode::CREATED.into_response()
+            azure_blob_created_response(&headers, Some(&sha))
         }
-        Ok(None) => StatusCode::CREATED.into_response(),
+        Ok(None) => azure_blob_created_response(&headers, None),
         Err(resp) => resp,
     }
 }
@@ -1783,6 +1810,7 @@ async fn blob_cache_upload(
 async fn blob_artifact_upload(
     State(st): State<StubAppState>,
     AxumPath(artifact_id): AxumPath<i64>,
+    headers: HeaderMap,
     Query(q): Query<BlobQuery>,
     body: Body,
 ) -> Response {
@@ -1800,9 +1828,9 @@ async fn blob_artifact_upload(
             if let Ok(store) = st.store.acquire() {
                 let _ = store.finalize_artifact(artifact_id, size, &sha);
             }
-            StatusCode::CREATED.into_response()
+            azure_blob_created_response(&headers, Some(&sha))
         }
-        Ok(None) => StatusCode::CREATED.into_response(),
+        Ok(None) => azure_blob_created_response(&headers, None),
         Err(resp) => resp,
     }
 }
@@ -4289,6 +4317,37 @@ jobs:
               {"Content-Type": "application/json"},
           )
           assert st == 201 and json.loads(body2)["cacheId"] == cid
+          # Also verify Twirp CacheService v2 JSON returns string entry_id & Azure Blob 201 headers
+          st, c_body = req(
+              "POST",
+              "/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry",
+              json.dumps({"key": "bk-blob-1", "version": "ver-bk"}).encode(),
+              {"Content-Type": "application/json"},
+          )
+          assert st == 200, f"twirp create {st}"
+          up_url = json.loads(c_body)["signed_upload_url"]
+          put_req = urllib.request.Request(
+              up_url,
+              data=b"hello buildkit",
+              headers={"x-ms-version": "2024-11-04", "x-ms-blob-type": "BlockBlob"},
+              method="PUT",
+          )
+          with op.open(put_req, timeout=30) as put_resp:
+              assert put_resp.status == 201, f"twirp put {put_resp.status}"
+              hdrs_lc = {k.lower(): v for k, v in put_resp.headers.items()}
+              for req_h in ("etag", "last-modified", "x-ms-request-id", "x-ms-version", "x-ms-request-server-encrypted"):
+                  assert req_h in hdrs_lc, f"missing Azure header {req_h}: {hdrs_lc}"
+              assert hdrs_lc["x-ms-version"] == "2024-11-04"
+              assert hdrs_lc["x-ms-request-server-encrypted"] == "true"
+          st, f_body = req(
+              "POST",
+              "/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload",
+              json.dumps({"key": "bk-blob-1", "size_bytes": 14, "version": "ver-bk"}).encode(),
+              {"Content-Type": "application/json"},
+          )
+          assert st == 200, f"twirp finalize {st}"
+          fin_obj = json.loads(f_body)
+          assert fin_obj["ok"] is True and isinstance(fin_obj["entry_id"], str) and int(fin_obj["entry_id"]) > 0, fin_obj
           print("V1_STREAM_3MIB_OK")
           PY
 "#,
@@ -4378,15 +4437,21 @@ jobs:
             "{lines:?}"
         );
 
-        // Re-reserving the same V1 cache key/version must have deleted the replaced 3 MiB blob
+        // Re-reserving the same V1 cache key/version must have deleted the replaced 3 MiB blob;
+        // only the single finalized Twirp v2 `bk-blob-1` blob (14 bytes) should remain.
         let leftover_v1_bins: Vec<_> = std::fs::read_dir(data_dir.join("cache/blobs"))
             .unwrap()
             .filter_map(Result::ok)
             .filter(|e| e.file_name().to_string_lossy().ends_with(".bin"))
             .collect();
-        assert!(
-            leftover_v1_bins.is_empty(),
-            "replaced v1 cache blob should be deleted on overwrite: {leftover_v1_bins:?}"
+        assert_eq!(
+            leftover_v1_bins.len(),
+            1,
+            "replaced v1 cache blob should be deleted on overwrite, leaving only bk-blob-1: {leftover_v1_bins:?}"
+        );
+        assert_eq!(
+            std::fs::metadata(leftover_v1_bins[0].path()).unwrap().len(),
+            14
         );
 
         // Seed cache & artifact rows directly for Azure Blob single-shot, blocklist, Range, and 413 checks
