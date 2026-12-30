@@ -2130,6 +2130,13 @@ async fn serve_file_with_range(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let total = meta.len();
+    let is_zip_payload = if download_name.is_some() && total >= 4 {
+        let mut magic = [0u8; 4];
+        file.read_exact(&mut magic).await.is_ok()
+            && matches!(&magic, b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
+    } else {
+        false
+    };
 
     let (status, start, end) = if let Some(range_hdr) = headers
         .get(header::RANGE)
@@ -2155,9 +2162,14 @@ async fn serve_file_with_range(
     };
 
     let len = if total == 0 { 0 } else { end - start + 1 };
+    let content_type = if is_zip_payload {
+        "application/zip"
+    } else {
+        "application/octet-stream"
+    };
     let mut resp = Response::builder()
         .status(status)
-        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_TYPE, content_type)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, len.to_string())
         .header("X-Content-Type-Options", "nosniff");
@@ -2168,9 +2180,14 @@ async fn serve_file_with_range(
         );
     }
     if let Some(name) = download_name {
+        let filename = if is_zip_payload && !name.to_ascii_lowercase().ends_with(".zip") {
+            format!("{name}.zip")
+        } else {
+            name.to_string()
+        };
         resp = resp.header(
             header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{name}.zip\""),
+            format!("attachment; filename=\"{filename}\""),
         );
     }
 
@@ -4460,6 +4477,66 @@ jobs:
           signed_url = json.loads(su_body)["signed_url"]
           with op.open(urllib.request.Request(signed_url, method="GET"), timeout=30) as dl_resp:
               assert dl_resp.status == 200 and dl_resp.read() == art_payload
+              dl_hdrs = {k.lower(): v for k, v in dl_resp.headers.items()}
+              assert dl_hdrs["content-type"] == "application/octet-stream", dl_hdrs
+              assert dl_hdrs["content-disposition"] == 'attachment; filename="demo-art"', dl_hdrs
+          # Also verify ZIP magic bytes cause application/zip + .zip filename
+          zip_payload = b"PK\x05\x06" + (b"\x00" * 18)
+          zip_sha = hashlib.sha256(zip_payload).hexdigest()
+          st, zc_body = req(
+              "POST",
+              "/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact",
+              json.dumps({"name": "demo-zip"}).encode(),
+              {"Content-Type": "application/json"},
+          )
+          assert st == 200, f"zip artifact create {st}"
+          zc_obj = json.loads(zc_body)
+          with op.open(
+              urllib.request.Request(
+                  zc_obj["signed_upload_url"],
+                  data=zip_payload,
+                  headers={"x-ms-version": "2024-11-04", "x-ms-blob-type": "BlockBlob"},
+                  method="PUT",
+              ),
+              timeout=30,
+          ) as zip_put_resp:
+              assert zip_put_resp.status == 201, f"zip put {zip_put_resp.status}"
+          st, _ = req(
+              "POST",
+              "/twirp/github.actions.results.api.v1.ArtifactService/FinalizeArtifact",
+              json.dumps({"name": "demo-zip", "size": "22", "hash": f"sha256:{zip_sha}"}).encode(),
+              {"Content-Type": "application/json"},
+          )
+          assert st == 200, f"zip finalize {st}"
+          st, zl_body = req(
+              "POST",
+              "/twirp/github.actions.results.api.v1.ArtifactService/ListArtifacts",
+              json.dumps({"name_filter": "demo-zip"}).encode(),
+              {"Content-Type": "application/json"},
+          )
+          assert st == 200, f"zip list {st}"
+          zart = json.loads(zl_body)["artifacts"][0]
+          st, zsu_body = req(
+              "POST",
+              "/twirp/github.actions.results.api.v1.ArtifactService/GetSignedArtifactURL",
+              json.dumps({
+                  "workflow_run_backend_id": zart["workflow_run_backend_id"],
+                  "workflow_job_run_backend_id": zart["workflow_job_run_backend_id"],
+                  "name": "demo-zip",
+              }).encode(),
+              {"Content-Type": "application/json"},
+          )
+          assert st == 200, f"zip signed url {st}"
+          zurl = json.loads(zsu_body)["signed_url"]
+          with op.open(urllib.request.Request(zurl, method="HEAD"), timeout=30) as zh_resp:
+              zh = {k.lower(): v for k, v in zh_resp.headers.items()}
+              assert zh_resp.status == 200 and zh["content-type"] == "application/zip", zh
+              assert zh["content-disposition"] == 'attachment; filename="demo-zip.zip"', zh
+          with op.open(urllib.request.Request(zurl, method="GET"), timeout=30) as zg_resp:
+              zg = {k.lower(): v for k, v in zg_resp.headers.items()}
+              assert zg_resp.status == 200 and zg["content-type"] == "application/zip", zg
+              assert zg["content-disposition"] == 'attachment; filename="demo-zip.zip"', zg
+              assert zg_resp.read() == zip_payload
           print("V1_STREAM_3MIB_OK")
           PY
 "#,
