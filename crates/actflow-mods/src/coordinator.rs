@@ -1,14 +1,14 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use actflow_proto::{
-    ApprovalStatus, BackendKind, CancelRunMsg, EnvironmentApprovalRecord, ExecuteOnceAck,
-    ExecuteOnceRequest, JobApprovalDecidedMsg, JobCompletedMsg, JobDispatchMsg, JobRunRecord,
-    JobRunStatus, LabelRoute, ManagedProjectRecord, RecoveryPolicy, RunOutcome, StatusReportMsg,
-    TakeoverConfig, TriggerDetectedMsg, TriggerSource, WorkflowEnqueueMsg, WorkflowRunRecord,
-    WorkflowRunStatus, component_id, topic,
+    ApprovalStatus, BackendKind, CancelRunMsg, EnvironmentApprovalRecord, EventName,
+    ExecuteOnceAck, ExecuteOnceRequest, JobApprovalDecidedMsg, JobCompletedMsg, JobDispatchMsg,
+    JobRunRecord, JobRunStatus, LabelRoute, ManagedProjectRecord, RecoveryPolicy, RunOutcome,
+    StatusReportMsg, TakeoverConfig, TriggerDetectedMsg, TriggerSource, WorkflowEnqueueMsg,
+    WorkflowRunRecord, WorkflowRunStatus, component_id, topic,
 };
 use actflow_workflow::{
     CallSecretsPolicy, ExprContext, WorkflowIr, eval_if_condition, expand_matrix,
@@ -640,6 +640,15 @@ impl CoordinatorLaneHandler {
         let _ = self.shared.token_for_run(&msg.run_id);
 
         // Expand Matrix & persist all JobRun instances
+        let selected_logical_ids: BTreeSet<&str> = topo
+            .iter()
+            .filter(|logical_id| {
+                msg.job_filter
+                    .as_ref()
+                    .is_none_or(|filter_job| filter_job == *logical_id)
+            })
+            .map(String::as_str)
+            .collect();
         let mut created_jobs = Vec::new();
         for logical_id in &topo {
             if let Some(filter_job) = &msg.job_filter
@@ -648,6 +657,18 @@ impl CoordinatorLaneHandler {
                 continue;
             }
             let job_spec = &ir.jobs[logical_id];
+            let effective_needs: Vec<String> = job_spec
+                .needs
+                .iter()
+                .filter(|dep| selected_logical_ids.contains(dep.as_str()))
+                .cloned()
+                .collect();
+            let resolved_inputs = build_job_inputs_context(
+                &ir,
+                msg.event_name,
+                &msg.event_payload_json,
+                Some(job_spec),
+            );
             let combos = expand_matrix(job_spec.strategy.as_ref());
             let fail_fast = job_spec.strategy.as_ref().is_none_or(|s| s.fail_fast);
             let max_parallel = job_spec.strategy.as_ref().and_then(|s| s.max_parallel);
@@ -676,8 +697,7 @@ impl CoordinatorLaneHandler {
                 label_ctx.set_scope(
                     "inputs",
                     serde_json::Value::Object(
-                        job_spec
-                            .call_inputs
+                        resolved_inputs
                             .iter()
                             .map(|(k, v)| (k.clone(), v.clone()))
                             .collect(),
@@ -726,7 +746,7 @@ impl CoordinatorLaneHandler {
                     run_id: msg.run_id.clone(),
                     logical_job_id: logical_id.clone(),
                     display_name,
-                    needs: job_spec.needs.clone(),
+                    needs: effective_needs.clone(),
                     matrix_values: matrix_row,
                     fail_fast,
                     max_parallel,
@@ -1020,6 +1040,10 @@ impl CoordinatorLaneHandler {
 
                 // Evaluate job `if:` condition
                 let job_spec = ir.jobs.get(&j.logical_job_id);
+                let resolved_inputs =
+                    build_job_inputs_context(ir, run.event_name, &run.event_payload_json, job_spec);
+                let (ref_short, ref_type) = crate::worker::parse_ref_metadata(&run.ref_name);
+                let repo_owner = run.repo.split('/').next().unwrap_or("");
                 let mut expr_ctx = ExprContext {
                     job_failed: any_need_failed || any_need_cancelled,
                     job_cancelled: run.status == WorkflowRunStatus::Cancelled,
@@ -1030,8 +1054,16 @@ impl CoordinatorLaneHandler {
                     json!({
                         "event_name": run.event_name.as_str(),
                         "ref": run.ref_name,
+                        "ref_name": ref_short,
+                        "ref_type": ref_type,
+                        "repository_owner": repo_owner,
                         "sha": run.checkout_sha,
                         "repository": run.repo,
+                        "event": build_github_event_value(
+                            run.event_name,
+                            &run.event_payload_json,
+                            &resolved_inputs,
+                        ),
                     }),
                 );
                 expr_ctx.set_scope(
@@ -1047,13 +1079,11 @@ impl CoordinatorLaneHandler {
                             .collect(),
                     ),
                 );
-                if let Some(spec) = job_spec
-                    && !spec.call_inputs.is_empty()
-                {
+                if !resolved_inputs.is_empty() {
                     expr_ctx.set_scope(
                         "inputs",
                         serde_json::Value::Object(
-                            spec.call_inputs
+                            resolved_inputs
                                 .iter()
                                 .map(|(k, v)| (k.clone(), v.clone()))
                                 .collect(),
@@ -1282,7 +1312,7 @@ impl CoordinatorLaneHandler {
                     project_vars: merged_vars,
                     project_secret_refs: merged_secrets,
                     environment_name: j.environment_name.clone(),
-                    inputs_context: job_spec.map(|s| s.call_inputs.clone()).unwrap_or_default(),
+                    inputs_context: resolved_inputs,
                 };
 
                 let _ = ctx.event_hub.command(
@@ -1418,6 +1448,65 @@ fn resolve_label_route(
     }
 }
 
+fn build_job_inputs_context(
+    ir: &WorkflowIr,
+    event_name: EventName,
+    event_payload_json: &str,
+    job_spec: Option<&actflow_workflow::JobSpec>,
+) -> BTreeMap<String, serde_json::Value> {
+    let mut inputs = BTreeMap::new();
+    if event_name == EventName::WorkflowDispatch
+        && let Some(wd) = ir.on.get("workflow_dispatch")
+    {
+        for (k, spec) in &wd.inputs {
+            if let Some(def) = &spec.default {
+                inputs.insert(k.clone(), def.clone());
+            }
+        }
+    }
+    if let Ok(payload) = serde_json::from_str::<serde_json::Value>(event_payload_json)
+        && let Some(obj) = payload.get("inputs").and_then(|v| v.as_object())
+    {
+        for (k, v) in obj {
+            inputs.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(spec) = job_spec {
+        for (k, v) in &spec.call_inputs {
+            inputs.insert(k.clone(), v.clone());
+        }
+    }
+    inputs
+}
+
+pub(crate) fn build_github_event_value(
+    event_name: EventName,
+    event_payload_json: &str,
+    inputs: &BTreeMap<String, serde_json::Value>,
+) -> serde_json::Value {
+    let mut event_val =
+        serde_json::from_str::<serde_json::Value>(event_payload_json).unwrap_or_else(|_| json!({}));
+    if event_name == EventName::WorkflowDispatch && !inputs.is_empty() {
+        if !event_val.is_object() {
+            event_val = json!({});
+        }
+        if let Some(root) = event_val.as_object_mut() {
+            let entry = root
+                .entry("inputs".to_string())
+                .or_insert_with(|| json!({}));
+            if !entry.is_object() {
+                *entry = json!({});
+            }
+            if let Some(event_inputs) = entry.as_object_mut() {
+                for (k, v) in inputs {
+                    event_inputs.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    event_val
+}
+
 fn eval_concurrency_group(
     ir: &WorkflowIr,
     repo: &str,
@@ -1494,5 +1583,73 @@ mod tests {
             resolve_label_route(&cfg, "custom-host", Some(BackendKind::Host), false),
             (BackendKind::Host, "wsl-msvc".to_string())
         );
+    }
+
+    #[test]
+    fn build_job_inputs_context_merges_workflow_dispatch_defaults_payload_and_call_inputs() {
+        let ir = WorkflowIr::parse_yaml(
+            r#"
+name: Dispatch Inputs
+on:
+  workflow_dispatch:
+    inputs:
+      plugins:
+        type: string
+        default: "sqlserver,oracle"
+      retries:
+        type: number
+        default: 3
+      push:
+        type: boolean
+        default: false
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"#,
+        )
+        .unwrap();
+
+        let from_defaults = build_job_inputs_context(&ir, EventName::WorkflowDispatch, "{}", None);
+        assert_eq!(
+            from_defaults.get("plugins"),
+            Some(&json!("sqlserver,oracle"))
+        );
+        assert_eq!(from_defaults.get("retries"), Some(&json!(3)));
+        assert_eq!(from_defaults.get("push"), Some(&json!(false)));
+
+        let push_empty = build_job_inputs_context(&ir, EventName::Push, "{}", None);
+        assert!(push_empty.is_empty());
+
+        let with_payload = build_job_inputs_context(
+            &ir,
+            EventName::WorkflowDispatch,
+            r#"{"inputs":{"plugins":"postgres","push":true}}"#,
+            None,
+        );
+        assert_eq!(with_payload.get("plugins"), Some(&json!("postgres")));
+        assert_eq!(with_payload.get("retries"), Some(&json!(3)));
+        assert_eq!(with_payload.get("push"), Some(&json!(true)));
+
+        let mut job_spec = ir.jobs["plan"].clone();
+        job_spec
+            .call_inputs
+            .insert("plugins".to_string(), json!("callee-override"));
+        let with_call = build_job_inputs_context(
+            &ir,
+            EventName::WorkflowDispatch,
+            r#"{"inputs":{"plugins":"postgres"}}"#,
+            Some(&job_spec),
+        );
+        assert_eq!(with_call.get("plugins"), Some(&json!("callee-override")));
+        assert_eq!(with_call.get("retries"), Some(&json!(3)));
+
+        let event_val = build_github_event_value(EventName::WorkflowDispatch, "{}", &from_defaults);
+        assert_eq!(
+            event_val.pointer("/inputs/plugins"),
+            Some(&json!("sqlserver,oracle"))
+        );
+        assert_eq!(event_val.pointer("/inputs/push"), Some(&json!(false)));
     }
 }

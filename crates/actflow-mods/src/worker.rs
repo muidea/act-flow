@@ -24,7 +24,9 @@ use modorch::{
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::coordinator::{SharedCoordinatorState, publish_status_best_effort};
+use crate::coordinator::{
+    SharedCoordinatorState, build_github_event_value, publish_status_best_effort,
+};
 use crate::git::{self, GitPoolService};
 use crate::runtime_http::{self, JobTokenScope, LogLineEvent, RuntimeStubService};
 use crate::sandbox::{self, CommandSpec, JobSandbox, LogSink, SandboxCreateParams, SandboxService};
@@ -991,7 +993,11 @@ impl WorkerConcurrentHandler {
                     Some(format!("failed to write step script: {e}")),
                 )
             } else {
-                let (program, args) = build_shell_command(shell, sandbox_script);
+                let (program, args) = build_shell_command(
+                    shell,
+                    sandbox_script,
+                    cfg!(unix) && job.backend == BackendKind::Host,
+                );
                 let workdir = match step
                     .working_directory
                     .as_deref()
@@ -1373,7 +1379,12 @@ impl WorkerConcurrentHandler {
             env.insert("GITHUB_ACTION_PATH".to_string(), sandbox_action_dir.clone());
 
             match manifest.runs.using.as_str() {
-                "node16" | "node20" | "node24" => {
+                "node12" | "node16" | "node20" | "node24" => {
+                    if manifest.runs.using == "node12" {
+                        sink.on_line(&format!(
+                            "::warning::Action '{uses}' uses deprecated runtime 'node12'; executing with available Node runtime"
+                        ));
+                    }
                     if let Some(pre) = &manifest.runs.pre {
                         let pre_ok = eval_if_condition(manifest.runs.pre_if.as_deref(), expr_ctx)
                             .unwrap_or(true);
@@ -1591,7 +1602,11 @@ impl WorkerConcurrentHandler {
                                     Some(format!("failed to write composite script: {e}")),
                                 )
                             } else {
-                                let (program, args) = build_shell_command(shell, sandbox_script);
+                                let (program, args) = build_shell_command(
+                                    shell,
+                                    sandbox_script,
+                                    cfg!(unix) && sub_backend == BackendKind::Host,
+                                );
                                 let wd = match &sub.working_directory {
                                     Some(rel) => PathBuf::from(sandbox.sandbox_workspace_dir())
                                         .join(
@@ -1796,12 +1811,15 @@ fn build_step_expr_ctx(
     };
     let (ref_short, ref_type) = parse_ref_metadata(&job.ref_name);
     let repo_owner = job.repo.split('/').next().unwrap_or("");
+    let event_val =
+        build_github_event_value(job.event_name, &job.event_payload_json, &job.inputs_context);
     ctx.set_scope(
         "github",
         json!({
             "repository": job.repo,
             "repository_owner": repo_owner,
             "event_name": job.event_name.as_str(),
+            "event": event_val,
             "ref": job.ref_name,
             "ref_name": ref_short,
             "ref_type": ref_type,
@@ -1880,27 +1898,24 @@ fn build_step_expr_ctx(
                 .collect(),
         ),
     );
-    let runner_os = if job.backend == BackendKind::Docker {
-        "Linux"
-    } else if cfg!(target_os = "windows") {
-        "Windows"
-    } else if cfg!(target_os = "macos") {
-        "macOS"
-    } else {
-        "Linux"
-    };
-    ctx.set_scope(
-        "runner",
-        json!({
-            "os": runner_os,
-            "arch": std::env::consts::ARCH,
-        }),
-    );
     ctx
 }
 
-fn build_shell_command(shell: &str, sandbox_script: String) -> (String, Vec<String>) {
+fn build_shell_command(
+    shell: &str,
+    sandbox_script: String,
+    enforce_unix_umask: bool,
+) -> (String, Vec<String>) {
     match shell {
+        "sh" if enforce_unix_umask => (
+            "sh".to_string(),
+            vec![
+                "-c".to_string(),
+                "umask 022 && exec sh -e \"$1\"".to_string(),
+                "_".to_string(),
+                sandbox_script,
+            ],
+        ),
         "sh" => ("sh".to_string(), vec!["-e".to_string(), sandbox_script]),
         "python" | "python3" => (shell.to_string(), vec![sandbox_script]),
         "pwsh" => (
@@ -1933,6 +1948,15 @@ fn build_shell_command(shell: &str, sandbox_script: String) -> (String, Vec<Stri
                 sandbox_script,
             ],
         ),
+        _ if enforce_unix_umask => (
+            "bash".to_string(),
+            vec![
+                "-c".to_string(),
+                "umask 022 && exec bash --noprofile --norc -eo pipefail \"$1\"".to_string(),
+                "_".to_string(),
+                sandbox_script,
+            ],
+        ),
         _ => (
             "bash".to_string(),
             vec![
@@ -1946,7 +1970,7 @@ fn build_shell_command(shell: &str, sandbox_script: String) -> (String, Vec<Stri
     }
 }
 
-fn parse_ref_metadata(ref_name: &str) -> (&str, &'static str) {
+pub(crate) fn parse_ref_metadata(ref_name: &str) -> (&str, &'static str) {
     if let Some(tag) = ref_name.strip_prefix("refs/tags/") {
         (tag, "tag")
     } else if let Some(branch) = ref_name.strip_prefix("refs/heads/") {
@@ -2060,5 +2084,88 @@ mod tests {
             "Linux" | "Windows" | "macOS"
         ));
         assert!(!normalized_runner_arch().is_empty());
+    }
+
+    #[test]
+    fn build_shell_command_applies_unix_umask_only_when_requested() {
+        let (sh_prog, sh_args) = build_shell_command("sh", "/tmp/step.sh".to_string(), true);
+        assert_eq!(sh_prog, "sh");
+        assert_eq!(
+            sh_args,
+            vec!["-c", "umask 022 && exec sh -e \"$1\"", "_", "/tmp/step.sh"]
+        );
+
+        let (sh_plain_prog, sh_plain_args) =
+            build_shell_command("sh", "/tmp/step.sh".to_string(), false);
+        assert_eq!(sh_plain_prog, "sh");
+        assert_eq!(sh_plain_args, vec!["-e", "/tmp/step.sh"]);
+
+        let (bash_prog, bash_args) = build_shell_command("bash", "/tmp/step.sh".to_string(), true);
+        assert_eq!(bash_prog, "bash");
+        assert_eq!(
+            bash_args,
+            vec![
+                "-c",
+                "umask 022 && exec bash --noprofile --norc -eo pipefail \"$1\"",
+                "_",
+                "/tmp/step.sh",
+            ]
+        );
+
+        let (bash_plain_prog, bash_plain_args) =
+            build_shell_command("bash", "/tmp/step.sh".to_string(), false);
+        assert_eq!(bash_plain_prog, "bash");
+        assert_eq!(
+            bash_plain_args,
+            vec!["--noprofile", "--norc", "-eo", "pipefail", "/tmp/step.sh"]
+        );
+    }
+
+    #[test]
+    fn build_step_expr_ctx_populates_event_inputs_and_preserves_normalized_runner() {
+        let mut job = JobDispatchMsg {
+            repo: "muidea/magicDataHub".to_string(),
+            event_name: actflow_proto::EventName::WorkflowDispatch,
+            ref_name: "refs/heads/main".to_string(),
+            backend: BackendKind::Docker,
+            event_payload_json: "{}".to_string(),
+            ..Default::default()
+        };
+        job.inputs_context
+            .insert("plugins".to_string(), json!("sqlserver,oracle"));
+        job.inputs_context.insert("push".to_string(), json!(false));
+
+        let ctx = build_step_expr_ctx(
+            &job,
+            Path::new("/tmp/ws"),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+            false,
+        );
+        assert_eq!(
+            interpolate_template("${{ inputs.plugins }}", &ctx).unwrap(),
+            "sqlserver,oracle"
+        );
+        assert_eq!(
+            interpolate_template("${{ github.event.inputs.plugins }}", &ctx).unwrap(),
+            "sqlserver,oracle"
+        );
+        assert_eq!(
+            interpolate_template("${{ github.event.inputs.push }}", &ctx).unwrap(),
+            "false"
+        );
+        assert_eq!(
+            interpolate_template("${{ runner.os }}", &ctx).unwrap(),
+            "Linux"
+        );
+        let arch = interpolate_template("${{ runner.arch }}", &ctx).unwrap();
+        assert_eq!(arch, normalized_runner_arch());
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(arch, "X64");
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(arch, "ARM64");
     }
 }

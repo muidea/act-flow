@@ -1525,4 +1525,187 @@ jobs:
         assert_eq!(receipt, ShutdownReceipt::GracefullyStopped);
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn job_filter_needs_workflow_dispatch_defaults_node12_and_umask_e2e() {
+        let tmp = std::env::temp_dir().join(format!("actflow-round5-e2e-{}", uuid::Uuid::new_v4()));
+        let repo_dir = tmp.join("repo");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(repo_dir.join(".github/workflows")).unwrap();
+        std::fs::create_dir_all(repo_dir.join(".github/actions/legacy-node12")).unwrap();
+        std::fs::write(
+            repo_dir.join(".github/actions/legacy-node12/action.yml"),
+            r#"
+name: Legacy Node12 Action
+runs:
+  using: node12
+  main: index.js
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join(".github/actions/legacy-node12/index.js"),
+            "console.log('NODE12_COMPAT_OK');\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join(".github/workflows/dispatch.yml"),
+            r#"
+name: Round5 Closeout
+on:
+  workflow_dispatch:
+    inputs:
+      plugins:
+        type: string
+        default: "sqlserver,oracle"
+      push:
+        type: boolean
+        default: false
+jobs:
+  upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Should be skipped by job_filter
+        run: echo "UPSTREAM_SHOULD_NOT_RUN" && exit 1
+  downstream:
+    needs: [upstream]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify dispatch inputs and umask
+        run: |
+          echo "INPUTS_PLUGINS=${{ inputs.plugins }}"
+          echo "EVENT_PLUGINS=${{ github.event.inputs.plugins }}"
+          echo "INPUTS_PUSH=${{ inputs.push }}"
+          echo "RUNNER_ARCH_VAL=${{ runner.arch }}"
+          mkdir -p "$PWD/umask-sub"
+          if command -v stat >/dev/null 2>&1; then
+            echo "SUB_MODE=$(stat -c '%a' "$PWD/umask-sub" 2>/dev/null || stat -f '%Lp' "$PWD/umask-sub")"
+          fi
+      - name: Run legacy node12 action
+        uses: ./.github/actions/legacy-node12
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = TakeoverConfig::default();
+        cfg.global.data_dir = data_dir.to_string_lossy().to_string();
+        cfg.global.stub_bind = "127.0.0.1:0".to_string();
+        let cfg = Arc::new(cfg);
+
+        let host = HostHandles::new("round5-e2e-token".to_string(), false);
+        let mut log_rx = host.log_hub.subscribe();
+        let mode = AssemblyMode::RunLocal;
+        let mut builder = ApplicationBuilder::new("actflow-round5-e2e");
+        register_all(&mut builder, cfg, host.clone(), mode).unwrap();
+        let handle = builder
+            .selection(build_selection(mode))
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        host.attach_handle(handle.clone());
+
+        let req = ExecuteOnceRequest {
+            repo: "local/round5".to_string(),
+            trigger_source: TriggerSource::Local,
+            event_name: EventName::WorkflowDispatch,
+            ref_name: "refs/heads/main".to_string(),
+            head_sha: "0000000000000000000000000000000000000000".to_string(),
+            checkout_sha: "0000000000000000000000000000000000000000".to_string(),
+            workflow_file: Some("dispatch.yml".to_string()),
+            job_filter: Some("downstream".to_string()),
+            matrix_filter: Default::default(),
+            backend_override: Some(actflow_proto::BackendKind::Host),
+            report_status: false,
+            local_repo_dir: Some(repo_dir),
+            event_payload_json: "{}".to_string(),
+            default_branch: "refs/heads/main".to_string(),
+        };
+
+        let ack = handle
+            .event_hub()
+            .external()
+            .request_wait::<_, ExecuteOnceAck>(
+                topic::RUN_EXECUTE_ONCE,
+                Destination::Component(ComponentRef::module(component_id::COORDINATOR)),
+                req,
+                MessageOptions {
+                    lane_key: Some("manual:local/round5:test".to_string()),
+                    ..Default::default()
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap()
+            .wait(Duration::from_secs(10))
+            .await
+            .unwrap();
+
+        let mut rx = ack.outcome_rx.clone();
+        let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(res) = rx.borrow().clone() {
+                    break res;
+                }
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("workflow should finish");
+        assert_eq!(outcome.exit_code, 0, "summary: {}", outcome.summary);
+
+        let mut lines = Vec::new();
+        while let Ok(ev) = log_rx.try_recv() {
+            lines.push(ev.line);
+        }
+        assert!(
+            !lines.iter().any(|l| l.contains("UPSTREAM_SHOULD_NOT_RUN")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("INPUTS_PLUGINS=sqlserver,oracle")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("EVENT_PLUGINS=sqlserver,oracle")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("INPUTS_PUSH=false")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("NODE12_COMPAT_OK")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("deprecated runtime 'node12'")),
+            "{lines:?}"
+        );
+        #[cfg(unix)]
+        assert!(
+            lines.iter().any(|l| l.contains("SUB_MODE=755")),
+            "{lines:?}"
+        );
+        #[cfg(target_arch = "x86_64")]
+        assert!(
+            lines.iter().any(|l| l.contains("RUNNER_ARCH_VAL=X64")),
+            "{lines:?}"
+        );
+
+        host.clear_handle();
+        let receipt = handle
+            .shutdown_checked(ShutdownOptions::graceful())
+            .await
+            .unwrap();
+        assert_eq!(receipt, ShutdownReceipt::GracefullyStopped);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

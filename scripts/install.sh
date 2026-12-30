@@ -403,6 +403,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=${DATA_DIR}
 ExecStart=${BIN_PATH} daemon --config ${CONFIG_FILE}
+UMask=0022
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGTERM
