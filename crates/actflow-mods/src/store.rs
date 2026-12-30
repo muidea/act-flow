@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_runs_status ON workflow_runs(status);
 CREATE INDEX IF NOT EXISTS idx_runs_concurrency ON workflow_runs(concurrency_group, status);
+CREATE INDEX IF NOT EXISTS idx_runs_repo_concurrency ON workflow_runs(repo, concurrency_group, status);
 CREATE INDEX IF NOT EXISTS idx_runs_poller_dedup ON workflow_runs(repo, workflow_path, event_name, head_sha, trigger_source);
 
 CREATE TABLE IF NOT EXISTS job_runs (
@@ -769,18 +770,21 @@ impl StateStoreService {
         Ok(s.and_then(|v| WorkflowRunStatus::parse_str(&v)))
     }
 
-    /// Find active runs in the same concurrency group for preemption.
+    /// Find active runs in the same repository concurrency group for preemption.
     pub fn find_active_runs_in_group(
         &self,
+        repo: &str,
         concurrency_group: &str,
         exclude_run_id: &str,
     ) -> Result<Vec<String>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT run_id FROM workflow_runs
-             WHERE concurrency_group = ?1 AND run_id != ?2 AND status IN ('Queued', 'Running')",
+             WHERE repo = ?1 AND concurrency_group = ?2 AND run_id != ?3 AND status IN ('Queued', 'Running')",
         )?;
-        let rows = stmt.query_map(params![concurrency_group, exclude_run_id], |row| row.get(0))?;
+        let rows = stmt.query_map(params![repo, concurrency_group, exclude_run_id], |row| {
+            row.get(0)
+        })?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -2118,5 +2122,57 @@ mod tests {
         assert!(blobs.join(".blk-inflight.part").exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn find_active_runs_in_group_is_scoped_by_repo() {
+        let store = StateStoreService::open_in_memory().unwrap();
+        let group = "Build Image and Publish to Dockerhub:refs/heads/master";
+        for (run_id, repo) in [
+            ("run-a", "muidea/magicBase"),
+            ("run-b", "muidea/magicWebPortal"),
+        ] {
+            store
+                .insert_workflow_run(&WorkflowRunRecord {
+                    run_id: run_id.to_string(),
+                    repo: repo.to_string(),
+                    workflow_path: ".github/workflows/docker-build-release.yml".to_string(),
+                    workflow_name: "Build Image and Publish to Dockerhub".to_string(),
+                    trigger_source: TriggerSource::Poller,
+                    event_name: EventName::Push,
+                    ref_name: "refs/heads/master".to_string(),
+                    head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                    checkout_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                    run_attempt: 1,
+                    concurrency_group: group.to_string(),
+                    cancel_in_progress: true,
+                    event_payload_json: "{}".to_string(),
+                    status: WorkflowRunStatus::Running,
+                    report_status: false,
+                    created_at_ms: 1,
+                    started_at_ms: Some(1),
+                    finished_at_ms: None,
+                })
+                .unwrap();
+        }
+
+        assert_eq!(
+            store
+                .find_active_runs_in_group("muidea/magicWebPortal", group, "run-new")
+                .unwrap(),
+            vec!["run-b".to_string()]
+        );
+        assert_eq!(
+            store
+                .find_active_runs_in_group("muidea/magicBase", group, "run-new")
+                .unwrap(),
+            vec!["run-a".to_string()]
+        );
+        assert!(
+            store
+                .find_active_runs_in_group("muidea/magicWebPortal", group, "run-b")
+                .unwrap()
+                .is_empty()
+        );
     }
 }

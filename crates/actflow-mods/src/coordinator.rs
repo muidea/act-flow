@@ -590,7 +590,7 @@ impl CoordinatorLaneHandler {
         // Preempt active runs in the same concurrency group if enabled
         if msg.cancel_in_progress
             && let Ok(active_ids) =
-                store.find_active_runs_in_group(&msg.concurrency_group, &msg.run_id)
+                store.find_active_runs_in_group(&msg.repo, &msg.concurrency_group, &msg.run_id)
         {
             for old_id in active_ids {
                 self.shared.cancel_run(&old_id);
