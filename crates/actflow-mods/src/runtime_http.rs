@@ -97,6 +97,8 @@ pub struct HostHandles {
     pub enable_ui_port: bool,
     /// Optional local directory for hot-reading `frontend/` assets during development (`--ui-dev-dir`).
     pub ui_dev_dir: Option<PathBuf>,
+    bound_stub_addr: Arc<RwLock<Option<SocketAddr>>>,
+    bound_ui_addr: Arc<RwLock<Option<SocketAddr>>>,
 }
 
 impl HostHandles {
@@ -107,7 +109,22 @@ impl HostHandles {
             admin_token,
             enable_ui_port,
             ui_dev_dir: None,
+            bound_stub_addr: Arc::new(RwLock::new(None)),
+            bound_ui_addr: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub fn set_bound_addrs(&self, stub: SocketAddr, ui: Option<SocketAddr>) {
+        *self.bound_stub_addr.write().unwrap() = Some(stub);
+        *self.bound_ui_addr.write().unwrap() = ui;
+    }
+
+    pub fn bound_stub_addr(&self) -> Option<SocketAddr> {
+        *self.bound_stub_addr.read().unwrap()
+    }
+
+    pub fn bound_ui_addr(&self) -> Option<SocketAddr> {
+        *self.bound_ui_addr.read().unwrap()
     }
 
     pub fn with_ui_dev_dir(mut self, dir: Option<PathBuf>) -> Self {
@@ -370,6 +387,7 @@ impl Lifecycle for RuntimeHttpInitiator {
 
         let svc = Arc::new(RuntimeStubService::new(self.host.log_hub.clone()));
         svc.set_bound_addrs(stub_bound, ui_bound);
+        self.host.set_bound_addrs(stub_bound, ui_bound);
         self.stub_socket = Some(stub_sock);
         self.service = Some(svc);
         Ok(())
@@ -1835,32 +1853,38 @@ fn check_admin_guard(st: &UiAppState, headers: &HeaderMap, is_write: bool) -> Re
             )
                 .into_response());
         }
-        if let Some(sec_fetch) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
-            && !matches!(sec_fetch, "same-origin" | "none")
-        {
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(ApiErrorEnvelope::new(
-                    "CSRF_REJECTED",
-                    "cross-site admin write rejected",
-                    false,
-                )),
-            )
-                .into_response());
-        }
-        if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
-            && !is_allowed_origin(origin, headers, st.config.global.public_base_url.as_deref())
-        {
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(ApiErrorEnvelope::new(
-                    "CSRF_REJECTED",
-                    "origin mismatch on admin write request",
-                    false,
-                )),
-            )
-                .into_response());
-        }
+        check_csrf_origin(headers, st.config.global.public_base_url.as_deref())?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::result_large_err)]
+fn check_csrf_origin(headers: &HeaderMap, public_base_url: Option<&str>) -> Result<(), Response> {
+    if let Some(sec_fetch) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && !matches!(sec_fetch, "same-origin" | "none")
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ApiErrorEnvelope::new(
+                "CSRF_REJECTED",
+                "cross-site admin write rejected",
+                false,
+            )),
+        )
+            .into_response());
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
+        && !is_allowed_origin(origin, headers, public_base_url)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ApiErrorEnvelope::new(
+                "CSRF_REJECTED",
+                "origin mismatch on admin write request",
+                false,
+            )),
+        )
+            .into_response());
     }
     Ok(())
 }
@@ -1914,7 +1938,11 @@ struct LoginReq {
     token: String,
 }
 
-async fn ui_login(State(st): State<UiAppState>, Json(req): Json<LoginReq>) -> Response {
+async fn ui_login(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    Json(req): Json<LoginReq>,
+) -> Response {
     if st.config.global.ui_readonly {
         return (
             StatusCode::FORBIDDEN,
@@ -1925,6 +1953,9 @@ async fn ui_login(State(st): State<UiAppState>, Json(req): Json<LoginReq>) -> Re
             )),
         )
             .into_response();
+    }
+    if let Err(resp) = check_csrf_origin(&headers, st.config.global.public_base_url.as_deref()) {
+        return resp;
     }
     let eq = req
         .token

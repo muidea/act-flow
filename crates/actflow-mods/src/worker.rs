@@ -584,6 +584,7 @@ impl WorkerConcurrentHandler {
             format!("{}/event.json", sandbox.sandbox_scratch_dir()),
         );
         job_env.insert("ACTIONS_RUNTIME_TOKEN".to_string(), runtime_token.clone());
+        job_env.insert("ACTIONS_RUNTIME_URL".to_string(), stub_url.clone());
         job_env.insert("ACTIONS_RESULTS_URL".to_string(), stub_url.clone());
         job_env.insert("ACTIONS_CACHE_URL".to_string(), stub_url.clone());
         job_env.insert("ACTIONS_CACHE_SERVICE_V2".to_string(), "true".to_string());

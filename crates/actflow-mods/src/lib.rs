@@ -270,6 +270,16 @@ jobs:
                 .unwrap();
             assert_eq!(unauth.status().as_u16(), 401);
 
+            // 2b. Cross-origin login CSRF rejected with 403
+            let evil_login = ureq::post(&format!("{base_clone}/api/v1/auth/login"))
+                .header("Origin", "https://attacker.invalid")
+                .config()
+                .http_status_as_error(false)
+                .build()
+                .send_json(serde_json::json!({ "token": token_clone }))
+                .unwrap();
+            assert_eq!(evil_login.status().as_u16(), 403);
+
             // 3. Login exchanges admin_token for HttpOnly SameSite=Strict cookie
             let login = ureq::post(&format!("{base_clone}/api/v1/auth/login"))
                 .send_json(serde_json::json!({ "token": token_clone }))

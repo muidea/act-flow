@@ -557,10 +557,18 @@ where
     host.attach_handle(handle.clone());
 
     let rt_path = runtime_json_path(&cfg);
+    let bound_ui = host
+        .bound_ui_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| cfg.global.ui_bind.clone());
+    let bound_stub = host
+        .bound_stub_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| cfg.global.stub_bind.clone());
     let info = DaemonRuntimeInfo {
         pid: std::process::id(),
-        ui_addr: cfg.global.ui_bind.clone(),
-        stub_addr: cfg.global.stub_bind.clone(),
+        ui_addr: bound_ui,
+        stub_addr: bound_stub,
         admin_token,
         started_at_ms: now_ms(),
     };
@@ -598,9 +606,6 @@ where
 
 async fn cmd_run(args: RunArgs) -> Result<i32, String> {
     let mut cfg = load_config_or_default(args.config.as_deref())?;
-    cfg.global.stub_bind = "127.0.0.1:0".to_string();
-    let cfg = Arc::new(cfg);
-
     let backend_override = match args.backend.as_deref() {
         Some("host") => Some(BackendKind::Host),
         Some("docker") => Some(BackendKind::Docker),
@@ -611,6 +616,9 @@ async fn cmd_run(args: RunArgs) -> Result<i32, String> {
         }
         None => None,
     };
+    let needs_docker = cfg.has_docker_backend() || backend_override == Some(BackendKind::Docker);
+    cfg.global.stub_bind = resolve_oneshot_stub_bind(&cfg.global.stub_bind, needs_docker);
+    let cfg = Arc::new(cfg);
     let mut matrix_filter = BTreeMap::new();
     if let Some(m) = &args.matrix {
         for pair in m.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -789,6 +797,61 @@ async fn cmd_run(args: RunArgs) -> Result<i32, String> {
     Ok(outcome.exit_code)
 }
 
+fn daemon_connect_addr(bind_addr: &str) -> String {
+    if let Ok(sock) = bind_addr.parse::<std::net::SocketAddr>() {
+        if sock.ip().is_unspecified() {
+            let loopback = match sock.ip() {
+                std::net::IpAddr::V4(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                std::net::IpAddr::V6(_) => std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            };
+            return std::net::SocketAddr::new(loopback, sock.port()).to_string();
+        }
+        return sock.to_string();
+    }
+    if let Some(port) = bind_addr.strip_prefix("0.0.0.0:") {
+        return format!("127.0.0.1:{port}");
+    }
+    if let Some(port) = bind_addr.strip_prefix("[::]:") {
+        return format!("[::1]:{port}");
+    }
+    bind_addr.to_string()
+}
+
+fn resolve_oneshot_stub_bind(configured: &str, needs_docker: bool) -> String {
+    let parsed = configured
+        .parse::<std::net::SocketAddr>()
+        .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+    let ip = if needs_docker && parsed.ip().is_loopback() {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+    } else {
+        parsed.ip()
+    };
+    std::net::SocketAddr::new(ip, 0).to_string()
+}
+
+fn format_console_url(cfg: &TakeoverConfig, bind_addr: &str) -> String {
+    let connect_addr = daemon_connect_addr(bind_addr);
+    let display_url = cfg
+        .global
+        .public_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(|u| {
+            if u.ends_with('/') {
+                u.to_string()
+            } else {
+                format!("{u}/")
+            }
+        })
+        .unwrap_or_else(|| format!("http://{connect_addr}/"));
+    if connect_addr != bind_addr {
+        format!("{display_url} (listening on {bind_addr})")
+    } else {
+        display_url
+    }
+}
+
 fn cmd_status(config_path: Option<&Path>, limit: usize, show_url: bool) -> Result<i32, String> {
     let cfg = load_config_or_default(config_path)?;
     let rt_path = runtime_json_path(&cfg);
@@ -796,15 +859,17 @@ fn cmd_status(config_path: Option<&Path>, limit: usize, show_url: bool) -> Resul
     if let Ok(raw) = std::fs::read_to_string(&rt_path)
         && let Ok(info) = serde_json::from_str::<DaemonRuntimeInfo>(&raw)
     {
+        let connect_addr = daemon_connect_addr(&info.ui_addr);
         if show_url {
-            println!("Web Console: http://{}/", info.ui_addr);
+            println!("Web Console: {}", format_console_url(&cfg, &info.ui_addr));
             println!("Runtime info (0600): {}", rt_path.display());
             return Ok(0);
         }
-        let url = format!("http://{}/_health", info.ui_addr);
+        let url = format!("http://{connect_addr}/_health");
         if let Ok(mut resp) = ureq::get(&url)
             .header("Authorization", &format!("Bearer {}", info.admin_token))
             .config()
+            .proxy(None)
             .timeout_global(Some(Duration::from_secs(3)))
             .build()
             .call()
@@ -813,7 +878,7 @@ fn cmd_status(config_path: Option<&Path>, limit: usize, show_url: bool) -> Resul
         {
             println!(
                 "Daemon ONLINE (pid={}, ui=http://{})\nApp: {} state={} ready={} pending_ops={}",
-                info.pid, info.ui_addr, snap.name, snap.state, snap.ready, snap.pending_operations
+                info.pid, connect_addr, snap.name, snap.state, snap.ready, snap.pending_operations
             );
             println!(
                 "EventHub: accepted={} rejected={} queued={} | Storage: cache={}B artifacts={}B bare_repos={}B",
@@ -837,8 +902,8 @@ fn cmd_status(config_path: Option<&Path>, limit: usize, show_url: bool) -> Resul
     // Offline fallback: open state.db directly
     if show_url {
         println!(
-            "Daemon OFFLINE (configured Web Console: http://{}/ ; runtime file: {})",
-            cfg.global.ui_bind,
+            "Daemon OFFLINE (configured Web Console: {} ; runtime file: {})",
+            format_console_url(&cfg, &cfg.global.ui_bind),
             rt_path.display()
         );
         return Ok(0);
@@ -928,10 +993,12 @@ fn follow_daemon_sse(
 ) -> Result<bool, String> {
     use std::io::BufRead;
 
-    let detail_url = format!("http://{}/api/v1/readonly/runs/{run_id}", info.ui_addr);
+    let connect_addr = daemon_connect_addr(&info.ui_addr);
+    let detail_url = format!("http://{connect_addr}/api/v1/readonly/runs/{run_id}");
     let mut detail_resp = match ureq::get(&detail_url)
         .header("Authorization", &format!("Bearer {}", info.admin_token))
         .config()
+        .proxy(None)
         .timeout_global(Some(Duration::from_secs(5)))
         .build()
         .call()
@@ -977,14 +1044,12 @@ fn follow_daemon_sse(
         matched_any = true;
         println!("=== Streaming SSE for Job {display} ({job_run_id}) ===");
 
-        let sse_url = format!(
-            "http://{}/runs/{run_id}/jobs/{job_run_id}/events",
-            info.ui_addr
-        );
+        let sse_url = format!("http://{connect_addr}/runs/{run_id}/jobs/{job_run_id}/events");
         let resp = ureq::get(&sse_url)
             .header("Authorization", &format!("Bearer {}", info.admin_token))
             .header("Accept", "text/event-stream")
             .config()
+            .proxy(None)
             .timeout_connect(Some(Duration::from_secs(5)))
             .build()
             .call()
@@ -1103,14 +1168,13 @@ fn cmd_decide_approval(
     })?;
     let info: DaemonRuntimeInfo = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     let action = if approved { "approve" } else { "reject" };
-    let url = format!(
-        "http://{}/api/v1/admin/approvals/{job_run_id}/{action}",
-        info.ui_addr
-    );
+    let connect_addr = daemon_connect_addr(&info.ui_addr);
+    let url = format!("http://{connect_addr}/api/v1/admin/approvals/{job_run_id}/{action}");
     let mut resp = ureq::post(&url)
         .header("Authorization", &format!("Bearer {}", info.admin_token))
         .header("X-ActFlow-Admin", "1")
         .config()
+        .proxy(None)
         .timeout_global(Some(Duration::from_secs(5)))
         .http_status_as_error(false)
         .build()
@@ -1178,5 +1242,30 @@ mod tests {
     fn load_env_file_ignores_missing_file() {
         let missing = std::env::temp_dir().join("actflow-nonexistent-env-file-test.env");
         assert_eq!(load_env_file(&missing).unwrap(), 0);
+    }
+
+    #[test]
+    fn daemon_connect_addr_normalizes_unspecified_binds() {
+        assert_eq!(daemon_connect_addr("0.0.0.0:9420"), "127.0.0.1:9420");
+        assert_eq!(daemon_connect_addr("[::]:9420"), "[::1]:9420");
+        assert_eq!(daemon_connect_addr("127.0.0.1:9420"), "127.0.0.1:9420");
+        assert_eq!(
+            daemon_connect_addr("192.168.11.247:9420"),
+            "192.168.11.247:9420"
+        );
+    }
+
+    #[test]
+    fn resolve_oneshot_stub_bind_handles_docker_and_host() {
+        assert_eq!(
+            resolve_oneshot_stub_bind("127.0.0.1:0", false),
+            "127.0.0.1:0"
+        );
+        assert_eq!(resolve_oneshot_stub_bind("127.0.0.1:0", true), "0.0.0.0:0");
+        assert_eq!(resolve_oneshot_stub_bind("0.0.0.0:9421", true), "0.0.0.0:0");
+        assert_eq!(
+            resolve_oneshot_stub_bind("172.17.0.1:9421", true),
+            "172.17.0.1:0"
+        );
     }
 }
