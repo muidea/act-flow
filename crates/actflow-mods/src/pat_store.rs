@@ -235,24 +235,16 @@ pub fn verify_github_pat(api_base: &str, token: &str) -> GithubPatVerifyResultDt
     let base = api_base.trim_end_matches('/');
     let url = format!("{base}/rate_limit");
     let trimmed = token.trim();
-    let is_local = url.starts_with("http://127.0.0.1")
-        || url.starts_with("http://localhost")
-        || url.starts_with("http://[::1]");
-
-    let req = ureq::get(&url)
+    let agent = crate::http_client::build_agent(&url, Duration::from_secs(5));
+    let call_res = agent
+        .get(&url)
         .header("Authorization", &format!("Bearer {trimmed}"))
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", "actflow/0.1")
-        .header("X-GitHub-Api-Version", "2022-11-28");
-    let mut cfg = req
-        .config()
-        .timeout_global(Some(Duration::from_secs(5)))
-        .http_status_as_error(false);
-    if is_local {
-        cfg = cfg.proxy(None);
-    }
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .call();
 
-    match cfg.build().call() {
+    match call_res {
         Ok(resp) => {
             let status = resp.status().as_u16();
             let scopes = resp

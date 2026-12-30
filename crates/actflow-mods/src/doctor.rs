@@ -1,7 +1,76 @@
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use actflow_proto::{DoctorCheckDto, LabelRoute, ManagedProjectRecord, TakeoverConfig};
+use actflow_proto::{
+    DoctorCheckDto, LabelRoute, ManagedProjectRecord, TakeoverConfig, expand_env_path,
+};
+
+fn collect_host_search_dirs(config: &TakeoverConfig) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+
+    if let Some(default_profile) = config.runner.host_profiles.get("default") {
+        for raw in &default_profile.extra_path {
+            push_unique(expand_env_path(raw));
+        }
+    }
+    for (name, profile) in &config.runner.host_profiles {
+        if name == "default" {
+            continue;
+        }
+        for raw in &profile.extra_path {
+            push_unique(expand_env_path(raw));
+        }
+    }
+    if let Some(sys_path) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&sys_path) {
+            push_unique(p);
+        }
+    }
+    dirs
+}
+
+fn find_binary_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    for dir in dirs {
+        #[cfg(windows)]
+        let candidates = [
+            dir.join(format!("{name}.exe")),
+            dir.join(format!("{name}.cmd")),
+            dir.join(format!("{name}.bat")),
+            dir.join(name),
+        ];
+        #[cfg(not(windows))]
+        let candidates = [dir.join(name)];
+
+        for cand in candidates {
+            if !cand.is_file() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                if cand
+                    .metadata()
+                    .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+                {
+                    return Some(cand);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
 
 /// Run environment diagnostics shared by CLI `actflow doctor` and Web `POST /api/v1/admin/doctor`.
 /// Performs live verification of Git, host Node, Docker daemon, in-image `node` availability,
@@ -12,9 +81,11 @@ pub fn run_doctor_checks(
     stub_addr: Option<SocketAddr>,
 ) -> Vec<DoctorCheckDto> {
     let mut checks = Vec::new();
+    let host_dirs = collect_host_search_dirs(config);
 
     // 1. Git binary
-    match Command::new("git").arg("--version").output() {
+    let git_bin = find_binary_in_dirs("git", &host_dirs).unwrap_or_else(|| PathBuf::from("git"));
+    match Command::new(&git_bin).arg("--version").output() {
         Ok(out) if out.status.success() => checks.push(DoctorCheckDto::new(
             "Git 二进制与 worktree 支持",
             "PASS",
@@ -27,20 +98,27 @@ pub fn run_doctor_checks(
         )),
     }
 
-    // 2. Host Node runtime
-    match Command::new("node").arg("--version").output() {
-        Ok(out) if out.status.success() => checks.push(DoctorCheckDto::new(
-            "宿主机 Node 运行时",
-            "PASS",
-            format!(
-                "node {}（可用于 node16/node20/node24 JS Action）",
-                String::from_utf8_lossy(&out.stdout).trim()
-            ),
-        )),
+    // 2. Host Node runtime (merges runner.host_profiles.*.extra_path with PATH)
+    let node_bin = find_binary_in_dirs("node", &host_dirs);
+    match Command::new(node_bin.as_deref().unwrap_or_else(|| Path::new("node")))
+        .arg("--version")
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = match &node_bin {
+                Some(p) => format!(
+                    "node {version}（{}，可用于 node16/node20/node24 JS Action）",
+                    p.display()
+                ),
+                None => format!("node {version}（可用于 node16/node20/node24 JS Action）"),
+            };
+            checks.push(DoctorCheckDto::new("宿主机 Node 运行时", "PASS", detail));
+        }
         _ => checks.push(DoctorCheckDto::new(
             "宿主机 Node 运行时",
             "WARN",
-            "宿主机未安装 node，仅可运行纯脚本 run: 与 NativeShim 步骤",
+            "宿主机默认 PATH 与 runner.host_profiles.*.extra_path 均未检测到 node，仅可运行纯脚本 run: 与 NativeShim 步骤",
         )),
     }
 
@@ -290,4 +368,106 @@ pub fn run_doctor_checks(
     checks.push(secret_check);
 
     checks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actflow_proto::HostProfile;
+    use uuid::Uuid;
+
+    #[test]
+    fn collect_host_search_dirs_prioritizes_default_profile_and_dedups() {
+        let mut cfg = TakeoverConfig::default();
+        cfg.runner.host_profiles.insert(
+            "custom".to_string(),
+            HostProfile {
+                extra_path: vec![
+                    "/opt/actflow-test-shared".to_string(),
+                    "/opt/actflow-test-custom".to_string(),
+                ],
+                ..HostProfile::default()
+            },
+        );
+        cfg.runner.host_profiles.insert(
+            "default".to_string(),
+            HostProfile {
+                extra_path: vec![
+                    "/opt/actflow-test-default".to_string(),
+                    "/opt/actflow-test-shared".to_string(),
+                ],
+                ..HostProfile::default()
+            },
+        );
+
+        let dirs = collect_host_search_dirs(&cfg);
+        let pos_default = dirs
+            .iter()
+            .position(|p| p == Path::new("/opt/actflow-test-default"))
+            .unwrap();
+        let pos_shared = dirs
+            .iter()
+            .position(|p| p == Path::new("/opt/actflow-test-shared"))
+            .unwrap();
+        let pos_custom = dirs
+            .iter()
+            .position(|p| p == Path::new("/opt/actflow-test-custom"))
+            .unwrap();
+
+        assert!(pos_default < pos_shared);
+        assert!(pos_shared < pos_custom);
+        assert_eq!(
+            dirs.iter()
+                .filter(|p| *p == Path::new("/opt/actflow-test-shared"))
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_binary_in_dirs_resolves_node_from_extra_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir_non_exec =
+            std::env::temp_dir().join(format!("actflow-doc-noexec-{}", Uuid::new_v4()));
+        let dir_exec = std::env::temp_dir().join(format!("actflow-doc-exec-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_non_exec).unwrap();
+        std::fs::create_dir_all(&dir_exec).unwrap();
+
+        let non_exec_node = dir_non_exec.join("node");
+        std::fs::write(&non_exec_node, "#!/bin/sh\necho v0.0.0\n").unwrap();
+        let mut perms = std::fs::metadata(&non_exec_node).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&non_exec_node, perms).unwrap();
+
+        let exec_node = dir_exec.join("node");
+        std::fs::write(&exec_node, "#!/bin/sh\necho v24.99.0\n").unwrap();
+        let mut perms = std::fs::metadata(&exec_node).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&exec_node, perms).unwrap();
+
+        let mut cfg = TakeoverConfig::default();
+        cfg.runner.host_profiles.insert(
+            "default".to_string(),
+            HostProfile {
+                extra_path: vec![
+                    dir_non_exec.to_string_lossy().to_string(),
+                    dir_exec.to_string_lossy().to_string(),
+                ],
+                ..HostProfile::default()
+            },
+        );
+
+        let dirs = collect_host_search_dirs(&cfg);
+        let found = find_binary_in_dirs("node", &dirs).expect("should find executable mock node");
+        assert_eq!(found, exec_node);
+
+        let out = Command::new(&found).arg("--version").output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "v24.99.0");
+
+        let _ = std::fs::remove_dir_all(&dir_non_exec);
+        let _ = std::fs::remove_dir_all(&dir_exec);
+    }
 }

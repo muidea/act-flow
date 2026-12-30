@@ -153,7 +153,9 @@ impl GithubApiService {
             if page >= max_pages.max(1) {
                 break;
             }
-            let mut req = ureq::get(&url)
+            let agent = crate::http_client::build_agent(&url, Duration::from_secs(15));
+            let mut req = agent
+                .get(&url)
                 .header("Authorization", &format!("Bearer {token}"))
                 .header("Accept", "application/vnd.github+json")
                 .header("User-Agent", "actflow/0.1")
@@ -164,10 +166,6 @@ impl GithubApiService {
                 req = req.header("If-None-Match", et);
             }
             let mut resp = req
-                .config()
-                .http_status_as_error(false)
-                .timeout_global(Some(Duration::from_secs(15)))
-                .build()
                 .call()
                 .map_err(|e| GithubError::Transport(e.to_string()))?;
 
@@ -239,15 +237,13 @@ impl GithubApiService {
     pub fn get_pull(&self, repo: &str, number: u64) -> Result<GhPullRequest, GithubError> {
         let token = self.token()?;
         let url = format!("{}/repos/{repo}/pulls/{number}", self.api_base);
-        let mut resp = ureq::get(&url)
+        let agent = crate::http_client::build_agent(&url, Duration::from_secs(15));
+        let mut resp = agent
+            .get(&url)
             .header("Authorization", &format!("Bearer {token}"))
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "actflow/0.1")
             .header("X-GitHub-Api-Version", "2022-11-28")
-            .config()
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(15)))
-            .build()
             .call()
             .map_err(|e| GithubError::Transport(e.to_string()))?;
         self.update_rate_limits(&resp);
@@ -282,17 +278,15 @@ impl GithubApiService {
             payload["target_url"] = serde_json::Value::String(turl.to_string());
         }
 
+        let agent = crate::http_client::build_agent(&url, Duration::from_secs(15));
         let mut last_err = None;
         for attempt in 0..3u32 {
-            let res = ureq::post(&url)
+            let res = agent
+                .post(&url)
                 .header("Authorization", &format!("Bearer {token}"))
                 .header("Accept", "application/vnd.github+json")
                 .header("User-Agent", "actflow/0.1")
                 .header("X-GitHub-Api-Version", "2022-11-28")
-                .config()
-                .http_status_as_error(false)
-                .timeout_global(Some(Duration::from_secs(15)))
-                .build()
                 .send_json(&payload);
 
             match res {

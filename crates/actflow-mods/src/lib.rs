@@ -8,6 +8,7 @@ pub mod credentials_store;
 pub mod doctor;
 pub mod git;
 pub mod github;
+pub(crate) mod http_client;
 pub mod pat_store;
 pub mod poller;
 pub mod reporter;
