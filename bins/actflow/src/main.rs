@@ -665,50 +665,53 @@ async fn cmd_run(args: RunArgs) -> Result<i32, String> {
             .repo
             .ok_or_else(|| "either --local or --repo <owner/name> must be specified".to_string())?;
         let repo = actflow_proto::normalize_repo_slug(&raw_repo).map_err(|e| e.to_string())?;
-        let (event_name, ref_name, sha) = if let Some(pr_num) = args.pr {
-            (
-                EventName::PullRequest,
-                format!("refs/pull/{pr_num}/merge"),
-                args.sha.unwrap_or_else(|| format!("pr-{pr_num}")),
-            )
+        let git_helper = GitPoolService::new(cfg.resolved_data_dir(), cfg.github.token_env.clone());
+        let (target_kind, target_value, force_push_event) = if let Some(pr_num) = args.pr {
+            ("pr", pr_num.to_string(), false)
         } else if let Some(tag) = args.tag {
-            (
-                EventName::Push,
-                format!("refs/tags/{tag}"),
-                args.sha.unwrap_or_else(|| tag.clone()),
-            )
+            ("tag", tag, false)
         } else if let Some(branch) = args.branch {
-            (
-                EventName::Push,
-                format!("refs/heads/{branch}"),
-                args.sha.unwrap_or_else(|| branch.clone()),
-            )
-        } else if let Some(sha) = args.sha {
-            (
-                EventName::WorkflowDispatch,
-                "refs/heads/main".to_string(),
-                sha,
-            )
+            ("branch", branch, true)
+        } else if let Some(sha) = args.sha.clone() {
+            ("sha", sha, false)
         } else {
             return Err("specify one of --pr, --sha, --branch, or --tag with --repo".to_string());
         };
+        let mut resolved = git_helper
+            .prepare_manual_target(&repo, target_kind, &target_value)
+            .map_err(|e| e.to_string())?;
+        if force_push_event {
+            resolved.event_name = EventName::Push;
+        }
+        if target_kind != "sha"
+            && let Some(explicit_sha) = args.sha
+        {
+            let commit_sha = git_helper
+                .resolve_ref_to_commit(&repo, &explicit_sha)
+                .map_err(|e| e.to_string())?;
+            resolved.head_sha = commit_sha.clone();
+            resolved.checkout_sha = commit_sha;
+        }
         let req = ExecuteOnceRequest {
             repo: repo.clone(),
             trigger_source: TriggerSource::Manual,
-            event_name,
-            ref_name: ref_name.clone(),
-            head_sha: sha.clone(),
-            checkout_sha: sha,
+            event_name: resolved.event_name,
+            ref_name: resolved.ref_name.clone(),
+            head_sha: resolved.head_sha.clone(),
+            checkout_sha: resolved.checkout_sha,
             workflow_file: args.workflow,
             job_filter: args.job,
             matrix_filter,
             backend_override,
             report_status: args.report_status,
             local_repo_dir: None,
-            event_payload_json:
-                serde_json::json!({ "ref": ref_name, "repository": { "full_name": repo } })
-                    .to_string(),
-            default_branch: "refs/heads/main".to_string(),
+            event_payload_json: serde_json::json!({
+                "ref": resolved.ref_name,
+                "after": resolved.head_sha,
+                "repository": { "full_name": repo }
+            })
+            .to_string(),
+            default_branch: resolved.default_branch,
         };
         (
             AssemblyMode::RunRepo {

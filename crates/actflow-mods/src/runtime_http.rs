@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use actflow_proto::{
     ApiErrorEnvelope, ApprovalDecisionRequest, ApprovalStatus, BackendKind, CancelRunMsg,
-    EventName, ExecuteOnceAck, ExecuteOnceRequest, HealthSnapshotDto, JobApprovalDecidedMsg,
-    JobDetailDto, ManagedProjectView, PollNowMsg, ProjectsChangedMsg, RunDetailDto,
-    StorageSummaryDto, TakeoverConfig, TestGithubPatRequest, TriggerRunRequest, TriggerSource,
-    UpdateGithubPatRequest, UpdateGithubPatResponse, UpsertProjectRequest, WorkflowRunStatus,
-    component_id, normalize_repo_slug, topic,
+    ExecuteOnceAck, ExecuteOnceRequest, HealthSnapshotDto, JobApprovalDecidedMsg, JobDetailDto,
+    ManagedProjectView, PollNowMsg, ProjectsChangedMsg, RunDetailDto, StorageSummaryDto,
+    TakeoverConfig, TestGithubPatRequest, TriggerRunRequest, TriggerSource, UpdateGithubPatRequest,
+    UpdateGithubPatResponse, UpsertProjectRequest, WorkflowRunStatus, component_id,
+    normalize_repo_slug, topic,
 };
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -2471,43 +2471,57 @@ async fn ui_trigger_run(
                 .into_response();
         }
     };
-    let (event_name, ref_name, sha) = match req.target_kind.as_str() {
-        "pr" => (
-            EventName::PullRequest,
-            format!("refs/pull/{}/merge", req.target_value),
-            req.target_value.clone(),
-        ),
-        "tag" => (
-            EventName::Push,
-            format!("refs/tags/{}", req.target_value),
-            req.target_value.clone(),
-        ),
-        "sha" => (
-            EventName::WorkflowDispatch,
-            "refs/heads/main".to_string(),
-            req.target_value.clone(),
-        ),
-        _ => (
-            EventName::WorkflowDispatch,
-            format!("refs/heads/{}", req.target_value),
-            req.target_value.clone(),
-        ),
+    let git_handle = st.git.clone();
+    let repo_for_git = repo.clone();
+    let target_kind = req.target_kind.clone();
+    let target_value = req.target_value.clone();
+    let resolved = match tokio::task::spawn_blocking(move || {
+        let git = git_handle.acquire().map_err(|e| e.to_string())?;
+        git.prepare_manual_target(&repo_for_git, &target_kind, &target_value)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorEnvelope::new("GIT_PREPARE_FAILED", e, true)),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiErrorEnvelope::new(
+                    "GIT_PREPARE_TASK_ERROR",
+                    format!("git prepare task failed: {e}"),
+                    true,
+                )),
+            )
+                .into_response();
+        }
     };
     let exec_req = ExecuteOnceRequest {
         repo: repo.clone(),
         trigger_source: TriggerSource::Manual,
-        event_name,
-        ref_name,
-        head_sha: sha.clone(),
-        checkout_sha: sha,
+        event_name: resolved.event_name,
+        ref_name: resolved.ref_name.clone(),
+        head_sha: resolved.head_sha.clone(),
+        checkout_sha: resolved.checkout_sha,
         workflow_file: req.workflow,
         job_filter: req.job,
         matrix_filter: req.matrix,
         backend_override: None,
         report_status: req.report_status,
         local_repo_dir: None,
-        event_payload_json: serde_json::json!({ "repository": { "full_name": repo } }).to_string(),
-        default_branch: "refs/heads/main".to_string(),
+        event_payload_json: serde_json::json!({
+            "ref": resolved.ref_name,
+            "after": resolved.head_sha,
+            "repository": { "full_name": repo }
+        })
+        .to_string(),
+        default_branch: resolved.default_branch,
     };
     let opts = MessageOptions {
         lane_key: Some(format!("manual:{repo}:web")),
@@ -3165,7 +3179,7 @@ mod tests {
                 workflow_path: ".github/workflows/ci.yml".to_string(),
                 workflow_name: "CI".to_string(),
                 trigger_source: TriggerSource::Manual,
-                event_name: EventName::Push,
+                event_name: actflow_proto::EventName::Push,
                 ref_name: "refs/heads/main".to_string(),
                 head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
                 checkout_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),

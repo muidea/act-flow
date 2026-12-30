@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use actflow_proto::{TakeoverConfig, component_id, validate_repo_slug};
+use actflow_proto::{EventName, TakeoverConfig, component_id, validate_repo_slug};
 use base64::Engine;
 use modorch::prelude::*;
 use modorch::{FrameworkError, FrameworkResult, ServicePublisher};
@@ -34,6 +34,16 @@ pub struct OrphanBareRepo {
 struct CachedActionRef {
     sha: String,
     resolved_at_secs: i64,
+}
+
+/// Resolved Git target metadata for manual triggers (Web UI & CLI `--repo`).
+#[derive(Clone, Debug)]
+pub struct ResolvedManualTarget {
+    pub event_name: EventName,
+    pub ref_name: String,
+    pub head_sha: String,
+    pub checkout_sha: String,
+    pub default_branch: String,
 }
 
 /// Manages local shared bare repositories, transient worktrees/snapshots,
@@ -172,13 +182,116 @@ impl GitPoolService {
 
     /// Dereference an annotated or lightweight tag to its underlying commit SHA (`<tag>^{commit}`).
     pub fn deref_tag_to_commit(&self, repo: &str, tag: &str) -> Result<String, GitError> {
+        self.resolve_ref_to_commit(repo, &format!("refs/tags/{tag}"))
+    }
+
+    /// Resolve any branch ref, tag ref, PR ref, or commit SHA in the local bare repo to a 40-char commit SHA.
+    pub fn resolve_ref_to_commit(&self, repo: &str, rev: &str) -> Result<String, GitError> {
         let bare = self.bare_repo_path(repo)?;
         let mut cmd = self.git_cmd(false);
         cmd.arg("-C")
             .arg(&bare)
-            .args(["rev-parse", &format!("refs/tags/{tag}^{{commit}}")]);
-        let sha = self.run_git(cmd, "git rev-parse tag^{commit}")?;
+            .args(["rev-parse", "--verify", &format!("{rev}^{{commit}}")]);
+        let sha = self.run_git(cmd, "git rev-parse --verify ^{commit}")?;
         Ok(sha.trim().to_string())
+    }
+
+    /// Detect the local bare repo's default branch ref (`refs/heads/main` or `refs/heads/master`).
+    pub fn detect_default_branch(&self, repo: &str) -> String {
+        if self.resolve_ref_to_commit(repo, "refs/heads/main").is_ok() {
+            "refs/heads/main".to_string()
+        } else if self
+            .resolve_ref_to_commit(repo, "refs/heads/master")
+            .is_ok()
+        {
+            "refs/heads/master".to_string()
+        } else {
+            "refs/heads/main".to_string()
+        }
+    }
+
+    /// Ensure the shared bare repository exists and is fetched, then resolve a manual trigger
+    /// target (`branch`, `tag`, `pr`, or `sha`) into concrete 40-char commit SHAs.
+    pub fn prepare_manual_target(
+        &self,
+        repo: &str,
+        target_kind: &str,
+        target_value: &str,
+    ) -> Result<ResolvedManualTarget, GitError> {
+        let raw_val = target_value.trim();
+        if raw_val.is_empty() {
+            return Err(GitError::CommandFailed {
+                cmd: "prepare_manual_target".to_string(),
+                stderr: "target value cannot be empty".to_string(),
+            });
+        }
+
+        let (event_name, ref_name, head_sha, checkout_sha) = match target_kind {
+            "pr" => {
+                if !raw_val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(GitError::CommandFailed {
+                        cmd: "prepare_manual_target".to_string(),
+                        stderr: format!("invalid PR number '{raw_val}', expected digits"),
+                    });
+                }
+                let head_spec = format!("+refs/pull/{raw_val}/head:refs/pull/{raw_val}/head");
+                let merge_spec = format!("+refs/pull/{raw_val}/merge:refs/pull/{raw_val}/merge");
+                if self
+                    .ensure_and_fetch_bare(repo, &[&head_spec, &merge_spec])
+                    .is_err()
+                {
+                    self.ensure_and_fetch_bare(repo, &[&head_spec])?;
+                }
+                let head_sha =
+                    self.resolve_ref_to_commit(repo, &format!("refs/pull/{raw_val}/head"))?;
+                let checkout_sha = self
+                    .resolve_ref_to_commit(repo, &format!("refs/pull/{raw_val}/merge"))
+                    .unwrap_or_else(|_| head_sha.clone());
+                (
+                    EventName::PullRequest,
+                    format!("refs/pull/{raw_val}/merge"),
+                    head_sha,
+                    checkout_sha,
+                )
+            }
+            "tag" => {
+                let tag = raw_val.strip_prefix("refs/tags/").unwrap_or(raw_val);
+                self.ensure_and_fetch_bare(repo, &[])?;
+                let sha = self.resolve_ref_to_commit(repo, &format!("refs/tags/{tag}"))?;
+                (
+                    EventName::Push,
+                    format!("refs/tags/{tag}"),
+                    sha.clone(),
+                    sha,
+                )
+            }
+            "sha" => {
+                self.ensure_and_fetch_bare(repo, &[])?;
+                let sha = self.resolve_ref_to_commit(repo, raw_val)?;
+                let def_br = self.detect_default_branch(repo);
+                (EventName::WorkflowDispatch, def_br, sha.clone(), sha)
+            }
+            _ => {
+                let branch = raw_val.strip_prefix("refs/heads/").unwrap_or(raw_val);
+                self.ensure_and_fetch_bare(repo, &[])?;
+                let sha = self.resolve_ref_to_commit(repo, &format!("refs/heads/{branch}"))?;
+                (
+                    EventName::WorkflowDispatch,
+                    format!("refs/heads/{branch}"),
+                    sha.clone(),
+                    sha,
+                )
+            }
+        };
+
+        let default_branch = self.detect_default_branch(repo);
+        Ok(ResolvedManualTarget {
+            event_name,
+            ref_name,
+            head_sha,
+            checkout_sha,
+            default_branch,
+        })
     }
 
     /// Check whether a PR merge commit's parents include the expected `head_sha`.
@@ -485,6 +598,12 @@ impl GitPoolService {
         whitelist: &[String],
     ) -> Result<Vec<(String, String)>, GitError> {
         let bare = self.bare_repo_path(repo)?;
+        if !bare.exists() {
+            return Err(GitError::CommandFailed {
+                cmd: "read_bare_workflows".to_string(),
+                stderr: format!("bare repo not initialized for {repo}"),
+            });
+        }
         let mut ls = self.git_cmd(false);
         ls.arg("-C")
             .arg(&bare)
@@ -997,6 +1116,97 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(sub_dest.join("version.txt")).unwrap(),
             "feature-v2\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn read_bare_workflows_errors_when_missing_and_ref_resolution_works() {
+        let tmp = std::env::temp_dir().join(format!("actflow-git-ref-{}", uuid::Uuid::new_v4()));
+        let data_dir = tmp.join("data");
+        let src_repo = tmp.join("src");
+        std::fs::create_dir_all(&src_repo).unwrap();
+
+        let svc = GitPoolService::new(data_dir, "ACTFLOW_TEST_TOKEN".to_string());
+        svc.ensure_layout().unwrap();
+
+        // Missing bare repo must return Err rather than silently empty workflows
+        let missing = svc.read_bare_workflows("example-org/missing", "HEAD", &[]);
+        assert!(missing.is_err(), "expected error for missing bare repo");
+
+        let run = |args: &[&str], dir: &Path| {
+            let st = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+
+        run(&["init", "-b", "master"], &src_repo);
+        run(&["config", "user.email", "test@actflow.local"], &src_repo);
+        run(&["config", "user.name", "ActFlow Test"], &src_repo);
+        std::fs::write(src_repo.join("README.md"), "hello\n").unwrap();
+        run(&["add", "."], &src_repo);
+        run(&["commit", "-m", "initial"], &src_repo);
+        run(&["tag", "-a", "v1.0.0", "-m", "release v1"], &src_repo);
+
+        let head_out = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&src_repo)
+            .output()
+            .unwrap();
+        let expected_sha = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+        assert_eq!(expected_sha.len(), 40);
+
+        let bare = svc.bare_repo_path("example-org/master-only").unwrap();
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        run(
+            &[
+                "clone",
+                "--bare",
+                src_repo.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+            &tmp,
+        );
+
+        assert_eq!(
+            svc.detect_default_branch("example-org/master-only"),
+            "refs/heads/master"
+        );
+        assert_eq!(
+            svc.resolve_ref_to_commit("example-org/master-only", "refs/heads/master")
+                .unwrap(),
+            expected_sha
+        );
+        assert_eq!(
+            svc.resolve_ref_to_commit("example-org/master-only", "refs/tags/v1.0.0")
+                .unwrap(),
+            expected_sha
+        );
+        assert_eq!(
+            svc.resolve_ref_to_commit("example-org/master-only", &expected_sha[..7])
+                .unwrap(),
+            expected_sha
+        );
+
+        // When `main` exists, detect_default_branch prefers `refs/heads/main`
+        run(&["branch", "main", "master"], &src_repo);
+        let bare_main = svc.bare_repo_path("example-org/main-repo").unwrap();
+        run(
+            &[
+                "clone",
+                "--bare",
+                src_repo.to_str().unwrap(),
+                bare_main.to_str().unwrap(),
+            ],
+            &tmp,
+        );
+        assert_eq!(
+            svc.detect_default_branch("example-org/main-repo"),
+            "refs/heads/main"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

@@ -435,6 +435,14 @@ impl CoordinatorLaneHandler {
                     FrameworkError::InvalidConfig(format!("failed to read local workflows: {e}"))
                 })?
         } else {
+            if !git.bare_repo_path(&req.repo).is_ok_and(|p| p.exists()) {
+                git.ensure_and_fetch_bare(&req.repo, &[]).map_err(|e| {
+                    FrameworkError::InvalidConfig(format!(
+                        "failed to initialize bare repo for '{}': {e}",
+                        req.repo
+                    ))
+                })?;
+            }
             let whitelist = req
                 .workflow_file
                 .clone()
