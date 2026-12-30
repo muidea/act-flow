@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, SeekFrom};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -15,8 +15,8 @@ use actflow_proto::{
     normalize_repo_slug, topic,
 };
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
@@ -25,7 +25,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use dashmap::DashMap;
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use hmac::{Hmac, KeyInit, Mac};
 use modorch::prelude::*;
 use modorch::{
@@ -36,6 +36,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpSocket;
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -48,6 +49,17 @@ use crate::store::{self, StateStoreService, StoreError};
 pub const SERVICE_NAME: &str = "runtime_stub";
 
 const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'";
+const BLOB_IO_CHUNK_BYTES: usize = 64 * 1024;
+const BLOCKLIST_XML_MAX_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_BLOB_UPLOAD_LIMIT_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+fn effective_blob_upload_limit(cache_max_bytes: u64) -> u64 {
+    if cache_max_bytes > 0 {
+        cache_max_bytes
+    } else {
+        DEFAULT_BLOB_UPLOAD_LIMIT_BYTES
+    }
+}
 
 const INDEX_HTML: &str = include_str!("../../../frontend/index.html");
 const STYLES_CSS: &str = include_str!("../../../frontend/src/styles.css");
@@ -505,6 +517,29 @@ impl Initiator for RuntimeHttpInitiator {
 // =========================================================================
 
 fn build_stub_router(state: StubAppState) -> Router {
+    let streaming_routes = Router::new()
+        // Cache Service V1 REST binary upload/commit (streaming, bypasses Axum 2 MiB default limit)
+        .route(
+            "/_apis/artifactcache/caches/{cache_id}",
+            patch(v1_cache_patch).post(v1_cache_commit),
+        )
+        // Azure Block Blob compatible endpoints (streaming upload & HTTP Range download)
+        .route(
+            "/_blob/cache/{cache_id}",
+            put(blob_cache_upload)
+                .post(blob_cache_upload)
+                .get(blob_cache_download)
+                .head(blob_cache_download),
+        )
+        .route(
+            "/_blob/artifacts/{artifact_id}",
+            put(blob_artifact_upload)
+                .post(blob_artifact_upload)
+                .get(blob_artifact_download)
+                .head(blob_artifact_download),
+        )
+        .layer(DefaultBodyLimit::disable());
+
     Router::new()
         .route("/_probe", get(|| async { StatusCode::OK }))
         // Cache Service V2 (Twirp JSON)
@@ -523,10 +558,6 @@ fn build_stub_router(state: StubAppState) -> Router {
         // Cache Service V1 REST fallback
         .route("/_apis/artifactcache/cache", get(v1_cache_lookup))
         .route("/_apis/artifactcache/caches", post(v1_cache_reserve))
-        .route(
-            "/_apis/artifactcache/caches/{cache_id}",
-            patch(v1_cache_patch).post(v1_cache_commit),
-        )
         // Artifact Service V4 (Twirp JSON)
         .route(
             "/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact",
@@ -544,21 +575,7 @@ fn build_stub_router(state: StubAppState) -> Router {
             "/twirp/github.actions.results.api.v1.ArtifactService/GetSignedArtifactURL",
             post(twirp_artifact_download_url),
         )
-        // Azure Block Blob compatible endpoints (with HTTP Range download)
-        .route(
-            "/_blob/cache/{cache_id}",
-            put(blob_cache_upload)
-                .post(blob_cache_upload)
-                .get(blob_cache_download)
-                .head(blob_cache_download),
-        )
-        .route(
-            "/_blob/artifacts/{artifact_id}",
-            put(blob_artifact_upload)
-                .post(blob_artifact_upload)
-                .get(blob_artifact_download)
-                .head(blob_artifact_download),
-        )
+        .merge(streaming_routes)
         .with_state(state)
 }
 
@@ -1099,30 +1116,71 @@ async fn v1_cache_patch(
     State(st): State<StubAppState>,
     AxumPath(cache_id): AxumPath<i64>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     if extract_job_scope(&headers, &st.stub_svc).is_err() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let Ok(store) = st.store.acquire() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let dest = {
+        let Ok(store) = st.store.acquire() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let Ok(Some(entry)) = store.get_cache_by_id(cache_id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        st.data_dir.join(&entry.blob_rel_path)
     };
-    let Ok(Some(entry)) = store.get_cache_by_id(cache_id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let dest = st.data_dir.join(&entry.blob_rel_path);
-    if let Some(p) = dest.parent() {
-        let _ = std::fs::create_dir_all(p);
-    }
-    use std::io::Write;
-    let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&dest)
-    else {
+    if let Some(p) = dest.parent()
+        && tokio::fs::create_dir_all(p).await.is_err()
+    {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let limit = effective_blob_upload_limit(st.config.global.cache_max_bytes);
+    let (mut file, mut offset) = if let Some(start) = parse_content_range_start(&headers) {
+        if start > limit {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+        let Ok(mut f) = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&dest)
+            .await
+        else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        if f.seek(SeekFrom::Start(start)).await.is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        (f, start)
+    } else {
+        let Ok(f) = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&dest)
+            .await
+        else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        let cur_len = f.metadata().await.map(|m| m.len()).unwrap_or(0);
+        (f, cur_len)
     };
-    if f.write_all(&body).is_err() {
+
+    let mut data_stream = body.into_data_stream();
+    while let Some(chunk_res) = data_stream.next().await {
+        let Ok(chunk) = chunk_res else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let next_offset = offset.saturating_add(chunk.len() as u64);
+        if next_offset > limit {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+        if file.write_all(&chunk).await.is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        offset = next_offset;
+    }
+    if file.flush().await.is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     StatusCode::NO_CONTENT.into_response()
@@ -1145,6 +1203,11 @@ async fn v1_cache_commit(
     let dest = st.data_dir.join(&entry.blob_rel_path);
     let (size, sha) = hash_file(&dest).unwrap_or((0, String::new()));
     let _ = store.finalize_cache_entry(cache_id, size, &sha);
+    if let Ok(evicted) = store.evict_caches_lru(st.config.global.cache_max_bytes) {
+        for (rel, _) in evicted {
+            let _ = std::fs::remove_file(st.data_dir.join(rel));
+        }
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -1436,63 +1499,138 @@ async fn blob_cache_upload(
     State(st): State<StubAppState>,
     AxumPath(cache_id): AxumPath<i64>,
     Query(q): Query<BlobQuery>,
-    body: Bytes,
+    body: Body,
 ) -> Response {
-    let Ok(store) = st.store.acquire() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let dest = {
+        let Ok(store) = st.store.acquire() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let Ok(Some(entry)) = store.get_cache_by_id(cache_id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        st.data_dir.join(&entry.blob_rel_path)
     };
-    let Ok(Some(entry)) = store.get_cache_by_id(cache_id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let dest = st.data_dir.join(&entry.blob_rel_path);
-    handle_azure_blob_upload(
-        &st,
-        &format!("cache-{cache_id}"),
-        &dest,
-        q,
-        body,
-        |size, sha| {
-            let _ = store.finalize_cache_entry(cache_id, size, &sha);
-        },
-    )
+    match handle_azure_blob_upload(&st, &format!("cache-{cache_id}"), &dest, q, body).await {
+        Ok(Some((size, sha))) => {
+            if let Ok(store) = st.store.acquire() {
+                let _ = store.finalize_cache_entry(cache_id, size, &sha);
+            }
+            StatusCode::CREATED.into_response()
+        }
+        Ok(None) => StatusCode::CREATED.into_response(),
+        Err(resp) => resp,
+    }
 }
 
 async fn blob_artifact_upload(
     State(st): State<StubAppState>,
     AxumPath(artifact_id): AxumPath<i64>,
     Query(q): Query<BlobQuery>,
-    body: Bytes,
+    body: Body,
 ) -> Response {
-    let Ok(store) = st.store.acquire() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let dest = {
+        let Ok(store) = st.store.acquire() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let Ok(Some(art)) = store.get_artifact(artifact_id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        st.data_dir.join(&art.rel_path)
     };
-    let Ok(Some(art)) = store.get_artifact(artifact_id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let dest = st.data_dir.join(&art.rel_path);
-    handle_azure_blob_upload(
-        &st,
-        &format!("artifact-{artifact_id}"),
-        &dest,
-        q,
-        body,
-        |size, sha| {
-            let _ = store.finalize_artifact(artifact_id, size, &sha);
-        },
-    )
+    match handle_azure_blob_upload(&st, &format!("artifact-{artifact_id}"), &dest, q, body).await {
+        Ok(Some((size, sha))) => {
+            if let Ok(store) = st.store.acquire() {
+                let _ = store.finalize_artifact(artifact_id, size, &sha);
+            }
+            StatusCode::CREATED.into_response()
+        }
+        Ok(None) => StatusCode::CREATED.into_response(),
+        Err(resp) => resp,
+    }
 }
 
-fn handle_azure_blob_upload<F: FnOnce(u64, String)>(
+async fn stream_body_to_file(
+    body: Body,
+    dest: &std::path::Path,
+    max_bytes: u64,
+    compute_sha: bool,
+) -> Result<(u64, String), StatusCode> {
+    if let Some(p) = dest.parent() {
+        tokio::fs::create_dir_all(p)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    let mut file = tokio::fs::File::create(dest)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut hasher = compute_sha.then(Sha256::new);
+    let mut total = 0u64;
+    let mut data_stream = body.into_data_stream();
+
+    while let Some(chunk_res) = data_stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(_) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(dest).await;
+                return Err(StatusCode::BAD_REQUEST);
+            }
+        };
+        let next_total = total.saturating_add(chunk.len() as u64);
+        if next_total > max_bytes {
+            drop(file);
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        if file.write_all(&chunk).await.is_err() {
+            drop(file);
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        if let Some(h) = &mut hasher {
+            h.update(&chunk);
+        }
+        total = next_total;
+    }
+    if file.flush().await.is_err() {
+        drop(file);
+        let _ = tokio::fs::remove_file(dest).await;
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let sha = hasher
+        .map(|h| hex::encode(h.finalize()))
+        .unwrap_or_default();
+    Ok((total, sha))
+}
+
+async fn collect_body_bounded(body: Body, max_bytes: usize) -> Result<Vec<u8>, StatusCode> {
+    let mut buf = Vec::new();
+    let mut data_stream = body.into_data_stream();
+    while let Some(chunk_res) = data_stream.next().await {
+        let chunk = chunk_res.map_err(|_| StatusCode::BAD_REQUEST)?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn parse_content_range_start(headers: &HeaderMap) -> Option<u64> {
+    let raw = headers.get(header::CONTENT_RANGE)?.to_str().ok()?;
+    let range = raw.strip_prefix("bytes ")?.trim();
+    let start_str = range.split('-').next()?.trim();
+    start_str.parse::<u64>().ok()
+}
+
+async fn handle_azure_blob_upload(
     st: &StubAppState,
     key: &str,
     dest: &std::path::Path,
     q: BlobQuery,
-    body: Bytes,
-    on_commit: F,
-) -> Response {
-    if let Some(p) = dest.parent() {
-        let _ = std::fs::create_dir_all(p);
-    }
+    body: Body,
+) -> Result<Option<(u64, String)>, Response> {
+    let limit = effective_blob_upload_limit(st.config.global.cache_max_bytes);
     match q.comp.as_deref() {
         Some("block") => {
             let block_id = q.blockid.unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -1501,27 +1639,26 @@ fn handle_azure_blob_upload<F: FnOnce(u64, String)>(
                 .join("cache")
                 .join("blobs")
                 .join(format!(".blk-{key}-{}.part", Uuid::new_v4()));
-            if std::fs::write(&stage_path, &body).is_err() {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
+            stream_body_to_file(body, &stage_path, limit, false)
+                .await
+                .map_err(|code| code.into_response())?;
             st.staged_blocks
                 .entry(key.to_string())
                 .or_default()
                 .insert(block_id, stage_path);
-            StatusCode::CREATED.into_response()
+            Ok(None)
         }
         Some("blocklist") => {
-            let xml = String::from_utf8_lossy(&body);
+            let xml_bytes = collect_body_bounded(body, BLOCKLIST_XML_MAX_BYTES)
+                .await
+                .map_err(|code| code.into_response())?;
+            let xml = String::from_utf8_lossy(&xml_bytes);
             let order = extract_xml_block_ids(&xml);
             let blocks = st
                 .staged_blocks
                 .remove(key)
                 .map(|(_, v)| v)
                 .unwrap_or_default();
-            let Ok(mut out) = std::fs::File::create(dest) else {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            };
-            use std::io::Write;
             let ordered_paths: Vec<PathBuf> = if order.is_empty() {
                 blocks.values().cloned().collect()
             } else {
@@ -1530,37 +1667,79 @@ fn handle_azure_blob_upload<F: FnOnce(u64, String)>(
                     .filter_map(|id| blocks.get(id).cloned())
                     .collect()
             };
-            for part in &ordered_paths {
-                if let Ok(bytes) = std::fs::read(part) {
-                    let _ = out.write_all(&bytes);
+
+            let commit_res: Result<(u64, String), StatusCode> = async {
+                if let Some(p) = dest.parent() {
+                    tokio::fs::create_dir_all(p)
+                        .await
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                }
+                let mut out = tokio::fs::File::create(dest)
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                let mut hasher = Sha256::new();
+                let mut total_written = 0u64;
+                let mut buf = vec![0u8; BLOB_IO_CHUNK_BYTES];
+
+                for part in &ordered_paths {
+                    let mut part_file = match tokio::fs::File::open(part).await {
+                        Ok(f) => f,
+                        Err(_) => continue,
+                    };
+                    loop {
+                        let n = part_file
+                            .read(&mut buf)
+                            .await
+                            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                        if n == 0 {
+                            break;
+                        }
+                        let next_total = total_written.saturating_add(n as u64);
+                        if next_total > limit {
+                            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                        }
+                        out.write_all(&buf[..n])
+                            .await
+                            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                        hasher.update(&buf[..n]);
+                        total_written = next_total;
+                    }
+                }
+                out.flush()
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                Ok((total_written, hex::encode(hasher.finalize())))
+            }
+            .await;
+
+            for part in blocks.values() {
+                let _ = tokio::fs::remove_file(part).await;
+            }
+            match commit_res {
+                Ok(meta) => Ok(Some(meta)),
+                Err(code) => {
+                    let _ = tokio::fs::remove_file(dest).await;
+                    Err(code.into_response())
                 }
             }
-            for part in blocks.values() {
-                let _ = std::fs::remove_file(part);
-            }
-            let (size, sha) = hash_file(dest).unwrap_or((0, String::new()));
-            on_commit(size, sha);
-            StatusCode::CREATED.into_response()
         }
         _ => {
-            if std::fs::write(dest, &body).is_err() {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-            let (size, sha) = hash_file(dest).unwrap_or((body.len() as u64, String::new()));
-            on_commit(size, sha);
-            StatusCode::CREATED.into_response()
+            let meta = stream_body_to_file(body, dest, limit, true)
+                .await
+                .map_err(|code| code.into_response())?;
+            Ok(Some(meta))
         }
     }
 }
 
-fn extract_xml_block_ids(xml: &str) -> Vec<String> {
+fn extract_xml_tag_values(xml: &str, open: &str, close: &str) -> Vec<String> {
     let mut ids = Vec::new();
     let mut rest = xml;
-    while let Some(start) = rest.find("<Latest>") {
-        let after = &rest[start + 8..];
-        if let Some(end) = after.find("</Latest>") {
+    while let Some(start) = rest.find(open) {
+        let after = &rest[start + open.len()..];
+        if let Some(end) = after.find(close) {
             ids.push(after[..end].trim().to_string());
-            rest = &after[end + 9..];
+            rest = &after[end + close.len()..];
         } else {
             break;
         }
@@ -1568,43 +1747,60 @@ fn extract_xml_block_ids(xml: &str) -> Vec<String> {
     ids
 }
 
+fn extract_xml_block_ids(xml: &str) -> Vec<String> {
+    let latest = extract_xml_tag_values(xml, "<Latest>", "</Latest>");
+    if !latest.is_empty() {
+        return latest;
+    }
+    extract_xml_tag_values(xml, "<Uncommitted>", "</Uncommitted>")
+}
+
 async fn blob_cache_download(
     State(st): State<StubAppState>,
     AxumPath(cache_id): AxumPath<i64>,
+    method: Method,
     headers: HeaderMap,
 ) -> Response {
-    let Ok(store) = st.store.acquire() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let path = {
+        let Ok(store) = st.store.acquire() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let Ok(Some(entry)) = store.get_cache_by_id(cache_id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        st.data_dir.join(&entry.blob_rel_path)
     };
-    let Ok(Some(entry)) = store.get_cache_by_id(cache_id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    serve_file_with_range(&st.data_dir.join(&entry.blob_rel_path), &headers, None)
+    serve_file_with_range(&path, &method, &headers, None).await
 }
 
 async fn blob_artifact_download(
     State(st): State<StubAppState>,
     AxumPath(artifact_id): AxumPath<i64>,
+    method: Method,
     headers: HeaderMap,
 ) -> Response {
-    let Ok(store) = st.store.acquire() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let (path, name) = {
+        let Ok(store) = st.store.acquire() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let Ok(Some(art)) = store.get_artifact(artifact_id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        (st.data_dir.join(&art.rel_path), art.name)
     };
-    let Ok(Some(art)) = store.get_artifact(artifact_id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    serve_file_with_range(&st.data_dir.join(&art.rel_path), &headers, Some(&art.name))
+    serve_file_with_range(&path, &method, &headers, Some(&name)).await
 }
 
-fn serve_file_with_range(
+async fn serve_file_with_range(
     path: &std::path::Path,
+    method: &Method,
     headers: &HeaderMap,
     download_name: Option<&str>,
 ) -> Response {
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Ok(meta) = file.metadata() else {
+    let Ok(meta) = file.metadata().await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let total = meta.len();
@@ -1633,12 +1829,6 @@ fn serve_file_with_range(
     };
 
     let len = if total == 0 { 0 } else { end - start + 1 };
-    let mut buf = vec![0u8; len as usize];
-    if len > 0 && (file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err())
-    {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
-
     let mut resp = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -1657,15 +1847,52 @@ fn serve_file_with_range(
             format!("attachment; filename=\"{name}.zip\""),
         );
     }
-    resp.body(Body::from(buf))
+
+    if *method == Method::HEAD || len == 0 {
+        return resp
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    if file.seek(SeekFrom::Start(start)).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+
+    let body_stream = stream::unfold((file, len), |(mut f, remaining)| async move {
+        if remaining == 0 {
+            return None;
+        }
+        let to_read = (BLOB_IO_CHUNK_BYTES as u64).min(remaining) as usize;
+        let mut buf = vec![0u8; to_read];
+        match f.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((
+                    Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
+                    (f, remaining - n as u64),
+                ))
+            }
+            Err(e) => Some((Err(e), (f, 0))),
+        }
+    });
+    resp.body(Body::from_stream(body_stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn hash_file(path: &std::path::Path) -> std::io::Result<(u64, String)> {
-    let bytes = std::fs::read(path)?;
-    let len = bytes.len() as u64;
-    let digest = hex::encode(Sha256::digest(&bytes));
-    Ok((len, digest))
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; BLOB_IO_CHUNK_BYTES];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((total, hex::encode(hasher.finalize())))
 }
 
 // =========================================================================
@@ -2136,17 +2363,16 @@ async fn ui_download_artifact(
     if !st.config.global.ui_public_readonly && !is_authenticated_admin(&st, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let Ok(store) = st.store.acquire() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let (path, name) = {
+        let Ok(store) = st.store.acquire() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let Ok(Some(art)) = store.get_artifact(artifact_id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        (st.config.resolved_data_dir().join(&art.rel_path), art.name)
     };
-    let Ok(Some(art)) = store.get_artifact(artifact_id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    serve_file_with_range(
-        &st.config.resolved_data_dir().join(&art.rel_path),
-        &headers,
-        Some(&art.name),
-    )
+    serve_file_with_range(&path, &Method::GET, &headers, Some(&name)).await
 }
 
 fn is_job_terminal(
@@ -3320,6 +3546,329 @@ mod tests {
         let pruned = store_svc.prune_artifacts(None, true).unwrap();
         assert_eq!(pruned.len(), 1);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn stub_blob_and_v1_cache_stream_over_2mb_and_enforce_limit() {
+        assert_eq!(
+            parse_content_range_start(&{
+                let mut h = HeaderMap::new();
+                h.insert(
+                    header::CONTENT_RANGE,
+                    HeaderValue::from_static("bytes 1024-4095/*"),
+                );
+                h
+            }),
+            Some(1024)
+        );
+        assert_eq!(
+            extract_xml_block_ids(
+                "<BlockList><Uncommitted>blk-1</Uncommitted><Uncommitted>blk-2</Uncommitted></BlockList>"
+            ),
+            vec!["blk-1".to_string(), "blk-2".to_string()]
+        );
+
+        let tmp = std::env::temp_dir().join(format!("actflow-blob-stream-{}", Uuid::new_v4()));
+        let repo_dir = tmp.join("repo");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(repo_dir.join(".github/workflows")).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(
+            repo_dir.join(".github/workflows/cache_v1.yml"),
+            r#"
+name: Stream Cache V1 Test
+on: push
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reserve, PATCH 3 MiB, Commit, and verify SHA-256
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, urllib.request
+          base = os.environ["ACTIONS_RUNTIME_URL"].rstrip("/")
+          tok = os.environ["ACTIONS_RUNTIME_TOKEN"]
+          op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          def req(method, path, data=None, headers=None):
+              hdrs = {"Authorization": f"Bearer {tok}"}
+              if headers:
+                  hdrs.update(headers)
+              r = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
+              with op.open(r, timeout=30) as resp:
+                  return resp.status, resp.read()
+          st, body = req(
+              "POST",
+              "/_apis/artifactcache/caches",
+              json.dumps({"key": "v1-stream-3m", "version": "ver1"}).encode(),
+              {"Content-Type": "application/json"},
+          )
+          assert st == 201, f"reserve {st}"
+          cid = json.loads(body)["cacheId"]
+          payload = (b"V1STREAM!" * ((3 * 1024 * 1024 // 9) + 1))[:3 * 1024 * 1024]
+          sha = hashlib.sha256(payload).hexdigest()
+          st, _ = req(
+              "PATCH",
+              f"/_apis/artifactcache/caches/{cid}",
+              payload,
+              {"Content-Type": "application/octet-stream", "Content-Range": f"bytes 0-{len(payload) - 1}/*"},
+          )
+          assert st == 204, f"patch {st}"
+          st, _ = req("POST", f"/_apis/artifactcache/caches/{cid}", b"{}", {"Content-Type": "application/json"})
+          assert st == 204, f"commit {st}"
+          st, dl = req("GET", f"/_blob/cache/{cid}")
+          assert st == 200 and hashlib.sha256(dl).hexdigest() == sha, f"dl {st} len={len(dl)}"
+          print("V1_STREAM_3MIB_OK")
+          PY
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = TakeoverConfig::default();
+        cfg.global.data_dir = data_dir.to_string_lossy().to_string();
+        cfg.global.stub_bind = "127.0.0.1:0".to_string();
+        cfg.global.ui_bind = "127.0.0.1:0".to_string();
+        cfg.global.cache_max_bytes = 6 * 1024 * 1024;
+        let cfg = Arc::new(cfg);
+
+        let host = HostHandles::new("blob-stream-token".to_string(), false);
+        let mut log_rx = host.log_hub.subscribe();
+        let mode = crate::AssemblyMode::Daemon {
+            trigger_head_on_init: false,
+        };
+        let mut builder = ApplicationBuilder::new("actflow-blob-stream-test");
+        crate::register_all(&mut builder, cfg, host.clone(), mode).unwrap();
+        let handle = builder
+            .selection(crate::build_selection(mode))
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        host.attach_handle(handle.clone());
+
+        let stub_addr = host.bound_stub_addr().expect("stub bound addr");
+        let base_url = format!("http://{stub_addr}");
+
+        // Exercise V1 cache 3 MiB streaming PATCH via real workflow step JWT
+        let req = ExecuteOnceRequest {
+            repo: "local/blob-stream".to_string(),
+            trigger_source: TriggerSource::Local,
+            event_name: actflow_proto::EventName::Push,
+            ref_name: "refs/heads/main".to_string(),
+            head_sha: "0000000000000000000000000000000000000000".to_string(),
+            checkout_sha: "0000000000000000000000000000000000000000".to_string(),
+            workflow_file: Some("cache_v1.yml".to_string()),
+            job_filter: None,
+            matrix_filter: Default::default(),
+            backend_override: Some(BackendKind::Host),
+            report_status: false,
+            local_repo_dir: Some(repo_dir),
+            event_payload_json: "{}".to_string(),
+            default_branch: "refs/heads/main".to_string(),
+        };
+        let ack = handle
+            .event_hub()
+            .external()
+            .request_wait::<_, ExecuteOnceAck>(
+                topic::RUN_EXECUTE_ONCE,
+                Destination::Component(ComponentRef::module(component_id::COORDINATOR)),
+                req,
+                MessageOptions {
+                    lane_key: Some("manual:local/blob-stream:test".to_string()),
+                    ..Default::default()
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap()
+            .wait(Duration::from_secs(10))
+            .await
+            .unwrap();
+        let mut rx = ack.outcome_rx.clone();
+        let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(res) = rx.borrow().clone() {
+                    break res;
+                }
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("v1 stream workflow should finish");
+        assert_eq!(outcome.exit_code, 0, "summary: {}", outcome.summary);
+
+        let mut lines = Vec::new();
+        while let Ok(ev) = log_rx.try_recv() {
+            lines.push(ev.line);
+        }
+        assert!(
+            lines.iter().any(|l| l.contains("V1_STREAM_3MIB_OK")),
+            "{lines:?}"
+        );
+
+        // Seed cache & artifact rows directly for Azure Blob single-shot, blocklist, Range, and 413 checks
+        let store_svc = StateStoreService::open(&data_dir.join("state.db")).unwrap();
+        let cache_rel_3m = "cache/blobs/test-single-3m.bin";
+        let cache_3m_id = store_svc
+            .reserve_cache_entry(
+                "local/blob-stream",
+                "refs/heads/main",
+                "k3m",
+                "v1",
+                cache_rel_3m,
+            )
+            .unwrap();
+        let cache_rel_7m = "cache/blobs/test-over-7m.bin";
+        let cache_7m_id = store_svc
+            .reserve_cache_entry(
+                "local/blob-stream",
+                "refs/heads/main",
+                "k7m",
+                "v1",
+                cache_rel_7m,
+            )
+            .unwrap();
+        let run_id = ack.run_id.clone();
+        let job_id = store_svc.list_job_runs_for_run(&run_id).unwrap()[0]
+            .job_run_id
+            .clone();
+        let art_id = store_svc
+            .create_artifact(
+                &run_id,
+                &job_id,
+                "art-5m",
+                "artifacts/test-art-5m.zip",
+                None,
+            )
+            .unwrap();
+
+        let data_dir_chk = data_dir.clone();
+        let base_url_chk = base_url.clone();
+        tokio::task::spawn_blocking(move || {
+            let agent = ureq::Agent::config_builder()
+                .proxy(None)
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(30)))
+                .build()
+                .new_agent();
+
+            // 1. Single-shot PUT 3 MiB -> 201, HEAD 200, Range 206, full GET SHA-256
+            let size_3m = 3 * 1024 * 1024usize;
+            let payload_3m: Vec<u8> = (0..size_3m).map(|i| (i % 251) as u8).collect();
+            let sha_3m = hex::encode(Sha256::digest(&payload_3m));
+            let put_resp = agent
+                .put(&format!("{base_url_chk}/_blob/cache/{cache_3m_id}"))
+                .header("Content-Type", "application/octet-stream")
+                .send(&payload_3m[..])
+                .unwrap();
+            assert_eq!(put_resp.status().as_u16(), 201);
+
+            let head_resp = agent
+                .head(&format!("{base_url_chk}/_blob/cache/{cache_3m_id}"))
+                .call()
+                .unwrap();
+            assert_eq!(head_resp.status().as_u16(), 200);
+            assert_eq!(
+                head_resp
+                    .headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok()),
+                Some("3145728")
+            );
+
+            let mut range_resp = agent
+                .get(&format!("{base_url_chk}/_blob/cache/{cache_3m_id}"))
+                .header("Range", "bytes=1048576-2097151")
+                .call()
+                .unwrap();
+            assert_eq!(range_resp.status().as_u16(), 206);
+            let range_bytes = range_resp.body_mut().read_to_vec().unwrap();
+            assert_eq!(range_bytes, payload_3m[1_048_576..2_097_152]);
+
+            let mut full_resp = agent
+                .get(&format!("{base_url_chk}/_blob/cache/{cache_3m_id}"))
+                .call()
+                .unwrap();
+            assert_eq!(full_resp.status().as_u16(), 200);
+            let full_bytes = full_resp.body_mut().read_to_vec().unwrap();
+            assert_eq!(hex::encode(Sha256::digest(&full_bytes)), sha_3m);
+
+            // 2. Azure Block Blob staged upload: two 2.5 MiB blocks + blocklist = 5 MiB
+            let blk_size = 2_621_440usize;
+            let blk1: Vec<u8> = (0..blk_size).map(|i| ((i + 17) % 253) as u8).collect();
+            let blk2: Vec<u8> = (0..blk_size).map(|i| ((i + 91) % 241) as u8).collect();
+            let mut combined = Vec::with_capacity(blk_size * 2);
+            combined.extend_from_slice(&blk1);
+            combined.extend_from_slice(&blk2);
+            let sha_5m = hex::encode(Sha256::digest(&combined));
+
+            let b1_resp = agent
+                .put(&format!(
+                    "{base_url_chk}/_blob/artifacts/{art_id}?comp=block&blockid=b1"
+                ))
+                .send(&blk1[..])
+                .unwrap();
+            assert_eq!(b1_resp.status().as_u16(), 201);
+            let b2_resp = agent
+                .put(&format!(
+                    "{base_url_chk}/_blob/artifacts/{art_id}?comp=block&blockid=b2"
+                ))
+                .send(&blk2[..])
+                .unwrap();
+            assert_eq!(b2_resp.status().as_u16(), 201);
+            let xml = "<BlockList><Latest>b1</Latest><Latest>b2</Latest></BlockList>";
+            let bl_resp = agent
+                .put(&format!(
+                    "{base_url_chk}/_blob/artifacts/{art_id}?comp=blocklist"
+                ))
+                .send(xml.as_bytes())
+                .unwrap();
+            assert_eq!(bl_resp.status().as_u16(), 201);
+
+            let mut art_get = agent
+                .get(&format!("{base_url_chk}/_blob/artifacts/{art_id}"))
+                .call()
+                .unwrap();
+            assert_eq!(art_get.status().as_u16(), 200);
+            let art_bytes = art_get.body_mut().read_to_vec().unwrap();
+            assert_eq!(art_bytes.len(), 5_242_880);
+            assert_eq!(hex::encode(Sha256::digest(&art_bytes)), sha_5m);
+
+            let leftover_parts: Vec<_> = std::fs::read_dir(data_dir_chk.join("cache/blobs"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+                .collect();
+            assert!(
+                leftover_parts.is_empty(),
+                "expected no staged .part files left: {leftover_parts:?}"
+            );
+
+            // 3. Limit enforcement: 7 MiB > cache_max_bytes (6 MiB) -> 413 & file removed
+            let payload_7m = vec![0x5Au8; 7 * 1024 * 1024];
+            let over_resp = agent
+                .put(&format!("{base_url_chk}/_blob/cache/{cache_7m_id}"))
+                .header("Content-Type", "application/octet-stream")
+                .send(&payload_7m[..])
+                .unwrap();
+            assert_eq!(over_resp.status().as_u16(), 413);
+            assert!(!data_dir_chk.join(cache_rel_7m).exists());
+        })
+        .await
+        .unwrap();
+
+        let finalized_art = store_svc.get_artifact(art_id).unwrap().unwrap();
+        assert_eq!(finalized_art.size_bytes, 5_242_880);
+        let finalized_cache = store_svc.get_cache_by_id(cache_3m_id).unwrap().unwrap();
+        assert_eq!(finalized_cache.size_bytes, 3_145_728);
+
+        host.clear_handle();
+        let receipt = handle
+            .shutdown_checked(modorch::ShutdownOptions::graceful())
+            .await
+            .unwrap();
+        assert_eq!(receipt, modorch::ShutdownReceipt::GracefullyStopped);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
