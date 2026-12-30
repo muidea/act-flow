@@ -12,6 +12,7 @@ import {
 } from './api.js';
 import {
   createDraftStore,
+  validateGithubPatDraft,
   validateProjectDraft,
   validateTriggerDraft,
 } from './drafts.js';
@@ -29,6 +30,10 @@ const state = {
   approvals: [],
   storage: { caches: [], artifacts: [], orphan_repos: [] },
   runnerConfig: null,
+  githubPat: null,
+  patTesting: false,
+  patClearing: false,
+  patLastTest: null,
   doctorChecks: [],
   doctorRunning: false,
   draftStore: createDraftStore(),
@@ -214,6 +219,18 @@ function renderOverviewView() {
         <button type="button" class="btn" data-action="refresh-data">刷新数据</button>
       </div>
     </div>
+
+    ${
+      isWritable() && state.githubPat && !state.githubPat.configured
+        ? `<div class="inline-alert is-warn">
+             <span>当前尚未配置 GitHub PAT：远端仓库轮询、私有库拉取与状态回写将无法工作。</span>
+             <div class="action-group">
+               <button type="button" class="btn btn-primary btn-xs" data-action="open-github-pat-modal">立即配置 GitHub PAT</button>
+               <button type="button" class="btn btn-xs" data-action="switch-tab" data-tab="doctor">前往环境诊断</button>
+             </div>
+           </div>`
+        : ''
+    }
 
     <section class="kpi-grid">
       <div class="kpi-card">
@@ -560,7 +577,60 @@ function renderStorageView() {
   `;
 }
 
+function patSourceBadge(source) {
+  if (source === 'ui_override') return '<span class="tag tag-ok">Web UI 托管</span>';
+  if (source === 'env') return '<span class="tag tag-blue">环境变量</span>';
+  return '<span class="tag tag-warn">未配置</span>';
+}
+
+function renderPatVerifyNotice(res) {
+  if (!res) return '';
+  const extras = [];
+  if (res.scopes) extras.push(`Scopes: ${res.scopes}`);
+  if (res.rate_limit_remaining != null) extras.push(`剩余配额: ${res.rate_limit_remaining}`);
+  const detail = extras.length > 0 ? `（${extras.join(' · ')}）` : '';
+  return `<div class="pat-notice ${res.valid ? 'is-ok' : 'is-error'}">${escapeHtml(res.message + detail)}</div>`;
+}
+
 function renderDoctorView() {
+  const pat = state.githubPat;
+  const patActionsHtml = isWritable()
+    ? `<div class="action-group">
+         <button type="button" class="btn btn-primary btn-sm" data-action="open-github-pat-modal">配置 / 更新 PAT</button>
+         <button type="button" class="btn btn-sm" data-action="test-current-github-pat" ${state.patTesting || !pat?.configured ? 'disabled' : ''}>${state.patTesting ? '测试中...' : '测试当前 PAT'}</button>
+         ${pat?.source === 'ui_override' ? `<button type="button" class="btn btn-danger btn-sm" data-action="open-clear-pat-modal" ${state.patClearing ? 'disabled' : ''}>清除托管 PAT</button>` : ''}
+       </div>`
+    : '';
+  const patBodyHtml = !isWritable()
+    ? '<div class="empty-state"><p class="empty-state-title">需要管理权限</p><p class="empty-state-desc">解锁管理态后可查看脱敏状态并配置或清除 Web UI 托管 GitHub PAT。</p></div>'
+    : !pat
+      ? '<div class="empty-state"><p class="empty-state-title">正在读取 PAT 状态...</p></div>'
+      : `<div class="pat-panel-body">
+           <div class="pat-meta-grid">
+             <div class="pat-meta-item">
+               <div class="pat-meta-label">当前生效来源</div>
+               <div class="pat-meta-value">${patSourceBadge(pat.source)}</div>
+             </div>
+             <div class="pat-meta-item">
+               <div class="pat-meta-label">脱敏预览</div>
+               <div class="pat-meta-value mono">${escapeHtml(pat.masked_preview || '未配置')}</div>
+             </div>
+             <div class="pat-meta-item">
+               <div class="pat-meta-label">回退环境变量</div>
+               <div class="pat-meta-value mono">${escapeHtml(pat.token_env)} (${pat.env_present ? '宿主机已设置' : '未设置'})</div>
+             </div>
+             <div class="pat-meta-item">
+               <div class="pat-meta-label">GitHub API 地址</div>
+               <div class="pat-meta-value mono">${escapeHtml(pat.api_base)}</div>
+             </div>
+             <div class="pat-meta-item">
+               <div class="pat-meta-label">最近更新时间</div>
+               <div class="pat-meta-value">${escapeHtml(pat.updated_at_ms ? formatRelativeMs(pat.updated_at_ms) : '-')}</div>
+             </div>
+           </div>
+           ${renderPatVerifyNotice(state.patLastTest)}
+         </div>`;
+
   const labels = state.runnerConfig ? Object.entries(state.runnerConfig.labels || {}) : [];
   const labelRows =
     labels.length === 0
@@ -591,9 +661,19 @@ function renderDoctorView() {
 
   return `
     <div class="page-header">
-      <div><h1 class="page-title">环境诊断与 Runner 标签路由</h1><p class="page-desc">只读查看 [runner.labels] 映射并按需触发 actflow doctor 巡检。</p></div>
+      <div><h1 class="page-title">环境诊断与 Runner 标签路由</h1><p class="page-desc">管理 GitHub PAT 托管凭据、只读查看 [runner.labels] 映射并按需触发 actflow doctor 巡检。</p></div>
       <div class="action-group">${isWritable() ? `<button type="button" class="btn btn-primary" data-action="run-doctor" ${state.doctorRunning ? 'disabled' : ''}>${state.doctorRunning ? '巡检中...' : '运行环境巡检'}</button>` : ''}</div>
     </div>
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h2 class="panel-title">GitHub PAT 凭据配置</h2>
+          <div class="panel-subtitle">Web UI 托管 PAT 独立持久化于 &lt;data_dir&gt;/github.pat.json（0600），热生效无需重启；不会写入 takeover.toml 或 state.db。</div>
+        </div>
+        ${patActionsHtml}
+      </div>
+      ${patBodyHtml}
+    </section>
     <section class="panel">
       <div class="panel-header"><h2 class="panel-title">标签路由表（只读）</h2></div>
       <div class="table-wrap"><table class="data-table"><thead><tr><th>runs-on 标签</th><th>后端</th><th>目标配置</th></tr></thead><tbody>${labelRows}</tbody></table></div>
@@ -762,14 +842,21 @@ function openModal(kind, payload, triggerEl) {
   state.modal.kind = kind;
   state.modal.payload = payload || null;
   state.modal.triggerEl = triggerEl || document.activeElement;
-  const isCompact = kind === 'auth' || kind === 'delete-project' || kind === 'prune-storage';
+  const isCompact =
+    kind === 'auth' ||
+    kind === 'delete-project' ||
+    kind === 'prune-storage' ||
+    kind === 'clear-pat';
   dom.modalDialog.classList.toggle('is-compact', isCompact);
+  dom.modalDialog.classList.toggle('is-pat', kind === 'github-pat');
 
   if (kind === 'project') {
     const existing = payload?.repo ? state.projects.find((p) => p.repo === payload.repo) : null;
     state.draftStore.openProject(existing);
   } else if (kind === 'trigger') {
     state.draftStore.openTrigger(payload?.repo || state.projects[0]?.repo || '');
+  } else if (kind === 'github-pat') {
+    state.draftStore.openGithubPat();
   }
 
   renderModalContent();
@@ -948,6 +1035,44 @@ function renderModalContent() {
     return;
   }
 
+  if (kind === 'github-pat') {
+    const draft = dState.githubPat;
+    const pat = state.githubPat;
+    const busy = draft.testing || draft.saving;
+    const curPreview = pat?.configured
+      ? `${pat.masked_preview || '已配置'}`
+      : '尚未配置';
+    dom.modalTitle.textContent = '配置 GitHub Personal Access Token';
+    dom.modalBody.innerHTML = `
+      <div class="pat-notice">当前状态：${patSourceBadge(pat?.source || 'none')} <span class="mono">${escapeHtml(curPreview)}</span></div>
+      <div class="form-field">
+        <label class="form-label" for="fld-github-pat">GitHub Personal Access Token</label>
+        <input id="fld-github-pat" class="input mono" type="password" autocomplete="off" spellcheck="false" value="${escapeHtml(draft.token)}" data-draft="githubPat.token" placeholder="输入 ghp_... 或 github_pat_...（仅提交写入，绝不回显明文）" ${busy ? 'disabled' : ''}>
+        <div class="form-hint">建议授予 repo（私有仓库拉取/提交状态）权限；保存后立即对轮询、裸库拉取、日志脱敏与诊断巡检生效。</div>
+      </div>
+      <label class="checkbox-row"><input type="checkbox" ${draft.verifyBeforeSave ? 'checked' : ''} data-draft-check="githubPat.verifyBeforeSave" ${busy ? 'disabled' : ''}> <span>保存前在线校验 GitHub API 权限（GET /rate_limit）</span></label>
+      ${renderPatVerifyNotice(draft.testResult)}
+      <div class="form-error">${escapeHtml(draft.errors.join('；'))}</div>`;
+    dom.modalFooter.innerHTML =
+      `<button type="button" class="btn" data-action="close-modal" ${draft.saving ? 'disabled' : ''}>取消</button>` +
+      `<button type="button" class="btn" data-action="test-github-pat" ${busy ? 'disabled' : ''}>${draft.testing ? '校验中...' : '测试连通'}</button>` +
+      `<button type="button" class="btn btn-primary" data-action="submit-github-pat" ${busy ? 'disabled' : ''}>${draft.saving ? '保存中...' : '保存并热生效'}</button>`;
+    return;
+  }
+
+  if (kind === 'clear-pat') {
+    const pat = state.githubPat;
+    const fallbackNote = pat?.env_present
+      ? `清除后将立即回退至宿主机环境变量 <code class="mono">${escapeHtml(pat.token_env)}</code>。`
+      : '宿主机未设置回退环境变量，清除后将恢复为未配置状态。';
+    dom.modalTitle.textContent = '确认清除 Web UI 托管 PAT';
+    dom.modalBody.innerHTML = `<p>将删除本地 <code class="mono">github.pat.json</code> 凭据文件。</p><p class="cell-meta">${fallbackNote}</p>`;
+    dom.modalFooter.innerHTML =
+      `<button type="button" class="btn" data-action="close-modal" ${state.patClearing ? 'disabled' : ''}>取消</button>` +
+      `<button type="button" class="btn btn-danger-solid" data-action="confirm-clear-github-pat" ${state.patClearing ? 'disabled' : ''}>${state.patClearing ? '清除中...' : '确认清除'}</button>`;
+    return;
+  }
+
   if (kind === 'export-toml') {
     dom.modalTitle.textContent = '导出 takeover.toml 片段';
     dom.modalBody.innerHTML = `<pre class="code-block" id="toml-export-pre">${escapeHtml(state.modal.tomlText)}</pre>`;
@@ -970,18 +1095,22 @@ async function refreshAll() {
     state.approvals = approvals || [];
 
     if (isWritable()) {
-      const [ov, projs, storage, runnerCfg] = await Promise.all([
+      const [ov, projs, storage, runnerCfg, githubPat] = await Promise.all([
         api.overview().catch(() => null),
         api.listProjects().catch(() => []),
         api.getStorage().catch(() => ({ caches: [], artifacts: [], orphan_repos: [] })),
         api.getRunnerConfig().catch(() => null),
+        api.getGithubPat().catch(() => null),
       ]);
       state.overview = ov;
       state.projects = projs || [];
       state.storage = storage || { caches: [], artifacts: [], orphan_repos: [] };
       state.runnerConfig = runnerCfg;
+      state.githubPat = githubPat;
     } else {
       state.overview = null;
+      state.githubPat = null;
+      state.patLastTest = null;
     }
   } catch (_err) {
     state.mode = 'offline';
@@ -1237,6 +1366,105 @@ document.addEventListener('click', async (ev) => {
         await refreshAll();
       } catch (err) {
         toast(err.message, true);
+      }
+      break;
+    case 'open-github-pat-modal':
+      if (isWritable()) openModal('github-pat', null, el);
+      break;
+    case 'test-github-pat': {
+      const draft = state.draftStore.getState().githubPat;
+      if (!draft || draft.testing || draft.saving) return;
+      const res = validateGithubPatDraft(draft);
+      if (!res.valid) {
+        draft.errors = res.errors;
+        renderModalContent();
+        return;
+      }
+      draft.testing = true;
+      draft.errors = [];
+      draft.testResult = null;
+      renderModalContent();
+      try {
+        const verifyRes = await api.testGithubPat(res.payload.token);
+        if (state.modal.open && state.modal.kind === 'github-pat' && state.draftStore.getState().githubPat === draft) {
+          draft.testResult = verifyRes;
+        }
+      } catch (err) {
+        if (state.modal.open && state.modal.kind === 'github-pat' && state.draftStore.getState().githubPat === draft) {
+          draft.errors = [err.message];
+        }
+      } finally {
+        if (state.modal.open && state.modal.kind === 'github-pat' && state.draftStore.getState().githubPat === draft) {
+          draft.testing = false;
+          renderModalContent();
+        }
+      }
+      break;
+    }
+    case 'submit-github-pat': {
+      const draft = state.draftStore.getState().githubPat;
+      if (!draft || draft.testing || draft.saving) return;
+      const res = validateGithubPatDraft(draft);
+      if (!res.valid) {
+        draft.errors = res.errors;
+        renderModalContent();
+        return;
+      }
+      draft.saving = true;
+      draft.errors = [];
+      renderModalContent();
+      try {
+        const out = await api.saveGithubPat(res.payload);
+        state.githubPat = out.status;
+        state.patLastTest = out.verify || null;
+        closeModal();
+        toast('GitHub PAT 已保存并热生效');
+        await refreshAll();
+      } catch (err) {
+        if (state.modal.open && state.modal.kind === 'github-pat' && state.draftStore.getState().githubPat === draft) {
+          draft.errors = [err.message];
+          draft.saving = false;
+          renderModalContent();
+        }
+      }
+      break;
+    }
+    case 'test-current-github-pat':
+      if (!isWritable() || state.patTesting) return;
+      state.patTesting = true;
+      renderMainView();
+      try {
+        const verifyRes = await api.testGithubPat(null);
+        state.patLastTest = verifyRes;
+        toast(verifyRes.valid ? 'GitHub PAT 校验通过' : verifyRes.message, !verifyRes.valid);
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        state.patTesting = false;
+        renderMainView();
+      }
+      break;
+    case 'open-clear-pat-modal':
+      if (isWritable()) openModal('clear-pat', null, el);
+      break;
+    case 'confirm-clear-github-pat':
+      if (!isWritable() || state.patClearing) return;
+      state.patClearing = true;
+      renderModalContent();
+      try {
+        const updated = await api.clearGithubPat();
+        state.githubPat = updated;
+        state.patLastTest = null;
+        closeModal();
+        toast('已清除 Web UI 托管 PAT');
+        await refreshAll();
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        state.patClearing = false;
+        if (state.modal.open && state.modal.kind === 'clear-pat') {
+          renderModalContent();
+        }
       }
       break;
     case 'run-doctor':

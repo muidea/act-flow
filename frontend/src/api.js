@@ -148,4 +148,12 @@ export const api = {
   pruneStorage: (body) => apiRequest('/api/v1/admin/storage/prune', { method: 'POST', body }),
   getRunnerConfig: () => apiRequest('/api/v1/admin/runner-config'),
   runDoctor: () => apiRequest('/api/v1/admin/doctor', { method: 'POST' }),
+  getGithubPat: () => apiRequest('/api/v1/admin/github-pat'),
+  saveGithubPat: (body) => apiRequest('/api/v1/admin/github-pat', { method: 'PUT', body }),
+  clearGithubPat: () => apiRequest('/api/v1/admin/github-pat', { method: 'DELETE' }),
+  testGithubPat: (token) =>
+    apiRequest('/api/v1/admin/github-pat/test', {
+      method: 'POST',
+      body: token ? { token } : {},
+    }),
 };

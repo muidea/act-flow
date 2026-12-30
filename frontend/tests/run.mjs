@@ -14,8 +14,10 @@ import {
 } from '../src/api.js';
 import {
   createDraftStore,
+  createGithubPatDraft,
   createProjectDraft,
   createTriggerDraft,
+  validateGithubPatDraft,
   validateProjectDraft,
   validateTriggerDraft,
 } from '../src/drafts.js';
@@ -100,12 +102,27 @@ assert.ok(envBad.errors.some((e) => e.includes('env:HOST_ENV_NAME')));
 // 3. Draft store reset on modal close/cancel
 const store = createDraftStore();
 store.openProject(null);
+store.openGithubPat().token = 'ghp_ephemeral_token_123456';
 store.getState().authToken = 'ephemeral';
 store.getState().confirmPurgeBareRepo = true;
 store.resetAll();
 assert.equal(store.getState().project, null);
+assert.equal(store.getState().githubPat, null);
 assert.equal(store.getState().authToken, '');
 assert.equal(store.getState().confirmPurgeBareRepo, false);
+
+// 3b. GitHub PAT draft validation
+const emptyPat = createGithubPatDraft();
+assert.equal(validateGithubPatDraft(emptyPat).valid, false);
+const wsPat = createGithubPatDraft();
+wsPat.token = 'ghp_bad token\n123';
+assert.equal(validateGithubPatDraft(wsPat).valid, false);
+const okPat = createGithubPatDraft();
+okPat.token = '  ghp_valid_1234567890  ';
+okPat.verifyBeforeSave = false;
+const okPatRes = validateGithubPatDraft(okPat);
+assert.equal(okPatRes.valid, true);
+assert.deepEqual(okPatRes.payload, { token: 'ghp_valid_1234567890', verify: false });
 
 // 4. Trigger validation
 const badTrig = createTriggerDraft('example-org/demo');
@@ -124,6 +141,8 @@ assert.deepEqual(trigRes.payload.matrix, { os: 'ubuntu-latest' });
 // 5. API CSRF header injection & normalized errors
 const postHeaders = buildRequestHeaders('POST');
 assert.equal(postHeaders['X-ActFlow-Admin'], '1');
+assert.equal(buildRequestHeaders('PUT')['X-ActFlow-Admin'], '1');
+assert.equal(buildRequestHeaders('DELETE')['X-ActFlow-Admin'], '1');
 const getHeaders = buildRequestHeaders('GET');
 assert.equal(getHeaders['X-ActFlow-Admin'], undefined);
 

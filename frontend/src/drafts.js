@@ -239,10 +239,41 @@ export function validateTriggerDraft(draft) {
   };
 }
 
+export function createGithubPatDraft() {
+  return {
+    token: '',
+    verifyBeforeSave: true,
+    testing: false,
+    saving: false,
+    testResult: null,
+    dirty: false,
+    errors: [],
+  };
+}
+
+export function validateGithubPatDraft(draft) {
+  const errors = [];
+  const token = String(draft?.token || '').trim();
+  if (!token) {
+    errors.push('请输入 GitHub Personal Access Token');
+  } else if (/[\s\x00-\x1f\x7f]/.test(token)) {
+    errors.push('GitHub PAT 不能包含空白或控制字符');
+  }
+  return {
+    valid: errors.length === 0,
+    errors,
+    payload: {
+      token,
+      verify: Boolean(draft?.verifyBeforeSave),
+    },
+  };
+}
+
 export function createDraftStore() {
   let state = {
     project: null,
     trigger: null,
+    githubPat: null,
     authToken: '',
     authError: '',
     confirmPurgeBareRepo: false,
@@ -259,10 +290,15 @@ export function createDraftStore() {
       state.trigger = createTriggerDraft(repo);
       return state.trigger;
     },
+    openGithubPat() {
+      state.githubPat = createGithubPatDraft();
+      return state.githubPat;
+    },
     resetAll() {
       state = {
         project: null,
         trigger: null,
+        githubPat: null,
         authToken: '',
         authError: '',
         confirmPurgeBareRepo: false,

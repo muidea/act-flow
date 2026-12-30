@@ -1,6 +1,5 @@
 use std::net::SocketAddr;
 use std::process::Command;
-use std::time::Duration;
 
 use actflow_proto::{DoctorCheckDto, LabelRoute, ManagedProjectRecord, TakeoverConfig};
 
@@ -202,70 +201,50 @@ pub fn run_doctor_checks(
         }
     }
 
-    // 5. GitHub PAT env presence & live API / scope verification
-    match std::env::var(&config.github.token_env)
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-    {
-        Some(token) => {
-            let url = format!(
-                "{}/rate_limit",
-                config.github.api_base.trim_end_matches('/')
-            );
-            let resp = ureq::get(&url)
-                .header("Authorization", &format!("Bearer {}", token.trim()))
-                .header("User-Agent", "actflow-doctor/0.1")
-                .header("Accept", "application/vnd.github+json")
-                .config()
-                .timeout_global(Some(Duration::from_secs(5)))
-                .http_status_as_error(false)
-                .build()
-                .call();
-            match resp {
-                Ok(r) if r.status().as_u16() == 200 => {
-                    let scopes = r
-                        .headers()
-                        .get("x-oauth-scopes")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("fine-grained-or-unreported");
-                    let rem = r
-                        .headers()
-                        .get("x-ratelimit-remaining")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("?");
-                    checks.push(DoctorCheckDto {
-                        name: "GitHub PAT 与 API 权限检查".to_string(),
-                        status: "PASS".to_string(),
-                        detail: format!(
-                            "环境变量 {} 鉴权有效（剩余配额: {rem}，Scopes: {scopes}）",
-                            config.github.token_env
-                        ),
-                    });
-                }
-                Ok(r) => checks.push(DoctorCheckDto {
+    // 5. GitHub PAT presence (Web UI managed override or host env) & live API / scope verification
+    match crate::pat_store::resolve_github_pat_with_source(
+        &config.resolved_data_dir(),
+        &config.github.token_env,
+    ) {
+        Some((token, source)) => {
+            let source_label = if source == "ui_override" {
+                "Web UI 托管 PAT".to_string()
+            } else {
+                format!("环境变量 {}", config.github.token_env)
+            };
+            let res = crate::pat_store::verify_github_pat(&config.github.api_base, &token);
+            if res.valid {
+                let scopes = res.scopes.as_deref().unwrap_or("fine-grained-or-unreported");
+                let rem = res
+                    .rate_limit_remaining
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                checks.push(DoctorCheckDto {
+                    name: "GitHub PAT 与 API 权限检查".to_string(),
+                    status: "PASS".to_string(),
+                    detail: format!(
+                        "{source_label} 鉴权有效（剩余配额: {rem}，Scopes: {scopes}）"
+                    ),
+                });
+            } else if res.http_status.is_some() {
+                checks.push(DoctorCheckDto {
                     name: "GitHub PAT 与 API 权限检查".to_string(),
                     status: "FAIL".to_string(),
-                    detail: format!(
-                        "环境变量 {} 鉴权失败（HTTP {}），请检查 PAT 是否过期或缺少权限",
-                        config.github.token_env,
-                        r.status().as_u16()
-                    ),
-                }),
-                Err(e) => checks.push(DoctorCheckDto {
+                    detail: format!("{source_label} {}", res.message),
+                });
+            } else {
+                checks.push(DoctorCheckDto {
                     name: "GitHub PAT 与 API 权限检查".to_string(),
                     status: "WARN".to_string(),
-                    detail: format!(
-                        "环境变量 {} 已设置，但无法连通 {}（{e}）",
-                        config.github.token_env, config.github.api_base
-                    ),
-                }),
+                    detail: format!("{source_label} 已配置，但{}", res.message),
+                });
             }
         }
         None => checks.push(DoctorCheckDto {
             name: "GitHub PAT 与 API 权限检查".to_string(),
             status: "WARN".to_string(),
             detail: format!(
-                "未设置环境变量 {}（仅本地 --local 模式不受影响，远端轮询与状态回写需要设置）",
+                "未配置 GitHub PAT（可在 Web 控制台配置托管 PAT，或设置宿主机环境变量 {}；仅本地 --local 模式不受影响）",
                 config.github.token_env
             ),
         }),

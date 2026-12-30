@@ -317,6 +317,53 @@ pub struct DoctorCheckDto {
     pub detail: String,
 }
 
+/// Masked GitHub PAT status returned by `GET /api/v1/admin/github-pat` (never contains plaintext token).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GithubPatStatusDto {
+    pub configured: bool,
+    pub source: String,
+    pub token_env: String,
+    pub env_present: bool,
+    pub masked_preview: Option<String>,
+    pub updated_at_ms: Option<i64>,
+    pub api_base: String,
+}
+
+/// Request payload for `PUT /api/v1/admin/github-pat`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateGithubPatRequest {
+    pub token: String,
+    pub verify: bool,
+}
+
+/// Request payload for `POST /api/v1/admin/github-pat/test`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TestGithubPatRequest {
+    pub token: Option<String>,
+}
+
+/// Live GitHub API `/rate_limit` verification outcome (never contains plaintext token).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GithubPatVerifyResultDto {
+    pub valid: bool,
+    pub http_status: Option<u16>,
+    pub scopes: Option<String>,
+    pub rate_limit_remaining: Option<i64>,
+    pub message: String,
+}
+
+/// Response payload for `PUT /api/v1/admin/github-pat`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateGithubPatResponse {
+    pub status: GithubPatStatusDto,
+    pub verify: Option<GithubPatVerifyResultDto>,
+}
+
 impl HealthSnapshotDto {
     /// Convert a live `modorch::ApplicationHandle` snapshot into a JSON-serializable DTO.
     pub fn capture(handle: &modorch::ApplicationHandle, storage: StorageSummaryDto) -> Self {

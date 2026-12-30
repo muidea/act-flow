@@ -1065,6 +1065,11 @@ pre {
   height: 320px;
 }
 
+.modal-dialog.is-pat {
+  width: 520px;
+  height: 410px;
+}
+
 .modal-header {
   flex: 0 0 auto;
   padding: 15px 20px;
@@ -1154,7 +1159,84 @@ pre {
   overflow-x: auto;
 }
 
-/* Doctor Checklist */
+/* Doctor Checklist & GitHub PAT Config */
+.inline-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  font-size: 13px;
+}
+
+.inline-alert.is-warn {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border-color: var(--warn-border);
+}
+
+.pat-panel-body {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pat-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.pat-meta-item {
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pat-meta-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.pat-meta-value {
+  font-size: 13px;
+  color: var(--ink-primary);
+  word-break: break-all;
+}
+
+.pat-notice {
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.pat-notice.is-ok {
+  background: var(--st-succeeded-bg);
+  border-color: #a7f3d0;
+  color: var(--st-succeeded-fg);
+}
+
+.pat-notice.is-error {
+  background: var(--danger-soft);
+  border-color: #f5b5b5;
+  color: var(--danger);
+}
+
 .check-list {
   display: flex;
   flex-direction: column;
@@ -1257,7 +1339,8 @@ pre {
 }
 
 @media (max-width: 640px) {
-  .kpi-grid {
+  .kpi-grid,
+  .pat-meta-grid {
     grid-template-columns: 1fr;
   }
 

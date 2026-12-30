@@ -372,9 +372,15 @@ impl WorkerConcurrentHandler {
             backend: job.backend,
         });
 
-        // Build secret masker with runtime token, PAT, and resolved project secrets
+        // Build secret masker with runtime token, active/env PAT, and resolved project secrets
         let mut masker = SecretMasker::new();
         masker.register_secret(&runtime_token);
+        if let Some(pat) = crate::pat_store::resolve_github_pat(
+            &self.config.resolved_data_dir(),
+            &self.config.github.token_env,
+        ) {
+            masker.register_secret(&pat);
+        }
         if let Ok(pat) = std::env::var(&self.config.github.token_env) {
             masker.register_secret(&pat);
         }

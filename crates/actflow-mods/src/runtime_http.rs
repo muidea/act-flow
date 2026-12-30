@@ -10,8 +10,9 @@ use actflow_proto::{
     ApiErrorEnvelope, ApprovalDecisionRequest, ApprovalStatus, BackendKind, CancelRunMsg,
     EventName, ExecuteOnceAck, ExecuteOnceRequest, HealthSnapshotDto, JobApprovalDecidedMsg,
     JobDetailDto, ManagedProjectView, PollNowMsg, ProjectsChangedMsg, RunDetailDto,
-    StorageSummaryDto, TakeoverConfig, TriggerRunRequest, TriggerSource, UpsertProjectRequest,
-    WorkflowRunStatus, component_id, topic,
+    StorageSummaryDto, TakeoverConfig, TestGithubPatRequest, TriggerRunRequest, TriggerSource,
+    UpdateGithubPatRequest, UpdateGithubPatResponse, UpsertProjectRequest, WorkflowRunStatus,
+    component_id, topic,
 };
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -41,6 +42,7 @@ use uuid::Uuid;
 
 use crate::doctor::run_doctor_checks;
 use crate::git::{self, GitPoolService};
+use crate::pat_store;
 use crate::store::{self, StateStoreService, StoreError};
 
 pub const SERVICE_NAME: &str = "runtime_stub";
@@ -1730,6 +1732,13 @@ fn build_ui_router(state: UiAppState) -> Router {
         .route("/api/v1/admin/storage/prune", post(ui_prune_storage))
         .route("/api/v1/admin/runner-config", get(ui_runner_config))
         .route("/api/v1/admin/doctor", post(ui_run_doctor))
+        .route(
+            "/api/v1/admin/github-pat",
+            get(ui_get_github_pat)
+                .put(ui_put_github_pat)
+                .delete(ui_delete_github_pat),
+        )
+        .route("/api/v1/admin/github-pat/test", post(ui_test_github_pat))
         .with_state(state)
 }
 
@@ -2733,6 +2742,193 @@ async fn ui_run_doctor(State(st): State<UiAppState>, headers: HeaderMap) -> Resp
         .await
         .unwrap_or_default();
     Json(checks).into_response()
+}
+
+async fn ui_get_github_pat(State(st): State<UiAppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, false) {
+        return resp;
+    }
+    let data_dir = st.config.resolved_data_dir();
+    Json(pat_store::github_pat_status(&data_dir, &st.config)).into_response()
+}
+
+async fn ui_put_github_pat(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let req: UpdateGithubPatRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorEnvelope::new(
+                    "INVALID_JSON",
+                    format!("invalid request payload: {e}"),
+                    false,
+                )),
+            )
+                .into_response();
+        }
+    };
+    let token = match pat_store::validate_pat_input(&req.token) {
+        Ok(t) => t,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorEnvelope::new("INVALID_PAT", msg, false)),
+            )
+                .into_response();
+        }
+    };
+
+    let mut verify_out = None;
+    if req.verify {
+        let api_base = st.config.github.api_base.clone();
+        let tok_for_verify = token.clone();
+        let vres = match tokio::task::spawn_blocking(move || {
+            pat_store::verify_github_pat(&api_base, &tok_for_verify)
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ApiErrorEnvelope::new(
+                        "PAT_VERIFY_TASK_ERROR",
+                        format!("verify task failed: {e}"),
+                        true,
+                    )),
+                )
+                    .into_response();
+            }
+        };
+        if !vres.valid {
+            if vres.http_status.is_some() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ApiErrorEnvelope::new("PAT_INVALID", vres.message, false)),
+                )
+                    .into_response();
+            }
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(ApiErrorEnvelope::new(
+                    "PAT_VERIFY_UNREACHABLE",
+                    vres.message,
+                    true,
+                )),
+            )
+                .into_response();
+        }
+        verify_out = Some(vres);
+    }
+
+    let data_dir = st.config.resolved_data_dir();
+    if let Err(e) = pat_store::save_github_pat(&data_dir, &token) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("PAT_STORE_ERROR", e, false)),
+        )
+            .into_response();
+    }
+    let status = pat_store::github_pat_status(&data_dir, &st.config);
+    Json(UpdateGithubPatResponse {
+        status,
+        verify: verify_out,
+    })
+    .into_response()
+}
+
+async fn ui_delete_github_pat(State(st): State<UiAppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let data_dir = st.config.resolved_data_dir();
+    if let Err(e) = pat_store::clear_github_pat(&data_dir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("PAT_STORE_ERROR", e, false)),
+        )
+            .into_response();
+    }
+    Json(pat_store::github_pat_status(&data_dir, &st.config)).into_response()
+}
+
+async fn ui_test_github_pat(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let req: TestGithubPatRequest = if body.is_empty() {
+        TestGithubPatRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ApiErrorEnvelope::new(
+                        "INVALID_JSON",
+                        format!("invalid request payload: {e}"),
+                        false,
+                    )),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    let data_dir = st.config.resolved_data_dir();
+    let candidate = if let Some(raw) = req.token.as_deref().filter(|s| !s.trim().is_empty()) {
+        match pat_store::validate_pat_input(raw) {
+            Ok(t) => t,
+            Err(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ApiErrorEnvelope::new("INVALID_PAT", msg, false)),
+                )
+                    .into_response();
+            }
+        }
+    } else if let Some(active) =
+        pat_store::resolve_github_pat(&data_dir, &st.config.github.token_env)
+    {
+        active
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorEnvelope::new(
+                "PAT_MISSING",
+                "当前未配置 GitHub PAT（既无 Web UI 托管 PAT，也未设置宿主机环境变量）",
+                false,
+            )),
+        )
+            .into_response();
+    };
+
+    let api_base = st.config.github.api_base.clone();
+    match tokio::task::spawn_blocking(move || pat_store::verify_github_pat(&api_base, &candidate))
+        .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new(
+                "PAT_VERIFY_TASK_ERROR",
+                format!("verify task failed: {e}"),
+                true,
+            )),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Default, Deserialize)]

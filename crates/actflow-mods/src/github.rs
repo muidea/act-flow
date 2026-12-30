@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
@@ -12,7 +13,7 @@ pub const SERVICE_NAME: &str = "github_api";
 
 #[derive(Debug, Error)]
 pub enum GithubError {
-    #[error("missing GitHub token env '{0}'")]
+    #[error("missing GitHub token (configure via Web UI or host env '{0}')")]
     MissingToken(String),
     #[error("http error ({status}): {body}")]
     Http { status: u16, body: String },
@@ -80,6 +81,7 @@ pub enum ConditionalResponse<T> {
 
 /// Shared GitHub REST API client exported by `ci.github` (intended for `spawn_blocking_io`).
 pub struct GithubApiService {
+    data_dir: PathBuf,
     api_base: String,
     token_env: String,
     status_context_prefix: String,
@@ -90,6 +92,7 @@ pub struct GithubApiService {
 impl GithubApiService {
     pub fn new(config: &TakeoverConfig) -> Self {
         Self {
+            data_dir: config.resolved_data_dir(),
             api_base: config.github.api_base.trim_end_matches('/').to_string(),
             token_env: config.github.token_env.clone(),
             status_context_prefix: config.github.status_context_prefix.clone(),
@@ -110,10 +113,7 @@ impl GithubApiService {
     }
 
     fn token(&self) -> Result<String, GithubError> {
-        std::env::var(&self.token_env)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+        crate::pat_store::resolve_github_pat(&self.data_dir, &self.token_env)
             .ok_or_else(|| GithubError::MissingToken(self.token_env.clone()))
     }
 

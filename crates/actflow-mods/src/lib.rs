@@ -7,6 +7,7 @@ pub mod coordinator;
 pub mod doctor;
 pub mod git;
 pub mod github;
+pub mod pat_store;
 pub mod poller;
 pub mod reporter;
 pub mod runtime_http;
@@ -1009,6 +1010,386 @@ jobs:
             .await
             .unwrap();
         assert_eq!(receipt, ShutdownReceipt::GracefullyStopped);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn web_ui_github_pat_lifecycle_and_masking_e2e() {
+        use actflow_proto::{
+            GithubPatStatusDto, GithubPatVerifyResultDto, UpdateGithubPatResponse,
+        };
+
+        let valid_pat = "ghp_valid_live_pat_9876543210";
+        let invalid_pat = "ghp_invalid_token_0000000000";
+
+        let mock_router = axum::Router::new().route(
+            "/rate_limit",
+            axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                let auth = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth == "Bearer ghp_valid_live_pat_9876543210" {
+                    axum::response::Response::builder()
+                        .status(200)
+                        .header("x-oauth-scopes", "repo, workflow")
+                        .header("x-ratelimit-remaining", "4999")
+                        .body(axum::body::Body::from("{}"))
+                        .unwrap()
+                } else {
+                    axum::response::Response::builder()
+                        .status(401)
+                        .body(axum::body::Body::from(r#"{"message":"Bad credentials"}"#))
+                        .unwrap()
+                }
+            }),
+        );
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_task = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_router).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!("actflow-pat-e2e-{}", uuid::Uuid::new_v4()));
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let mut cfg = TakeoverConfig::default();
+        cfg.global.data_dir = data_dir.to_string_lossy().to_string();
+        cfg.global.stub_bind = "127.0.0.1:0".to_string();
+        cfg.global.ui_bind = "127.0.0.1:0".to_string();
+        cfg.github.api_base = format!("http://127.0.0.1:{}", mock_addr.port());
+        cfg.github.token_env = "ACTFLOW_E2E_PAT_UNSET_9F3A".to_string();
+        let cfg = Arc::new(cfg);
+
+        let admin_token = "pat-e2e-admin-token".to_string();
+        let host = HostHandles::new(admin_token.clone(), true);
+        let mode = AssemblyMode::RunLocal;
+        let mut builder = ApplicationBuilder::new("actflow-pat-e2e");
+        register_all(&mut builder, cfg.clone(), host.clone(), mode).unwrap();
+        let handle = builder
+            .selection(build_selection(mode))
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        host.attach_handle(handle.clone());
+
+        let ui_addr = host.bound_ui_addr().expect("ui_addr must be bound");
+        let stub_addr = host.bound_stub_addr();
+        let base = format!("http://127.0.0.1:{}", ui_addr.port());
+        let pat_file = pat_store::pat_file_path(&data_dir);
+        let pat_file_check = pat_file.clone();
+        let tok = admin_token.clone();
+
+        tokio::task::spawn_blocking(move || {
+            // 1. Unauthenticated GET -> 401
+            let r = ureq::get(&format!("{base}/api/v1/admin/github-pat"))
+                .config()
+                .http_status_as_error(false)
+                .proxy(None)
+                .build()
+                .call()
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 401);
+
+            // 2. Missing CSRF header -> 403 CSRF_REJECTED
+            let mut r = ureq::put(&format!("{base}/api/v1/admin/github-pat"))
+                .header("Authorization", &format!("Bearer {tok}"))
+                .config()
+                .http_status_as_error(false)
+                .proxy(None)
+                .build()
+                .send_json(serde_json::json!({ "token": valid_pat, "verify": false }))
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 403);
+            let body = r.body_mut().read_to_string().unwrap();
+            assert!(body.contains("CSRF_REJECTED"), "got {body}");
+
+            // 3. Cross-site Origin -> 403 CSRF_REJECTED
+            let mut r = ureq::put(&format!("{base}/api/v1/admin/github-pat"))
+                .header("Authorization", &format!("Bearer {tok}"))
+                .header("X-ActFlow-Admin", "1")
+                .header("Origin", "https://evil.example")
+                .config()
+                .http_status_as_error(false)
+                .proxy(None)
+                .build()
+                .send_json(serde_json::json!({ "token": valid_pat, "verify": false }))
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 403);
+            let body = r.body_mut().read_to_string().unwrap();
+            assert!(body.contains("CSRF_REJECTED"), "got {body}");
+
+            // 4. Initial GET -> unconfigured
+            let mut r = ureq::get(&format!("{base}/api/v1/admin/github-pat"))
+                .header("Authorization", &format!("Bearer {tok}"))
+                .config()
+                .http_status_as_error(false)
+                .proxy(None)
+                .build()
+                .call()
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 200);
+            let st: GithubPatStatusDto =
+                serde_json::from_str(&r.body_mut().read_to_string().unwrap()).unwrap();
+            assert!(!st.configured);
+            assert_eq!(st.source, "none");
+            assert!(st.masked_preview.is_none());
+
+            // 5. POST /test with empty body when unconfigured -> 400 PAT_MISSING
+            let mut r = ureq::post(&format!("{base}/api/v1/admin/github-pat/test"))
+                .header("Authorization", &format!("Bearer {tok}"))
+                .header("X-ActFlow-Admin", "1")
+                .config()
+                .http_status_as_error(false)
+                .proxy(None)
+                .build()
+                .send_empty()
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 400);
+            assert!(
+                r.body_mut()
+                    .read_to_string()
+                    .unwrap()
+                    .contains("PAT_MISSING")
+            );
+
+            // 6. POST /test with candidate valid PAT -> 200 valid, does NOT persist file
+            let mut r = ureq::post(&format!("{base}/api/v1/admin/github-pat/test"))
+                .header("Authorization", &format!("Bearer {tok}"))
+                .header("X-ActFlow-Admin", "1")
+                .config()
+                .http_status_as_error(false)
+                .proxy(None)
+                .build()
+                .send_json(serde_json::json!({ "token": valid_pat }))
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 200);
+            let raw_test = r.body_mut().read_to_string().unwrap();
+            assert!(!raw_test.contains(valid_pat));
+            let vres: GithubPatVerifyResultDto = serde_json::from_str(&raw_test).unwrap();
+            assert!(vres.valid);
+            assert_eq!(vres.scopes.as_deref(), Some("repo, workflow"));
+            assert_eq!(vres.rate_limit_remaining, Some(4999));
+            assert!(!pat_file_check.exists());
+
+            // 7. PUT with invalid token & verify=true -> 400 PAT_INVALID, does NOT persist
+            let mut r = ureq::put(&format!("{base}/api/v1/admin/github-pat"))
+                .header("Authorization", &format!("Bearer {tok}"))
+                .header("X-ActFlow-Admin", "1")
+                .config()
+                .http_status_as_error(false)
+                .proxy(None)
+                .build()
+                .send_json(serde_json::json!({ "token": invalid_pat, "verify": true }))
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 400);
+            let raw_err = r.body_mut().read_to_string().unwrap();
+            assert!(raw_err.contains("PAT_INVALID"), "got {raw_err}");
+            assert!(!raw_err.contains(invalid_pat));
+            assert!(!pat_file_check.exists());
+
+            // 8. PUT with valid token & verify=true -> 200, masked response, 0600 file
+            let mut r = ureq::put(&format!("{base}/api/v1/admin/github-pat"))
+                .header("Authorization", &format!("Bearer {tok}"))
+                .header("X-ActFlow-Admin", "1")
+                .config()
+                .http_status_as_error(false)
+                .proxy(None)
+                .build()
+                .send_json(serde_json::json!({ "token": valid_pat, "verify": true }))
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 200);
+            let raw_put = r.body_mut().read_to_string().unwrap();
+            assert!(!raw_put.contains(valid_pat));
+            let put_resp: UpdateGithubPatResponse = serde_json::from_str(&raw_put).unwrap();
+            assert!(put_resp.status.configured);
+            assert_eq!(put_resp.status.source, "ui_override");
+            assert_eq!(
+                put_resp.status.masked_preview.as_deref(),
+                Some("ghp_••••••3210")
+            );
+            assert!(put_resp.verify.as_ref().is_some_and(|v| v.valid));
+            assert!(pat_file_check.exists());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&pat_file_check)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "expected 0600, got {mode:o}");
+            }
+
+            // 9. GET returns masked preview & ui_override without leaking plaintext
+            let mut r = ureq::get(&format!("{base}/api/v1/admin/github-pat"))
+                .header("Authorization", &format!("Bearer {tok}"))
+                .config()
+                .http_status_as_error(false)
+                .proxy(None)
+                .build()
+                .call()
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 200);
+            let raw_get = r.body_mut().read_to_string().unwrap();
+            assert!(!raw_get.contains(valid_pat));
+            let st_get: GithubPatStatusDto = serde_json::from_str(&raw_get).unwrap();
+            assert_eq!(st_get.source, "ui_override");
+            assert_eq!(st_get.masked_preview.as_deref(), Some("ghp_••••••3210"));
+
+            // 10. POST /test with empty body tests stored PAT directly
+            let mut r = ureq::post(&format!("{base}/api/v1/admin/github-pat/test"))
+                .header("Authorization", &format!("Bearer {tok}"))
+                .header("X-ActFlow-Admin", "1")
+                .config()
+                .http_status_as_error(false)
+                .proxy(None)
+                .build()
+                .send_empty()
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 200);
+            let vres_stored: GithubPatVerifyResultDto =
+                serde_json::from_str(&r.body_mut().read_to_string().unwrap()).unwrap();
+            assert!(vres_stored.valid);
+        })
+        .await
+        .unwrap();
+
+        // 11. Doctor check #5 immediately sees Web UI managed PAT without restart or plaintext leak
+        let cfg_doc = cfg.clone();
+        let checks =
+            tokio::task::spawn_blocking(move || run_doctor_checks(&cfg_doc, &[], stub_addr))
+                .await
+                .unwrap();
+        let pat_check = checks
+            .iter()
+            .find(|c| c.name.contains("GitHub PAT"))
+            .expect("doctor must report GitHub PAT check");
+        assert_eq!(pat_check.status, "PASS", "detail: {}", pat_check.detail);
+        assert!(
+            pat_check.detail.contains("Web UI 托管 PAT"),
+            "detail: {}",
+            pat_check.detail
+        );
+        assert!(!pat_check.detail.contains(valid_pat));
+
+        // 12. DELETE clears file & reverts to unconfigured
+        let base_del = format!("http://127.0.0.1:{}", ui_addr.port());
+        let tok_del = admin_token.clone();
+        let pat_file_del = pat_file.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut r = ureq::delete(&format!("{base_del}/api/v1/admin/github-pat"))
+                .header("Authorization", &format!("Bearer {tok_del}"))
+                .header("X-ActFlow-Admin", "1")
+                .config()
+                .http_status_as_error(false)
+                .proxy(None)
+                .build()
+                .call()
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 200);
+            let st_after: GithubPatStatusDto =
+                serde_json::from_str(&r.body_mut().read_to_string().unwrap()).unwrap();
+            assert!(!st_after.configured);
+            assert_eq!(st_after.source, "none");
+            assert!(!pat_file_del.exists());
+        })
+        .await
+        .unwrap();
+
+        host.clear_handle();
+        let receipt = handle
+            .shutdown_checked(ShutdownOptions::graceful())
+            .await
+            .unwrap();
+        assert_eq!(receipt, ShutdownReceipt::GracefullyStopped);
+
+        // 13. Read-only mode blocks PUT, DELETE, and POST /test with 403 FORBIDDEN_READONLY
+        let mut ro_cfg = (*cfg).clone();
+        ro_cfg.global.ui_readonly = true;
+        let ro_cfg = Arc::new(ro_cfg);
+        let ro_host = HostHandles::new(admin_token.clone(), true);
+        let mut ro_builder = ApplicationBuilder::new("actflow-pat-ro-e2e");
+        register_all(&mut ro_builder, ro_cfg, ro_host.clone(), mode).unwrap();
+        let ro_handle = ro_builder
+            .selection(build_selection(mode))
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        ro_host.attach_handle(ro_handle.clone());
+        let ro_base = format!(
+            "http://127.0.0.1:{}",
+            ro_host.bound_ui_addr().expect("ro ui_addr").port()
+        );
+        let ro_tok = admin_token;
+        tokio::task::spawn_blocking(move || {
+            let mut r = ureq::put(&format!("{ro_base}/api/v1/admin/github-pat"))
+                .header("Authorization", &format!("Bearer {ro_tok}"))
+                .header("X-ActFlow-Admin", "1")
+                .config()
+                .http_status_as_error(false)
+                .proxy(None)
+                .build()
+                .send_json(serde_json::json!({ "token": valid_pat, "verify": false }))
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 403);
+            assert!(
+                r.body_mut()
+                    .read_to_string()
+                    .unwrap()
+                    .contains("FORBIDDEN_READONLY")
+            );
+
+            let mut r = ureq::delete(&format!("{ro_base}/api/v1/admin/github-pat"))
+                .header("Authorization", &format!("Bearer {ro_tok}"))
+                .header("X-ActFlow-Admin", "1")
+                .config()
+                .http_status_as_error(false)
+                .proxy(None)
+                .build()
+                .call()
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 403);
+            assert!(
+                r.body_mut()
+                    .read_to_string()
+                    .unwrap()
+                    .contains("FORBIDDEN_READONLY")
+            );
+
+            let mut r = ureq::post(&format!("{ro_base}/api/v1/admin/github-pat/test"))
+                .header("Authorization", &format!("Bearer {ro_tok}"))
+                .header("X-ActFlow-Admin", "1")
+                .config()
+                .http_status_as_error(false)
+                .proxy(None)
+                .build()
+                .send_empty()
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 403);
+            assert!(
+                r.body_mut()
+                    .read_to_string()
+                    .unwrap()
+                    .contains("FORBIDDEN_READONLY")
+            );
+        })
+        .await
+        .unwrap();
+
+        ro_host.clear_handle();
+        let ro_receipt = ro_handle
+            .shutdown_checked(ShutdownOptions::graceful())
+            .await
+            .unwrap();
+        assert_eq!(ro_receipt, ShutdownReceipt::GracefullyStopped);
+
+        mock_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

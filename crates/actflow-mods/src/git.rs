@@ -110,11 +110,11 @@ impl GitPoolService {
         let mut cmd = Command::new("git");
         cmd.env("GIT_TERMINAL_PROMPT", "0");
         if with_auth
-            && let Ok(token) = std::env::var(&self.github_token_env)
-            && !token.trim().is_empty()
+            && let Some(token) =
+                crate::pat_store::resolve_github_pat(&self.data_dir, &self.github_token_env)
         {
-            let basic = base64::engine::general_purpose::STANDARD
-                .encode(format!("x-access-token:{}", token.trim()));
+            let basic =
+                base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
             cmd.arg("-c")
                 .arg(format!("http.extraheader=AUTHORIZATION: basic {basic}"));
         }
