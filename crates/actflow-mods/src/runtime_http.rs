@@ -1074,7 +1074,10 @@ async fn twirp_cache_create(
         &req.version,
         &rel,
     ) {
-        Ok(cache_id) => {
+        Ok((cache_id, replaced_rel)) => {
+            if let Some(old_rel) = replaced_rel {
+                let _ = std::fs::remove_file(st.data_dir.join(old_rel));
+            }
             let url = format!(
                 "{}_blob/cache/{cache_id}",
                 stub_base_url_for_request(&st.stub_svc, &headers, &scope)
@@ -1262,11 +1265,16 @@ async fn v1_cache_reserve(
         &req.version,
         &rel,
     ) {
-        Ok(id) => (
-            StatusCode::CREATED,
-            Json(serde_json::json!({ "cacheId": id })),
-        )
-            .into_response(),
+        Ok((id, replaced_rel)) => {
+            if let Some(old_rel) = replaced_rel {
+                let _ = std::fs::remove_file(st.data_dir.join(old_rel));
+            }
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({ "cacheId": id })),
+            )
+                .into_response()
+        }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -3083,14 +3091,20 @@ async fn ui_prune_storage(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let mut freed = 0u64;
+    let mut swept_orphan_blobs = false;
+    let root = st.config.resolved_data_dir();
     if req.scope != "orphans" {
         let all = req.scope == "all";
-        let root = st.config.resolved_data_dir();
         if let Ok(removed) = store.prune_caches(req.repo.as_deref(), req.max_age_days, all) {
             for (rel, sz) in removed {
                 let _ = std::fs::remove_file(root.join(rel));
                 freed = freed.saturating_add(sz);
             }
+        }
+        if let Ok(referenced) = store.all_cache_blob_rel_paths() {
+            let (_cnt, orphan_bytes) = store::sweep_orphan_cache_blobs(&root, &referenced);
+            freed = freed.saturating_add(orphan_bytes);
+            swept_orphan_blobs = true;
         }
         if req.repo.is_none()
             && let Ok(removed_arts) = store.prune_artifacts(req.max_age_days, all)
@@ -3102,6 +3116,13 @@ async fn ui_prune_storage(
         }
     }
     if req.purge_orphans || req.scope == "orphans" {
+        if !swept_orphan_blobs
+            && req.repo.is_none()
+            && let Ok(referenced) = store.all_cache_blob_rel_paths()
+        {
+            let (_cnt, orphan_bytes) = store::sweep_orphan_cache_blobs(&root, &referenced);
+            freed = freed.saturating_add(orphan_bytes);
+        }
         if let Some(target_repo) = &req.repo {
             if let Ok(sz) = git.purge_bare_repo(target_repo) {
                 freed = freed.saturating_add(sz);
@@ -3680,7 +3701,7 @@ mod tests {
         assert_eq!(parsed_create.key, "rust-cache-v2");
         assert_eq!(parsed_create.version, "vhash-1");
 
-        let cid = store_svc
+        let (cid, _) = store_svc
             .reserve_cache_entry(
                 "example-org/demo",
                 "refs/heads/main",
@@ -3840,6 +3861,14 @@ jobs:
           assert st == 204, f"commit {st}"
           st, dl = req("GET", f"/_blob/cache/{cid}")
           assert st == 200 and hashlib.sha256(dl).hexdigest() == sha, f"dl {st} len={len(dl)}"
+          # Re-reserve same (key, version) -> must replace and delete previous blob file
+          st, body2 = req(
+              "POST",
+              "/_apis/artifactcache/caches",
+              json.dumps({"key": "v1-stream-3m", "version": "ver1"}).encode(),
+              {"Content-Type": "application/json"},
+          )
+          assert st == 201 and json.loads(body2)["cacheId"] == cid
           print("V1_STREAM_3MIB_OK")
           PY
 "#,
@@ -3929,10 +3958,21 @@ jobs:
             "{lines:?}"
         );
 
+        // Re-reserving the same V1 cache key/version must have deleted the replaced 3 MiB blob
+        let leftover_v1_bins: Vec<_> = std::fs::read_dir(data_dir.join("cache/blobs"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".bin"))
+            .collect();
+        assert!(
+            leftover_v1_bins.is_empty(),
+            "replaced v1 cache blob should be deleted on overwrite: {leftover_v1_bins:?}"
+        );
+
         // Seed cache & artifact rows directly for Azure Blob single-shot, blocklist, Range, and 413 checks
         let store_svc = StateStoreService::open(&data_dir.join("state.db")).unwrap();
         let cache_rel_3m = "cache/blobs/test-single-3m.bin";
-        let cache_3m_id = store_svc
+        let (cache_3m_id, _) = store_svc
             .reserve_cache_entry(
                 "local/blob-stream",
                 "refs/heads/main",
@@ -3942,7 +3982,7 @@ jobs:
             )
             .unwrap();
         let cache_rel_7m = "cache/blobs/test-over-7m.bin";
-        let cache_7m_id = store_svc
+        let (cache_7m_id, _) = store_svc
             .reserve_cache_entry(
                 "local/blob-stream",
                 "refs/heads/main",

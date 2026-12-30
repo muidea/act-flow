@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -1101,9 +1101,17 @@ impl StateStoreService {
         cache_key: &str,
         version_hash: &str,
         blob_rel_path: &str,
-    ) -> Result<i64, StoreError> {
+    ) -> Result<(i64, Option<String>), StoreError> {
         let now = now_ms();
         let conn = self.conn.lock().unwrap();
+        let prev_blob_rel: Option<String> = conn
+            .query_row(
+                "SELECT blob_rel_path FROM cache_entries
+                 WHERE repo = ?1 AND scope_branch = ?2 AND cache_key = ?3 AND version_hash = ?4",
+                params![repo, scope_branch, cache_key, version_hash],
+                |row| row.get(0),
+            )
+            .optional()?;
         conn.execute(
             "INSERT INTO cache_entries (
                 repo, scope_branch, cache_key, version_hash, blob_rel_path,
@@ -1111,6 +1119,8 @@ impl StateStoreService {
              ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?6)
              ON CONFLICT(repo, scope_branch, cache_key, version_hash) DO UPDATE SET
                 blob_rel_path = excluded.blob_rel_path,
+                size_bytes = 0,
+                blob_sha256 = NULL,
                 committed = 0,
                 last_hit_at_ms = excluded.last_hit_at_ms",
             params![
@@ -1128,7 +1138,21 @@ impl StateStoreService {
             params![repo, scope_branch, cache_key, version_hash],
             |row| row.get(0),
         )?;
-        Ok(id)
+        let replaced = prev_blob_rel.filter(|old| old != blob_rel_path);
+        Ok((id, replaced))
+    }
+
+    /// Return all `blob_rel_path` values currently referenced in `cache_entries`
+    /// (including uncommitted in-flight uploads so orphan sweeps never delete active files).
+    pub fn all_cache_blob_rel_paths(&self) -> Result<HashSet<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT blob_rel_path FROM cache_entries")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut set = HashSet::new();
+        for r in rows {
+            set.insert(r?);
+        }
+        Ok(set)
     }
 
     pub fn finalize_cache_entry(
@@ -1639,6 +1663,42 @@ fn map_approval_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EnvironmentAppr
     })
 }
 
+/// Remove unreferenced `*.bin` files under `<data_dir>/cache/blobs` while preserving
+/// staged `*.part` files and any path present in `referenced_rel_paths`.
+pub fn sweep_orphan_cache_blobs(
+    data_dir: &Path,
+    referenced_rel_paths: &HashSet<String>,
+) -> (usize, u64) {
+    let blobs_dir = data_dir.join("cache").join("blobs");
+    let Ok(entries) = std::fs::read_dir(&blobs_dir) else {
+        return (0, 0);
+    };
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".bin") {
+            continue;
+        }
+        let rel = format!("cache/blobs/{name}");
+        if referenced_rel_paths.contains(&rel) {
+            continue;
+        }
+        let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        if std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+            freed = freed.saturating_add(sz);
+        }
+    }
+    (removed, freed)
+}
+
 fn map_cache_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CacheEntryRecord> {
     Ok(CacheEntryRecord {
         cache_id: row.get(0)?,
@@ -1804,7 +1864,7 @@ mod tests {
     #[test]
     fn cache_branch_scope_isolation_and_fallback() {
         let store = StateStoreService::open_in_memory().unwrap();
-        let id_main = store
+        let (id_main, _) = store
             .reserve_cache_entry(
                 "org/r",
                 "refs/heads/main",
@@ -1815,7 +1875,7 @@ mod tests {
             .unwrap();
         store.finalize_cache_entry(id_main, 1024, "sha-a").unwrap();
 
-        let id_pr = store
+        let (id_pr, _) = store
             .reserve_cache_entry(
                 "org/r",
                 "refs/pull/7/merge",
@@ -1949,5 +2009,58 @@ mod tests {
             dup_err.to_string().contains("muidea/magicDataHub"),
             "unexpected dup error: {dup_err}"
         );
+    }
+
+    #[test]
+    fn reserve_cache_entry_overwrite_returns_replaced_blob_and_orphan_sweep_reclaims_unreferenced_bins()
+     {
+        let tmp = std::env::temp_dir().join(format!("actflow-cache-gc-{}", uuid::Uuid::new_v4()));
+        let blobs = tmp.join("cache").join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::write(blobs.join("old.bin"), vec![1u8; 100]).unwrap();
+        std::fs::write(blobs.join("new.bin"), vec![2u8; 50]).unwrap();
+        std::fs::write(blobs.join("active.bin"), vec![3u8; 75]).unwrap();
+        std::fs::write(blobs.join(".blk-inflight.part"), vec![4u8; 25]).unwrap();
+
+        let store = StateStoreService::open_in_memory().unwrap();
+        let (id1, repl1) = store
+            .reserve_cache_entry("org/r", "refs/heads/main", "k", "v1", "cache/blobs/old.bin")
+            .unwrap();
+        assert!(repl1.is_none());
+        store.finalize_cache_entry(id1, 100, "sha-old").unwrap();
+
+        let (active_id, _) = store
+            .reserve_cache_entry(
+                "org/r",
+                "refs/heads/main",
+                "k-active",
+                "v1",
+                "cache/blobs/active.bin",
+            )
+            .unwrap();
+        store
+            .finalize_cache_entry(active_id, 75, "sha-active")
+            .unwrap();
+
+        let (id2, repl2) = store
+            .reserve_cache_entry("org/r", "refs/heads/main", "k", "v1", "cache/blobs/new.bin")
+            .unwrap();
+        assert_eq!(id2, id1);
+        assert_eq!(repl2.as_deref(), Some("cache/blobs/old.bin"));
+
+        let rec = store.get_cache_by_id(id2).unwrap().unwrap();
+        assert!(!rec.committed);
+        assert_eq!(rec.size_bytes, 0);
+        assert!(rec.blob_sha256.is_none());
+
+        let refs = store.all_cache_blob_rel_paths().unwrap();
+        let (removed, freed) = sweep_orphan_cache_blobs(&tmp, &refs);
+        assert_eq!((removed, freed), (1, 100));
+        assert!(!blobs.join("old.bin").exists());
+        assert!(blobs.join("new.bin").exists());
+        assert!(blobs.join("active.bin").exists());
+        assert!(blobs.join(".blk-inflight.part").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

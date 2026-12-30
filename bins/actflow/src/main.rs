@@ -1114,6 +1114,11 @@ fn cmd_cache_prune(
         let _ = std::fs::remove_file(data_dir.join(rel));
         cache_freed = cache_freed.saturating_add(*sz);
     }
+    let (orphan_cnt, orphan_freed) = match store.all_cache_blob_rel_paths() {
+        Ok(referenced) => actflow_mods::store::sweep_orphan_cache_blobs(&data_dir, &referenced),
+        Err(e) => return Err(e.to_string()),
+    };
+    cache_freed = cache_freed.saturating_add(orphan_freed);
 
     let removed_artifacts = store
         .prune_artifacts(max_age_days, all)
@@ -1124,13 +1129,24 @@ fn cmd_cache_prune(
         art_freed = art_freed.saturating_add(*sz);
     }
 
-    println!(
-        "Pruned {} cache entries ({} bytes freed) and {} artifacts ({} bytes freed).",
-        removed_caches.len(),
-        cache_freed,
-        removed_artifacts.len(),
-        art_freed
-    );
+    if orphan_cnt > 0 {
+        println!(
+            "Pruned {} cache entries + {} orphan blobs ({} bytes freed) and {} artifacts ({} bytes freed).",
+            removed_caches.len(),
+            orphan_cnt,
+            cache_freed,
+            removed_artifacts.len(),
+            art_freed
+        );
+    } else {
+        println!(
+            "Pruned {} cache entries ({} bytes freed) and {} artifacts ({} bytes freed).",
+            removed_caches.len(),
+            cache_freed,
+            removed_artifacts.len(),
+            art_freed
+        );
+    }
     Ok(0)
 }
 
