@@ -1648,6 +1648,24 @@ impl ListArtifactsReq {
     }
 }
 
+fn format_rfc3339_ms(ts_ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ts_ms)
+        .unwrap_or_else(chrono::Utc::now)
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn normalize_artifact_digest(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains(':') {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("sha256:{trimmed}"))
+    }
+}
+
 async fn twirp_artifact_list(
     State(st): State<StubAppState>,
     headers: HeaderMap,
@@ -1680,11 +1698,33 @@ async fn twirp_artifact_list(
             pb::write_string(&mut msg, 4, &a.name);
             pb::write_int64(&mut msg, 5, a.size_bytes as i64);
             pb::write_timestamp_ms(&mut msg, 6, a.created_at_ms);
+            if let Some(digest) = normalize_artifact_digest(a.digest_sha256.as_deref()) {
+                let mut sv = Vec::new();
+                pb::write_string(&mut sv, 1, &digest);
+                pb::write_bytes(&mut msg, 7, &sv);
+            }
             pb::write_bytes(&mut out, 1, &msg);
         }
         protobuf_response(out)
     } else {
-        Json(serde_json::json!({ "artifacts": items })).into_response()
+        let artifacts: Vec<serde_json::Value> = items
+            .iter()
+            .map(|a| {
+                let mut obj = serde_json::json!({
+                    "workflow_run_backend_id": a.run_id,
+                    "workflow_job_run_backend_id": a.job_run_id,
+                    "database_id": a.artifact_id.to_string(),
+                    "name": a.name,
+                    "size": a.size_bytes.to_string(),
+                    "created_at": format_rfc3339_ms(a.created_at_ms),
+                });
+                if let Some(digest) = normalize_artifact_digest(a.digest_sha256.as_deref()) {
+                    obj["digest"] = serde_json::Value::String(digest);
+                }
+                obj
+            })
+            .collect();
+        Json(serde_json::json!({ "artifacts": artifacts })).into_response()
     }
 }
 
@@ -4348,6 +4388,78 @@ jobs:
           assert st == 200, f"twirp finalize {st}"
           fin_obj = json.loads(f_body)
           assert fin_obj["ok"] is True and isinstance(fin_obj["entry_id"], str) and int(fin_obj["entry_id"]) > 0, fin_obj
+          # Verify ArtifactService v4 Twirp JSON schema matches @actions/artifact Proto3 JSON
+          art_payload = b"artifact-zip-payload"
+          art_sha = hashlib.sha256(art_payload).hexdigest()
+          st, ac_body = req(
+              "POST",
+              "/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact",
+              json.dumps({"name": "demo-art"}).encode(),
+              {"Content-Type": "application/json"},
+          )
+          assert st == 200, f"artifact create {st}"
+          ac_obj = json.loads(ac_body)
+          assert ac_obj["ok"] is True and isinstance(ac_obj["artifact_id"], str), ac_obj
+          art_up_req = urllib.request.Request(
+              ac_obj["signed_upload_url"],
+              data=art_payload,
+              headers={"x-ms-version": "2024-11-04", "x-ms-blob-type": "BlockBlob"},
+              method="PUT",
+          )
+          with op.open(art_up_req, timeout=30) as art_put_resp:
+              assert art_put_resp.status == 201, f"artifact put {art_put_resp.status}"
+              ahdrs = {k.lower(): v for k, v in art_put_resp.headers.items()}
+              for req_h in ("etag", "last-modified", "x-ms-request-id", "x-ms-version", "x-ms-request-server-encrypted"):
+                  assert req_h in ahdrs, f"missing Azure header {req_h}: {ahdrs}"
+          st, af_body = req(
+              "POST",
+              "/twirp/github.actions.results.api.v1.ArtifactService/FinalizeArtifact",
+              json.dumps({"name": "demo-art", "size": "20", "hash": f"sha256:{art_sha}"}).encode(),
+              {"Content-Type": "application/json"},
+          )
+          assert st == 200, f"artifact finalize {st}"
+          af_obj = json.loads(af_body)
+          assert af_obj["ok"] is True and isinstance(af_obj["artifact_id"], str), af_obj
+          st, al_body = req(
+              "POST",
+              "/twirp/github.actions.results.api.v1.ArtifactService/ListArtifacts",
+              json.dumps({"name_filter": "demo-art"}).encode(),
+              {"Content-Type": "application/json"},
+          )
+          assert st == 200, f"artifact list by name {st}"
+          arts = json.loads(al_body)["artifacts"]
+          assert len(arts) == 1, arts
+          art = arts[0]
+          assert isinstance(art["database_id"], str) and int(art["database_id"]) > 0, art
+          assert art["size"] == "20", art
+          assert art["workflow_run_backend_id"], art
+          assert art["workflow_job_run_backend_id"], art
+          assert art["created_at"].endswith("Z"), art
+          assert art["digest"] == f"sha256:{art_sha}", art
+          assert "artifact_id" not in art and "size_bytes" not in art, art
+          st, al2_body = req(
+              "POST",
+              "/twirp/github.actions.results.api.v1.ArtifactService/ListArtifacts",
+              json.dumps({"id_filter": art["database_id"]}).encode(),
+              {"Content-Type": "application/json"},
+          )
+          assert st == 200, f"artifact list by id {st}"
+          arts2 = json.loads(al2_body)["artifacts"]
+          assert len(arts2) == 1 and arts2[0]["name"] == "demo-art", arts2
+          st, su_body = req(
+              "POST",
+              "/twirp/github.actions.results.api.v1.ArtifactService/GetSignedArtifactURL",
+              json.dumps({
+                  "workflow_run_backend_id": art["workflow_run_backend_id"],
+                  "workflow_job_run_backend_id": art["workflow_job_run_backend_id"],
+                  "name": "demo-art",
+              }).encode(),
+              {"Content-Type": "application/json"},
+          )
+          assert st == 200, f"artifact signed url {st}"
+          signed_url = json.loads(su_body)["signed_url"]
+          with op.open(urllib.request.Request(signed_url, method="GET"), timeout=30) as dl_resp:
+              assert dl_resp.status == 200 and dl_resp.read() == art_payload
           print("V1_STREAM_3MIB_OK")
           PY
 "#,
