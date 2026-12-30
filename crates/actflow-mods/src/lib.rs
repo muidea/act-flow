@@ -2176,4 +2176,165 @@ jobs:
         assert_eq!(receipt, ShutdownReceipt::GracefullyStopped);
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn skipped_upstream_need_skips_downstream_custom_if_unless_always_e2e() {
+        let tmp =
+            std::env::temp_dir().join(format!("actflow-skip-dag-e2e-{}", uuid::Uuid::new_v4()));
+        let data_dir = tmp.join("data");
+        let repo_dir = tmp.join("repo");
+        std::fs::create_dir_all(repo_dir.join(".github/workflows")).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        std::fs::write(
+            repo_dir.join(".github/workflows/skip-dag.yml"),
+            r#"name: Skip DAG Semantics
+on: [push]
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      package_bundle: ${{ steps.p.outputs.package_bundle }}
+    steps:
+      - id: p
+        run: echo "package_bundle=true" >> "$GITHUB_OUTPUT"
+  fail_job:
+    needs: [plan]
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 1
+  mid_job:
+    needs: [plan, fail_job]
+    if: needs.plan.outputs.package_bundle == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "SHOULD_NOT_RUN_MID"
+  leaf_custom_if:
+    needs: [plan, mid_job]
+    if: needs.plan.outputs.package_bundle == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "SHOULD_NOT_RUN_LEAF_CUSTOM"
+  leaf_failure_if:
+    needs: [mid_job]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "SHOULD_NOT_RUN_LEAF_FAILURE"
+  leaf_always_if:
+    needs: [plan, mid_job]
+    if: always() && needs.mid_job.result == 'skipped'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "ALWAYS_SAW_SKIPPED_OK"
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = TakeoverConfig::default();
+        cfg.global.data_dir = data_dir.to_string_lossy().to_string();
+        cfg.global.stub_bind = "127.0.0.1:0".to_string();
+        cfg.global.ui_bind = "127.0.0.1:0".to_string();
+        let cfg = Arc::new(cfg);
+
+        let host = HostHandles::new("skip-dag-token".to_string(), false);
+        let mut log_rx = host.log_hub.subscribe();
+        let mode = AssemblyMode::Daemon {
+            trigger_head_on_init: false,
+        };
+        let mut builder = ApplicationBuilder::new("actflow-skip-dag-e2e");
+        register_all(&mut builder, cfg, host.clone(), mode).unwrap();
+        let handle = builder
+            .selection(build_selection(mode))
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+
+        let req = ExecuteOnceRequest {
+            repo: "local/skip-dag".to_string(),
+            trigger_source: TriggerSource::Local,
+            event_name: EventName::Push,
+            ref_name: "refs/heads/main".to_string(),
+            head_sha: "0000000000000000000000000000000000000000".to_string(),
+            checkout_sha: "0000000000000000000000000000000000000000".to_string(),
+            workflow_file: Some("skip-dag.yml".to_string()),
+            report_status: false,
+            local_repo_dir: Some(repo_dir),
+            event_payload_json: "{}".to_string(),
+            default_branch: "refs/heads/main".to_string(),
+            ..Default::default()
+        };
+
+        let ack = handle
+            .event_hub()
+            .external()
+            .request_wait::<_, ExecuteOnceAck>(
+                topic::RUN_EXECUTE_ONCE,
+                Destination::Component(ComponentRef::module(component_id::COORDINATOR)),
+                req,
+                MessageOptions {
+                    lane_key: Some("manual:local/skip-dag:test".to_string()),
+                    ..Default::default()
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap()
+            .wait(Duration::from_secs(10))
+            .await
+            .unwrap();
+
+        let mut rx = ack.outcome_rx.clone();
+        let _outcome = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(res) = rx.borrow().clone() {
+                    break res;
+                }
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("skip-dag workflow finishes");
+
+        let store = store::StateStoreService::open(&data_dir.join("state.db")).unwrap();
+        let jobs = store.list_job_runs_for_run(&ack.run_id).unwrap();
+        let status_of = |id: &str| {
+            jobs.iter()
+                .find(|j| j.logical_job_id == id)
+                .unwrap_or_else(|| panic!("missing job {id}"))
+                .status
+        };
+        assert_eq!(status_of("plan"), actflow_proto::JobRunStatus::Succeeded);
+        assert_eq!(status_of("fail_job"), actflow_proto::JobRunStatus::Failed);
+        assert_eq!(status_of("mid_job"), actflow_proto::JobRunStatus::Skipped);
+        assert_eq!(
+            status_of("leaf_custom_if"),
+            actflow_proto::JobRunStatus::Skipped
+        );
+        assert_eq!(
+            status_of("leaf_failure_if"),
+            actflow_proto::JobRunStatus::Skipped
+        );
+        assert_eq!(
+            status_of("leaf_always_if"),
+            actflow_proto::JobRunStatus::Succeeded
+        );
+
+        let mut lines = Vec::new();
+        while let Ok(ev) = log_rx.try_recv() {
+            lines.push(ev.line);
+        }
+        assert!(lines.iter().any(|l| l.contains("ALWAYS_SAW_SKIPPED_OK")));
+        assert!(!lines.iter().any(|l| l.contains("SHOULD_NOT_RUN_")));
+
+        host.clear_handle();
+        let receipt = handle
+            .shutdown_checked(ShutdownOptions::graceful())
+            .await
+            .unwrap();
+        assert_eq!(receipt, ShutdownReceipt::GracefullyStopped);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

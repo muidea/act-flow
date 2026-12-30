@@ -26,6 +26,7 @@ pub struct ExprContext {
     pub scopes: Map<String, Value>,
     pub job_failed: bool,
     pub job_cancelled: bool,
+    pub job_skipped: bool,
     pub workspace_root: Option<PathBuf>,
 }
 
@@ -35,6 +36,7 @@ impl Default for ExprContext {
             scopes: Map::new(),
             job_failed: false,
             job_cancelled: false,
+            job_skipped: false,
             workspace_root: None,
         }
     }
@@ -71,7 +73,7 @@ pub fn interpolate_template(template: &str, ctx: &ExprContext) -> Result<String,
 /// and automatic `success() && (...)` guard when no status function is explicitly called.
 pub fn eval_if_condition(if_expr: Option<&str>, ctx: &ExprContext) -> Result<bool, ExprError> {
     let Some(raw) = if_expr.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(!ctx.job_failed && !ctx.job_cancelled);
+        return Ok(!ctx.job_failed && !ctx.job_cancelled && !ctx.job_skipped);
     };
     let inner = if let Some(stripped) = raw.strip_prefix("${{").and_then(|s| s.strip_suffix("}}")) {
         stripped.trim()
@@ -570,7 +572,9 @@ fn eval_ast(ast: &Ast, ctx: &ExprContext) -> Result<Value, ExprError> {
 
 fn eval_builtin(name: &str, args: &[Value], ctx: &ExprContext) -> Result<Value, ExprError> {
     match name.to_ascii_lowercase().as_str() {
-        "success" => Ok(Value::Bool(!ctx.job_failed && !ctx.job_cancelled)),
+        "success" => Ok(Value::Bool(
+            !ctx.job_failed && !ctx.job_cancelled && !ctx.job_skipped,
+        )),
         "failure" => Ok(Value::Bool(ctx.job_failed)),
         "always" => Ok(Value::Bool(true)),
         "cancelled" => Ok(Value::Bool(ctx.job_cancelled)),
@@ -899,5 +903,42 @@ mod tests {
         assert_eq!(h1.as_str().unwrap().len(), 64);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eval_if_condition_treats_skipped_need_as_not_success_and_not_failure() {
+        let mut ctx = ExprContext {
+            job_skipped: true,
+            ..Default::default()
+        };
+        ctx.set_scope(
+            "needs",
+            json!({
+                "plan": { "result": "success", "outputs": { "package_bundle": "true" } },
+                "upstream": { "result": "skipped", "outputs": {} }
+            }),
+        );
+
+        assert!(!eval_if_condition(None, &ctx).unwrap());
+        assert!(
+            !eval_if_condition(Some("needs.plan.outputs.package_bundle == 'true'"), &ctx).unwrap()
+        );
+        assert!(!eval_if_condition(Some("success()"), &ctx).unwrap());
+        assert!(!eval_if_condition(Some("failure()"), &ctx).unwrap());
+        assert!(!eval_if_condition(Some("cancelled()"), &ctx).unwrap());
+        assert!(
+            eval_if_condition(
+                Some("always() && needs.plan.outputs.package_bundle == 'true'"),
+                &ctx
+            )
+            .unwrap()
+        );
+        assert!(
+            eval_if_condition(
+                Some("!cancelled() && needs.upstream.result == 'skipped'"),
+                &ctx
+            )
+            .unwrap()
+        );
     }
 }

@@ -995,6 +995,7 @@ impl CoordinatorLaneHandler {
                 let mut needs_map = BTreeMap::new();
                 let mut any_need_failed = false;
                 let mut any_need_cancelled = false;
+                let mut any_need_skipped = false;
 
                 for dep in &j.needs {
                     let dep_instances: Vec<&JobRunRecord> =
@@ -1020,6 +1021,8 @@ impl CoordinatorLaneHandler {
                         any_need_failed = true;
                     } else if result_str == "cancelled" {
                         any_need_cancelled = true;
+                    } else if result_str == "skipped" {
+                        any_need_skipped = true;
                     }
                     let mut merged_outputs = serde_json::Map::new();
                     for inst in dep_instances {
@@ -1045,8 +1048,9 @@ impl CoordinatorLaneHandler {
                 let (ref_short, ref_type) = crate::worker::parse_ref_metadata(&run.ref_name);
                 let repo_owner = run.repo.split('/').next().unwrap_or("");
                 let mut expr_ctx = ExprContext {
-                    job_failed: any_need_failed || any_need_cancelled,
-                    job_cancelled: run.status == WorkflowRunStatus::Cancelled,
+                    job_failed: any_need_failed,
+                    job_cancelled: run.status == WorkflowRunStatus::Cancelled || any_need_cancelled,
+                    job_skipped: any_need_skipped,
                     ..Default::default()
                 };
                 expr_ctx.set_scope(
@@ -1120,7 +1124,7 @@ impl CoordinatorLaneHandler {
 
                 let should_run =
                     eval_if_condition(job_spec.and_then(|s| s.if_expr.as_deref()), &expr_ctx)
-                        .unwrap_or(!(any_need_failed || any_need_cancelled));
+                        .unwrap_or(!(any_need_failed || any_need_cancelled || any_need_skipped));
 
                 if !should_run {
                     let _ = store.update_job_run_status(
