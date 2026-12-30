@@ -69,6 +69,12 @@ pub fn matches_event_filter(
     }
 
     if let Some(branch) = ref_name.strip_prefix("refs/heads/") {
+        if filter.branches.is_empty()
+            && filter.branches_ignore.is_empty()
+            && (!filter.tags.is_empty() || !filter.tags_ignore.is_empty())
+        {
+            return Ok(false);
+        }
         if !filter.branches.is_empty() && !matches_ordered_patterns(&filter.branches, branch)? {
             return Ok(false);
         }
@@ -78,6 +84,12 @@ pub fn matches_event_filter(
             return Ok(false);
         }
     } else if let Some(tag) = ref_name.strip_prefix("refs/tags/") {
+        if filter.tags.is_empty()
+            && filter.tags_ignore.is_empty()
+            && (!filter.branches.is_empty() || !filter.branches_ignore.is_empty())
+        {
+            return Ok(false);
+        }
         if !filter.tags.is_empty() && !matches_ordered_patterns(&filter.tags, tag)? {
             return Ok(false);
         }
@@ -808,5 +820,26 @@ jobs:
         )
         .unwrap();
         assert!(expand_reusable_workflows(&caller_missing, &mut loader).is_err());
+    }
+
+    #[test]
+    fn event_filter_isolates_tag_only_and_branch_only_push_triggers() {
+        let tag_only = EventFilterSpec {
+            tags: vec!["v*".to_string()],
+            ..Default::default()
+        };
+        assert!(!matches_event_filter(&tag_only, "refs/heads/master", None, None).unwrap());
+        assert!(matches_event_filter(&tag_only, "refs/tags/v0.1.0", None, None).unwrap());
+
+        let branch_only = EventFilterSpec {
+            branches: vec!["master".to_string()],
+            ..Default::default()
+        };
+        assert!(!matches_event_filter(&branch_only, "refs/tags/v0.1.0", None, None).unwrap());
+        assert!(matches_event_filter(&branch_only, "refs/heads/master", None, None).unwrap());
+
+        let empty_filter = EventFilterSpec::default();
+        assert!(matches_event_filter(&empty_filter, "refs/heads/master", None, None).unwrap());
+        assert!(matches_event_filter(&empty_filter, "refs/tags/v0.1.0", None, None).unwrap());
     }
 }

@@ -559,16 +559,40 @@ impl WorkerConcurrentHandler {
         };
 
         // Base environment & dynamic state across steps
+        let (ref_short, ref_type) = parse_ref_metadata(&job.ref_name);
+        let runner_os = normalized_runner_os(job.backend);
+        let runner_arch = normalized_runner_arch();
+        let tool_cache_dir = if job.backend == BackendKind::Docker {
+            "/opt/hostedtoolcache".to_string()
+        } else {
+            let dir = self.config.resolved_data_dir().join("tool_cache");
+            let _ = std::fs::create_dir_all(&dir);
+            dir.to_string_lossy().to_string()
+        };
+        let repo_owner = job.repo.split('/').next().unwrap_or("");
+        let api_base = self.config.github.api_base.trim_end_matches('/');
+
         let mut job_env = BTreeMap::new();
         job_env.insert("CI".to_string(), "true".to_string());
         job_env.insert("GITHUB_ACTIONS".to_string(), "true".to_string());
         job_env.insert("GITHUB_REPOSITORY".to_string(), job.repo.clone());
+        job_env.insert(
+            "GITHUB_REPOSITORY_OWNER".to_string(),
+            repo_owner.to_string(),
+        );
         job_env.insert(
             "GITHUB_EVENT_NAME".to_string(),
             job.event_name.as_str().to_string(),
         );
         job_env.insert("GITHUB_SHA".to_string(), job.checkout_sha.clone());
         job_env.insert("GITHUB_REF".to_string(), job.ref_name.clone());
+        job_env.insert("GITHUB_REF_NAME".to_string(), ref_short.to_string());
+        job_env.insert("GITHUB_REF_TYPE".to_string(), ref_type.to_string());
+        job_env.insert(
+            "GITHUB_SERVER_URL".to_string(),
+            "https://github.com".to_string(),
+        );
+        job_env.insert("GITHUB_API_URL".to_string(), api_base.to_string());
         job_env.insert("GITHUB_RUN_ID".to_string(), job.run_id.clone());
         job_env.insert(
             "GITHUB_RUN_ATTEMPT".to_string(),
@@ -583,11 +607,9 @@ impl WorkerConcurrentHandler {
             "RUNNER_TEMP".to_string(),
             sandbox.sandbox_runner_temp_dir().to_string(),
         );
-        job_env.insert("RUNNER_OS".to_string(), "Linux".to_string());
-        job_env.insert(
-            "RUNNER_ARCH".to_string(),
-            std::env::consts::ARCH.to_string(),
-        );
+        job_env.insert("RUNNER_TOOL_CACHE".to_string(), tool_cache_dir);
+        job_env.insert("RUNNER_OS".to_string(), runner_os.to_string());
+        job_env.insert("RUNNER_ARCH".to_string(), runner_arch.to_string());
         job_env.insert(
             "GITHUB_EVENT_PATH".to_string(),
             format!("{}/event.json", sandbox.sandbox_scratch_dir()),
@@ -1772,17 +1794,34 @@ fn build_step_expr_ctx(
         workspace_root: Some(host_workspace.to_path_buf()),
         ..Default::default()
     };
+    let (ref_short, ref_type) = parse_ref_metadata(&job.ref_name);
+    let repo_owner = job.repo.split('/').next().unwrap_or("");
     ctx.set_scope(
         "github",
         json!({
             "repository": job.repo,
+            "repository_owner": repo_owner,
             "event_name": job.event_name.as_str(),
             "ref": job.ref_name,
+            "ref_name": ref_short,
+            "ref_type": ref_type,
+            "server_url": "https://github.com",
             "sha": job.checkout_sha,
             "run_id": job.run_id,
             "run_attempt": job.run_attempt,
             "workspace": host_workspace.to_string_lossy(),
             "environment": job.environment_name.as_deref().unwrap_or(""),
+        }),
+    );
+    let fallback_os = normalized_runner_os(job.backend);
+    let fallback_arch = normalized_runner_arch();
+    ctx.set_scope(
+        "runner",
+        json!({
+            "os": job_env.get("RUNNER_OS").map_or(fallback_os, String::as_str),
+            "arch": job_env.get("RUNNER_ARCH").map_or(fallback_arch, String::as_str),
+            "temp": job_env.get("RUNNER_TEMP").map_or("", String::as_str),
+            "tool_cache": job_env.get("RUNNER_TOOL_CACHE").map_or("", String::as_str),
         }),
     );
     ctx.set_scope("env", map_to_json(job_env));
@@ -1907,6 +1946,38 @@ fn build_shell_command(shell: &str, sandbox_script: String) -> (String, Vec<Stri
     }
 }
 
+fn parse_ref_metadata(ref_name: &str) -> (&str, &'static str) {
+    if let Some(tag) = ref_name.strip_prefix("refs/tags/") {
+        (tag, "tag")
+    } else if let Some(branch) = ref_name.strip_prefix("refs/heads/") {
+        (branch, "branch")
+    } else {
+        (ref_name, "branch")
+    }
+}
+
+fn normalized_runner_os(backend: BackendKind) -> &'static str {
+    if backend == BackendKind::Docker {
+        "Linux"
+    } else if cfg!(windows) {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else {
+        "Linux"
+    }
+}
+
+fn normalized_runner_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "X64",
+        "aarch64" => "ARM64",
+        "x86" => "X86",
+        "arm" => "ARM",
+        other => other,
+    }
+}
+
 fn apply_extra_paths(
     env: &mut BTreeMap<String, String>,
     extra_paths: &[String],
@@ -1963,5 +2034,31 @@ mod tests {
             env_with_explicit.get("PATH").map(String::as_str),
             Some("/opt/hostedtoolcache/Python/3.12.16/x64/bin:/custom/base:/usr/bin")
         );
+    }
+
+    #[test]
+    fn ref_metadata_and_runner_labels_normalize_correctly() {
+        assert_eq!(
+            parse_ref_metadata("refs/heads/master"),
+            ("master", "branch")
+        );
+        assert_eq!(
+            parse_ref_metadata("refs/heads/release/v1.0"),
+            ("release/v1.0", "branch")
+        );
+        assert_eq!(
+            parse_ref_metadata("refs/tags/v0.1.0-rc.3"),
+            ("v0.1.0-rc.3", "tag")
+        );
+        assert_eq!(
+            parse_ref_metadata("refs/pull/42/merge"),
+            ("refs/pull/42/merge", "branch")
+        );
+        assert_eq!(normalized_runner_os(BackendKind::Docker), "Linux");
+        assert!(matches!(
+            normalized_runner_os(BackendKind::Host),
+            "Linux" | "Windows" | "macOS"
+        ));
+        assert!(!normalized_runner_arch().is_empty());
     }
 }
