@@ -916,8 +916,9 @@ jobs:
             .unwrap();
 
         let base = format!("http://127.0.0.1:{ui_port}");
+        let base_for_sse = base.clone();
         let tok_clone = token.clone();
-        tokio::task::spawn_blocking(move || {
+        let approved_job_id = tokio::task::spawn_blocking(move || {
             let mut job_id = String::new();
             for _ in 0..40 {
                 let mut resp =
@@ -945,6 +946,7 @@ jobs:
                     .send_json(serde_json::json!({ "note": "LGTM ship it" }))
                     .unwrap();
             assert_eq!(approve_resp.status().as_u16(), 200);
+            job_id
         })
         .await
         .unwrap();
@@ -974,6 +976,31 @@ jobs:
         assert!(
             lines.iter().any(|l| l.contains("GH_ENV=production")),
             "expected github.environment context; got {lines:?}"
+        );
+
+        // Regression test for Bug #4: SSE log stream on a completed job must emit `event: done` and close promptly.
+        let run_id_for_sse = ack.run_id.clone();
+        let sse_body = tokio::task::spawn_blocking(move || {
+            let url = format!("{base_for_sse}/runs/{run_id_for_sse}/jobs/{approved_job_id}/events");
+            let mut resp = ureq::get(&url)
+                .header("Accept", "text/event-stream")
+                .config()
+                .timeout_global(Some(Duration::from_secs(5)))
+                .build()
+                .call()
+                .expect("SSE request on completed job should terminate promptly");
+            assert_eq!(resp.status().as_u16(), 200);
+            resp.body_mut().read_to_string().unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            sse_body.contains("PROD_VAR=cluster-eu-1"),
+            "expected job log line in SSE stream; got {sse_body:?}"
+        );
+        assert!(
+            sse_body.contains("event: done"),
+            "expected `event: done` terminator in SSE stream; got {sse_body:?}"
         );
 
         host.clear_handle();

@@ -647,6 +647,7 @@ function connectJobSse(runId, jobRunId) {
       }
     }
   };
+  es.addEventListener('done', () => closeSse());
   state.drawer.eventSource = es;
 }
 

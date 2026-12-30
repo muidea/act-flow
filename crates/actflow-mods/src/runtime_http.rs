@@ -2140,6 +2140,21 @@ async fn ui_download_artifact(
     )
 }
 
+fn is_job_terminal(
+    store: &ServiceHandle<StateStoreService>,
+    run_id: &str,
+    job_run_id: &str,
+) -> bool {
+    let Ok(guard) = store.acquire() else {
+        return false;
+    };
+    guard
+        .list_job_runs_for_run(run_id)
+        .ok()
+        .and_then(|jobs| jobs.into_iter().find(|j| j.job_run_id == job_run_id))
+        .is_some_and(|j| j.status.is_terminal())
+}
+
 async fn ui_job_sse(
     State(st): State<UiAppState>,
     headers: HeaderMap,
@@ -2148,6 +2163,8 @@ async fn ui_job_sse(
     if !st.config.global.ui_public_readonly && !is_authenticated_admin(&st, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    // Subscribe before inspecting history & terminal status to avoid missing trailing lines.
+    let rx = st.stub_svc.subscribe_log_stream();
     let log_path = st
         .config
         .resolved_data_dir()
@@ -2157,28 +2174,63 @@ async fn ui_job_sse(
     let history: Vec<String> = std::fs::read_to_string(&log_path)
         .map(|s| s.lines().map(ToString::to_string).collect())
         .unwrap_or_default();
-    let rx = st.stub_svc.subscribe_log_stream();
+    let already_done = is_job_terminal(&st.store, &run_id, &job_run_id);
 
     let hist_stream = stream::iter(
         history
             .into_iter()
             .map(|line| Ok::<SseEvent, Infallible>(SseEvent::default().data(line))),
     );
-    let live_stream = stream::unfold((rx, run_id, job_run_id), |(mut rx, rid, jid)| async move {
-        loop {
-            match rx.recv().await {
-                Ok(ev) if ev.run_id == rid && ev.job_run_id == jid => {
-                    return Some((
-                        Ok::<SseEvent, Infallible>(SseEvent::default().data(ev.line)),
-                        (rx, rid, jid),
-                    ));
-                }
-                Ok(_) => continue,
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return None,
+    let live_stream = stream::unfold(
+        (
+            rx,
+            st.store.clone(),
+            run_id,
+            job_run_id,
+            already_done,
+            false,
+        ),
+        |(mut rx, store, rid, jid, emit_done_only, done_sent)| async move {
+            if done_sent {
+                return None;
             }
-        }
-    });
+            if emit_done_only {
+                return Some((
+                    Ok::<SseEvent, Infallible>(SseEvent::default().event("done").data("eof")),
+                    (rx, store, rid, jid, true, true),
+                ));
+            }
+            loop {
+                match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+                    Ok(Ok(ev)) if ev.run_id == rid && ev.job_run_id == jid => {
+                        return Some((
+                            Ok::<SseEvent, Infallible>(SseEvent::default().data(ev.line)),
+                            (rx, store, rid, jid, false, false),
+                        ));
+                    }
+                    Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(broadcast::error::RecvError::Closed)) => {
+                        return Some((
+                            Ok::<SseEvent, Infallible>(
+                                SseEvent::default().event("done").data("eof"),
+                            ),
+                            (rx, store, rid, jid, true, true),
+                        ));
+                    }
+                    Err(_) => {
+                        if is_job_terminal(&store, &rid, &jid) {
+                            return Some((
+                                Ok::<SseEvent, Infallible>(
+                                    SseEvent::default().event("done").data("eof"),
+                                ),
+                                (rx, store, rid, jid, true, true),
+                            ));
+                        }
+                    }
+                }
+            }
+        },
+    );
 
     use futures_util::StreamExt;
     let combined = hist_stream.chain(live_stream);
