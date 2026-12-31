@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
+use crate::config::WebhookEvent;
+use crate::dto::ExternalRunRef;
 use crate::state::{BackendKind, EventName, JobRunStatus, TriggerSource, WorkflowRunStatus};
 
 /// MQTT-compliant EventHub topic constants (non-empty, no `+`/`#`, explicit `/v1`).
@@ -18,6 +20,7 @@ pub mod topic {
     pub const JOB_COMPLETED: &str = "ci/job/completed/v1";
     pub const JOB_APPROVAL_DECIDED: &str = "ci/job/approval_decided/v1";
     pub const STATUS_REPORT: &str = "ci/status/report/v1";
+    pub const WEBHOOK_NOTIFY: &str = "ci/webhook/notify/v1";
 }
 
 /// Component identity constants matching `modorch` descriptors.
@@ -73,6 +76,8 @@ pub struct WorkflowEnqueueMsg {
     pub workflow_yaml: String,
     pub default_branch: String,
     pub is_fork_pr: bool,
+    pub idempotency_key: Option<String>,
+    pub external_ref: Option<ExternalRunRef>,
 }
 
 /// Request sent via `external().request_wait("ci/run/execute_once/v1", ...)` for local or targeted runs.
@@ -93,6 +98,8 @@ pub struct ExecuteOnceRequest {
     pub local_repo_dir: Option<PathBuf>,
     pub event_payload_json: String,
     pub default_branch: String,
+    pub idempotency_key: Option<String>,
+    pub external_ref: Option<ExternalRunRef>,
 }
 
 /// Terminal outcome delivered through `ExecuteOnceAck.outcome_rx`.
@@ -205,4 +212,26 @@ pub struct StatusReportMsg {
     pub job_display_name: String,
     pub state: JobRunStatus,
     pub description: String,
+}
+
+/// Outbound webhook notification event emitted to `ci.reporter` on `ci/webhook/notify/v1`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebhookNotifyMsg {
+    pub event: WebhookEvent,
+    pub repo: String,
+    pub run_id: String,
+    pub job_run_id: Option<String>,
+    pub job_display_name: Option<String>,
+    pub workflow_name: String,
+    pub workflow_path: String,
+    pub ref_name: String,
+    pub head_sha: String,
+    pub duration_ms: Option<i64>,
+    pub environment_name: Option<String>,
+    pub approval_approved: Option<bool>,
+    pub approval_note: Option<String>,
+    pub failure_excerpt: Option<String>,
+    pub tail_log: Option<String>,
+    pub external_ref: Option<ExternalRunRef>,
 }

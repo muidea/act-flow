@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{EnvironmentConfig, ForkPrPolicy};
+use crate::config::{EnvironmentConfig, ForkPrPolicy, WebhookAdapter, WebhookEvent};
 use crate::state::{
     ApprovalStatus, BackendKind, EventName, JobRunStatus, StepPhase, TriggerSource,
     WorkflowRunStatus,
@@ -122,6 +122,55 @@ pub struct ApprovalDecisionRequest {
     pub note: String,
 }
 
+/// External correlation metadata linking an ActFlow run to an upstream orchestrator (e.g. TaskFlow).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExternalRunRef {
+    pub source: String,
+    pub workspace_id: Option<String>,
+    pub task_id: Option<String>,
+    pub item_id: Option<String>,
+    pub extra: BTreeMap<String, String>,
+}
+
+/// Validate `idempotency_key` characters and length.
+pub fn validate_idempotency_key(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("idempotency_key must be 1..=128 characters".to_string());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err("idempotency_key may only contain [A-Za-z0-9._:-]".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate `ExternalRunRef` to prevent oversized payloads or accidental secret keys.
+pub fn validate_external_ref(ext: &ExternalRunRef) -> Result<(), String> {
+    if ext.source.trim().is_empty() || ext.source.len() > 64 {
+        return Err("external_ref.source must be 1..=64 characters".to_string());
+    }
+    for k in ext.extra.keys() {
+        let lower = k.to_ascii_lowercase();
+        if ["secret", "token", "password", "key", "credential"]
+            .iter()
+            .any(|banned| lower.contains(banned))
+        {
+            return Err(format!(
+                "external_ref.extra key '{k}' looks sensitive and is forbidden"
+            ));
+        }
+    }
+    let json = serde_json::to_string(ext).map_err(|e| format!("invalid external_ref: {e}"))?;
+    if json.len() > 2048 {
+        return Err("external_ref serialized JSON exceeds 2048 bytes".to_string());
+    }
+    Ok(())
+}
+
 /// Request payload for `POST /api/v1/admin/runs/trigger`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -134,6 +183,8 @@ pub struct TriggerRunRequest {
     pub matrix: BTreeMap<String, String>,
     pub inputs: BTreeMap<String, String>,
     pub report_status: bool,
+    pub idempotency_key: Option<String>,
+    pub external_ref: Option<ExternalRunRef>,
 }
 
 /// Aggregated Job execution counts & first failure preview for run list views.
@@ -156,6 +207,8 @@ pub struct WorkflowRunListItemDto {
     #[serde(flatten)]
     pub run: WorkflowRunRecord,
     pub job_summary: RunJobSummaryDto,
+    pub share_url: Option<String>,
+    pub failure_excerpt: Option<String>,
 }
 
 /// SQLite `workflow_runs` record.
@@ -177,9 +230,99 @@ pub struct WorkflowRunRecord {
     pub event_payload_json: String,
     pub status: WorkflowRunStatus,
     pub report_status: bool,
+    pub idempotency_key: Option<String>,
+    pub external_ref: Option<ExternalRunRef>,
     pub created_at_ms: i64,
     pub started_at_ms: Option<i64>,
     pub finished_at_ms: Option<i64>,
+}
+
+/// Masked webhook configuration view returned by `GET /api/v1/admin/webhooks`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebhookSummaryDto {
+    pub id: String,
+    pub enabled: bool,
+    pub adapter: WebhookAdapter,
+    pub url: String,
+    pub repos: Vec<String>,
+    pub events: Vec<WebhookEvent>,
+    pub source: String,
+    pub token_env: Option<String>,
+    pub token_source: String,
+    pub token_masked: Option<String>,
+    pub hmac_secret_env: Option<String>,
+    pub hmac_source: String,
+    pub hmac_masked: Option<String>,
+    pub timeout_secs: u64,
+    pub max_attempts: u32,
+    pub options: BTreeMap<String, String>,
+    pub updated_at_ms: Option<i64>,
+}
+
+/// Request payload for `PUT /api/v1/admin/webhooks/{id}`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpsertWebhookRequest {
+    pub enabled: bool,
+    pub adapter: WebhookAdapter,
+    pub url: String,
+    pub repos: Vec<String>,
+    pub events: Vec<WebhookEvent>,
+    pub token_env: Option<String>,
+    pub token_value: Option<String>,
+    pub clear_token: bool,
+    pub hmac_secret_env: Option<String>,
+    pub hmac_secret_value: Option<String>,
+    pub clear_hmac_secret: bool,
+    pub timeout_secs: u64,
+    pub max_attempts: u32,
+    pub options: BTreeMap<String, String>,
+}
+
+/// SQLite `webhook_deliveries` outbox record.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebhookDeliveryRecord {
+    pub delivery_id: String,
+    pub webhook_id: String,
+    pub adapter: String,
+    pub event_type: String,
+    pub repo: String,
+    pub run_id: String,
+    pub job_run_id: Option<String>,
+    pub idempotency_key: String,
+    pub target_url: String,
+    pub payload_json: String,
+    pub status: String,
+    pub attempts: u32,
+    pub max_attempts: u32,
+    pub next_retry_at_ms: i64,
+    pub last_http_status: Option<u16>,
+    pub last_error: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Response payload for `POST /api/v1/admin/webhooks/{id}/test`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebhookTestResponse {
+    pub ok: bool,
+    pub status_code: Option<u16>,
+    pub elapsed_ms: u64,
+    pub message: String,
+}
+
+/// Tail log response returned by `GET /api/v1/readonly/runs/{run_id}/jobs/{job_run_id}/log`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobLogTailDto {
+    pub run_id: String,
+    pub job_run_id: String,
+    pub total_lines: usize,
+    pub truncated: bool,
+    pub lines: Vec<String>,
 }
 
 /// SQLite `job_runs` record.

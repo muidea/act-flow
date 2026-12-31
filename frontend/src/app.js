@@ -26,6 +26,7 @@ import {
   validateHostSecretDraft,
   validateProjectDraft,
   validateTriggerDraft,
+  validateWebhookDraft,
 } from './drafts.js';
 
 const VALID_TABS = ['overview', 'projects', 'runs', 'secrets', 'storage', 'doctor'];
@@ -55,6 +56,10 @@ const state = {
   runtimeEnvVars: [],
   runtimeEnvError: null,
   githubPat: null,
+  webhooks: [],
+  webhooksError: null,
+  webhookDeliveries: [],
+  webhookTestingId: null,
   patTesting: false,
   patClearing: false,
   patLastTest: null,
@@ -926,6 +931,8 @@ function renderCredentialsShellHtml() {
     primaryBtnHtml = '<button type="button" class="btn btn-primary" data-action="open-host-secret-modal" data-mode="create">+ 新增托管 Secret</button>';
   } else if (state.secretsSubtab === 'env') {
     primaryBtnHtml = '<button type="button" class="btn btn-primary" data-action="open-global-env-modal">+ 新增环境变量</button>';
+  } else if (state.secretsSubtab === 'webhooks') {
+    primaryBtnHtml = `<button type="button" class="btn btn-primary" data-action="open-webhook-modal" ${!isWritable() ? 'disabled' : ''}>+ 新增 Webhook</button>`;
   } else {
     primaryBtnHtml = '<button type="button" class="btn btn-primary" data-action="open-github-pat-modal">配置 / 更新 PAT</button>';
   }
@@ -974,6 +981,8 @@ function renderCredentialsShellHtml() {
         <div class="credentials-notice-bar">安全拦截清单（拒绝保存）：<code class="mono">${escapeHtml(BLOCKED_ENV_KEYS.join(', '))}</code> 及 <code>LD_*</code> / <code>DYLD_*</code> / <code>GITHUB_*</code> / <code>RUNNER_*</code> / <code>ACTIONS_*</code>。</div>
       </div>
     `;
+  } else if (state.secretsSubtab === 'webhooks') {
+    subtabBodyHtml = renderWebhooksSubtabHtml();
   } else {
     subtabBodyHtml = renderGithubPatSubtabHtml();
   }
@@ -995,10 +1004,97 @@ function renderCredentialsShellHtml() {
           <button type="button" class="subtab-btn ${state.secretsSubtab === 'secrets' ? 'is-active' : ''}" data-action="switch-secrets-subtab" data-subtab="secrets">托管 Secrets 池${missingSecrets.length ? `<span class="tag tag-danger">${missingSecrets.length} 缺</span>` : `<span class="tag tag-ok">${state.hostSecrets.length}</span>`}</button>
           <button type="button" class="subtab-btn ${state.secretsSubtab === 'env' ? 'is-active' : ''}" data-action="switch-secrets-subtab" data-subtab="env">全局环境变量<span class="tag">${state.runtimeEnvVars.length}</span></button>
           <button type="button" class="subtab-btn ${state.secretsSubtab === 'pat' ? 'is-active' : ''}" data-action="switch-secrets-subtab" data-subtab="pat">GitHub PAT${pat && pat.configured ? '<span class="tag tag-ok">已配</span>' : '<span class="tag tag-danger">缺</span>'}</button>
+          <button type="button" class="subtab-btn ${state.secretsSubtab === 'webhooks' ? 'is-active' : ''}" data-action="switch-secrets-subtab" data-subtab="webhooks">Webhook 集成<span class="tag">${state.webhooks.length}</span></button>
         </div>
       </div>
       ${subtabBodyHtml}
     </section>
+  `;
+}
+
+/* ========================= WEBHOOK & OUTBOX SUBTAB ========================= */
+function renderWebhooksSubtabHtml() {
+  if (state.webhooksError) {
+    return `<div class="panel-body"><div class="inline-alert is-danger"><span>读取 Webhook 配置失败：${escapeHtml(state.webhooksError)}</span></div></div>`;
+  }
+  const hookRows = (state.webhooks || []).length
+    ? state.webhooks
+        .map((w) => {
+          const tokBadge =
+            w.token_source === 'missing'
+              ? '<span class="tag">未配 Token</span>'
+              : `<span class="tag tag-ok">${escapeHtml(w.token_source)} · ${escapeHtml(w.token_masked || '••••')}</span>`;
+          const stBadge = w.enabled
+            ? '<span class="badge badge-succeeded">已启用</span>'
+            : '<span class="badge badge-cancelled">已停用</span>';
+          const testing = state.webhookTestingId === w.id;
+          return `
+            <tr>
+              <td><code class="mono">${escapeHtml(w.id)}</code><div class="cell-meta">${escapeHtml(w.source)}</div></td>
+              <td><span class="tag">${escapeHtml(w.adapter)}</span></td>
+              <td class="mono cell-wrap">${escapeHtml(w.url)}</td>
+              <td>${escapeHtml((w.events || []).join(', '))}<div class="cell-meta">${w.repos && w.repos.length ? escapeHtml(w.repos.join(', ')) : '全部仓库'}</div></td>
+              <td>${stBadge}<div class="cell-meta">${tokBadge}</div></td>
+              <td>
+                <div class="action-group">
+                  <button type="button" class="btn btn-xs" data-action="test-webhook" data-id="${escapeHtml(w.id)}" ${!isWritable() || testing ? 'disabled' : ''}>${testing ? '测试中…' : '测试'}</button>
+                  <button type="button" class="btn btn-xs" data-action="open-webhook-modal" data-id="${escapeHtml(w.id)}" ${!isWritable() ? 'disabled' : ''}>编辑</button>
+                  ${w.source === 'ui_override' ? `<button type="button" class="btn btn-xs btn-danger" data-action="open-delete-webhook-modal" data-id="${escapeHtml(w.id)}" ${!isWritable() ? 'disabled' : ''}>移除覆盖</button>` : ''}
+                </div>
+              </td>
+            </tr>`;
+        })
+        .join('')
+    : '<tr><td colspan="6" class="empty-cell">尚未配置出站 Webhook。点击右上角「+ 新增 Webhook」可快速对接 TaskFlow 草案箱（<code>taskflow_draft</code>）或审批单（<code>taskflow_todo</code>）。</td></tr>';
+
+  const delRows = (state.webhookDeliveries || []).length
+    ? state.webhookDeliveries
+        .map((d) => {
+          const stCls =
+            d.status === 'Succeeded'
+              ? 'badge-succeeded'
+              : d.status === 'DeadLetter'
+                ? 'badge-failed'
+                : 'badge-preparing';
+          const canReplay = isWritable() && ['DeadLetter', 'RetryWait', 'Succeeded'].includes(d.status);
+          return `
+            <tr>
+              <td><code class="mono">${escapeHtml(d.webhook_id)}</code></td>
+              <td>${escapeHtml(d.event_type)}<div class="cell-meta mono">${escapeHtml(d.repo)}</div></td>
+              <td><span class="badge ${stCls}">${escapeHtml(d.status)}</span></td>
+              <td class="mono">${d.attempts}/${d.max_attempts}${d.last_http_status ? ` · HTTP ${d.last_http_status}` : ''}</td>
+              <td class="cell-meta cell-wrap">${escapeHtml(d.last_error || '-')}</td>
+              <td>
+                <div class="action-group">
+                  <button type="button" class="btn btn-xs" data-action="replay-webhook-delivery" data-delivery-id="${escapeHtml(d.delivery_id)}" ${canReplay ? '' : 'disabled'}>重放</button>
+                </div>
+              </td>
+            </tr>`;
+        })
+        .join('')
+    : '<tr><td colspan="6" class="empty-cell">暂无 Outbox 投递记录。</td></tr>';
+
+  return `
+    <div class="panel-body">
+      <div class="credentials-notice-bar">存储：<code>&lt;data_dir&gt;/webhooks.store.json</code>（0600，绝不回显明文 Token/HMAC）。失败事件默认 <code>dispatch_immediately: false</code> 防风暴，并经 SQLite Outbox 指数退避重试。</div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr><th>ID</th><th>适配器</th><th>目标 URL</th><th>订阅事件 / 仓库</th><th>状态 / 鉴权</th><th>操作</th></tr>
+          </thead>
+          <tbody>${hookRows}</tbody>
+        </table>
+      </div>
+      <h3 class="section-subtitle">最近 Outbox 投递记录</h3>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr><th>Webhook</th><th>事件 / 仓库</th><th>状态</th><th>尝试 / HTTP</th><th>最近错误</th><th>操作</th></tr>
+          </thead>
+          <tbody>${delRows}</tbody>
+        </table>
+      </div>
+    </div>
   `;
 }
 
@@ -1620,7 +1716,8 @@ function openModal(kind, payload, triggerEl) {
       kind === 'delete-project' ||
       kind === 'clear-pat' ||
       kind === 'clear-host-secret' ||
-      kind === 'delete-global-env'
+      kind === 'delete-global-env' ||
+      kind === 'delete-webhook'
   );
   dom.modalDialog.classList.toggle('is-project', kind === 'project');
   dom.modalDialog.classList.toggle('is-pat', kind === 'github-pat');
@@ -1659,6 +1756,9 @@ function openModal(kind, payload, triggerEl) {
   } else if (kind === 'global-env') {
     const existing = payload?.key ? state.runtimeEnvVars.find((e) => e.key === payload.key) : null;
     state.draftStore.openGlobalEnv(existing);
+  } else if (kind === 'webhook') {
+    const existing = payload?.id ? state.webhooks.find((w) => w.id === payload.id) : null;
+    state.draftStore.openWebhook(existing);
   }
 
   renderModalContent();
@@ -2245,6 +2345,89 @@ function renderModalContent() {
     return;
   }
 
+  if (kind === 'webhook') {
+    const d = dState.webhook;
+    if (!d) return;
+    dom.modalTitle.textContent = d.mode === 'edit' ? `编辑 Webhook：${d.id}` : '新增出站 Webhook';
+    const errsHtml = d.errors.length
+      ? `<div class="inline-alert is-danger"><span>${escapeHtml(d.errors.join('；'))}</span></div>`
+      : '';
+    dom.modalBody.innerHTML = `
+      ${errsHtml}
+      <div class="form-grid">
+        <label class="form-field">
+          <span class="form-label">Webhook ID</span>
+          <input type="text" class="input mono" data-draft="webhook.id" value="${escapeHtml(d.id)}" placeholder="taskflow-issues" ${d.isIdLocked ? 'disabled' : ''}>
+        </label>
+        <label class="form-field">
+          <span class="form-label">适配器</span>
+          <select class="select" data-draft="webhook.adapter">
+            <option value="taskflow_draft" ${d.adapter === 'taskflow_draft' ? 'selected' : ''}>taskflow_draft（TaskFlow 草案箱）</option>
+            <option value="taskflow_todo" ${d.adapter === 'taskflow_todo' ? 'selected' : ''}>taskflow_todo（TaskFlow 审批 Todo）</option>
+            <option value="generic" ${d.adapter === 'generic' ? 'selected' : ''}>generic（通用签名 JSON）</option>
+          </select>
+        </label>
+        <label class="form-field is-full">
+          <span class="form-label">目标 URL</span>
+          <input type="url" class="input mono" data-draft="webhook.url" value="${escapeHtml(d.url)}" placeholder="http://127.0.0.1:8080/api/v1/ingest/drafts">
+        </label>
+        <label class="form-field">
+          <span class="form-label">订阅事件（逗号分隔）</span>
+          <input type="text" class="input mono" data-draft="webhook.eventsText" value="${escapeHtml(d.eventsText)}" placeholder="run.failed, job.waiting_approval">
+        </label>
+        <label class="form-field">
+          <span class="form-label">仓库过滤（留空=全部）</span>
+          <input type="text" class="input mono" data-draft="webhook.reposText" value="${escapeHtml(d.reposText)}" placeholder="muidea/act-flow, muidea/magicDataHub">
+        </label>
+        <label class="form-field">
+          <span class="form-label">Bearer Token（留空保留旧值）</span>
+          <input type="password" class="input mono" data-draft="webhook.token_value" value="${escapeHtml(d.token_value)}" placeholder="可选直填（0600 持久化，不回显）" autocomplete="new-password">
+        </label>
+        <label class="form-field">
+          <span class="form-label">或引用环境变量 token_env</span>
+          <input type="text" class="input mono" data-draft="webhook.token_env" value="${escapeHtml(d.token_env)}" placeholder="TASKFLOW_INGEST_TOKEN">
+        </label>
+        <label class="form-field">
+          <span class="form-label">HMAC Secret（可选，generic 签名）</span>
+          <input type="password" class="input mono" data-draft="webhook.hmac_secret_value" value="${escapeHtml(d.hmac_secret_value)}" placeholder="留空保留旧值" autocomplete="new-password">
+        </label>
+        <label class="form-field">
+          <span class="form-label">默认 Workspace ID / Hint</span>
+          <input type="text" class="input mono" data-draft="webhook.default_workspace_id" value="${escapeHtml(d.default_workspace_id)}" placeholder="WS-20261228-6CB04C">
+        </label>
+        <label class="form-field">
+          <span class="form-label">超时（秒）</span>
+          <input type="number" class="input mono" data-draft="webhook.timeout_secs" value="${escapeHtml(d.timeout_secs)}" min="1" max="120">
+        </label>
+        <label class="form-field">
+          <span class="form-label">最大重试次数</span>
+          <input type="number" class="input mono" data-draft="webhook.max_attempts" value="${escapeHtml(d.max_attempts)}" min="1" max="20">
+        </label>
+        <label class="checkbox-row is-full">
+          <input type="checkbox" data-draft-check="webhook.enabled" ${d.enabled ? 'checked' : ''}>
+          <span>启用此 Webhook 订阅</span>
+        </label>
+        <label class="checkbox-row is-full">
+          <input type="checkbox" data-draft-check="webhook.dispatch_immediately" ${d.dispatch_immediately ? 'checked' : ''}>
+          <span>taskflow_draft：直接派发 ACP（默认关闭防风暴）</span>
+        </label>
+      </div>`;
+    dom.modalFooter.innerHTML =
+      '<button type="button" class="btn" data-action="close-modal">取消</button>' +
+      `<button type="button" class="btn btn-primary" data-action="submit-webhook" ${d.saving ? 'disabled' : ''}>${d.saving ? '保存中…' : '保存 Webhook'}</button>`;
+    return;
+  }
+
+  if (kind === 'delete-webhook') {
+    const id = state.modal.payload.id;
+    dom.modalTitle.textContent = '确认移除 Webhook UI 覆盖';
+    dom.modalBody.innerHTML = `<p>确认删除 <code class="mono">${escapeHtml(id)}</code> 的 Web UI 托管配置？若 <code>takeover.toml</code> 中存在同名定义，将回退为 TOML 配置。</p>`;
+    dom.modalFooter.innerHTML =
+      '<button type="button" class="btn" data-action="close-modal">取消</button>' +
+      '<button type="button" class="btn btn-danger-solid" data-action="confirm-delete-webhook">确认移除</button>';
+    return;
+  }
+
   if (kind === 'export-toml') {
     dom.modalTitle.textContent = '导出 takeover.toml 快照';
     dom.modalBody.innerHTML = `<pre class="code-block" id="toml-export-pre">${escapeHtml(state.modal.tomlText)}</pre>`;
@@ -2303,7 +2486,7 @@ async function refreshAll(opts = {}) {
     state.approvals = approvals || [];
 
     if (isWritable()) {
-      const [ov, projs, storage, runnerCfg, githubPat, hostSecretsRes, runtimeEnvRes] = await Promise.all([
+      const [ov, projs, storage, runnerCfg, githubPat, hostSecretsRes, runtimeEnvRes, webhooksRes, deliveriesRes] = await Promise.all([
         api.overview().catch(() => null),
         api.listProjects().catch(() => []),
         api.getStorage().catch(() => ({ cache_max_bytes: 0, bare_repo_bytes: 0, caches: [], artifacts: [], orphan_repos: [] })),
@@ -2311,6 +2494,8 @@ async function refreshAll(opts = {}) {
         api.getGithubPat().catch(() => null),
         api.listHostSecrets().then((data) => ({ ok: true, data })).catch((err) => ({ ok: false, error: err.message })),
         api.listRuntimeEnv().then((data) => ({ ok: true, data })).catch((err) => ({ ok: false, error: err.message })),
+        api.listWebhooks().then((data) => ({ ok: true, data })).catch((err) => ({ ok: false, error: err.message })),
+        api.listWebhookDeliveries({ limit: 30 }).catch(() => []),
       ]);
       state.overview = ov;
       state.projects = projs || [];
@@ -2329,6 +2514,13 @@ async function refreshAll(opts = {}) {
       } else {
         state.runtimeEnvError = runtimeEnvRes.error;
       }
+      if (webhooksRes.ok) {
+        state.webhooks = webhooksRes.data || [];
+        state.webhooksError = null;
+      } else {
+        state.webhooksError = webhooksRes.error;
+      }
+      state.webhookDeliveries = deliveriesRes || [];
     } else {
       state.overview = null;
       state.projects = [];
@@ -2337,6 +2529,9 @@ async function refreshAll(opts = {}) {
       state.runtimeEnvVars = [];
       state.runtimeEnvError = null;
       state.githubPat = null;
+      state.webhooks = [];
+      state.webhooksError = null;
+      state.webhookDeliveries = [];
       state.patLastTest = null;
     }
     state.lastSyncAtMs = Date.now();
@@ -2555,6 +2750,30 @@ async function submitActiveModal() {
       await refreshAll();
     } catch (err) {
       if (state.modal.open && state.modal.kind === 'global-env' && state.draftStore.getState().globalEnv === draft) {
+        draft.saving = false;
+        draft.errors = [err.message];
+        renderModalContent();
+      }
+    }
+  } else if (kind === 'webhook') {
+    const draft = dState.webhook;
+    if (!draft || draft.saving) return;
+    const res = validateWebhookDraft(draft);
+    if (!res.valid) {
+      draft.errors = res.errors;
+      renderModalContent();
+      return;
+    }
+    draft.saving = true;
+    draft.errors = [];
+    renderModalContent();
+    try {
+      await api.saveWebhook(res.id, res.payload);
+      closeModal();
+      toast(`Webhook ${res.id} 已保存`);
+      await refreshAll();
+    } catch (err) {
+      if (state.modal.open && state.modal.kind === 'webhook' && state.draftStore.getState().webhook === draft) {
         draft.saving = false;
         draft.errors = [err.message];
         renderModalContent();
@@ -3309,6 +3528,55 @@ document.addEventListener('click', async (ev) => {
       }
       break;
     }
+    case 'open-webhook-modal':
+      if (isWritable()) openModal('webhook', { id: el.dataset.id || '' }, el);
+      break;
+    case 'submit-webhook':
+      await submitActiveModal();
+      break;
+    case 'open-delete-webhook-modal':
+      if (isWritable()) openModal('delete-webhook', { id: el.dataset.id }, el);
+      break;
+    case 'confirm-delete-webhook': {
+      const id = state.modal.payload.id;
+      try {
+        await api.deleteWebhook(id);
+        closeModal();
+        toast(`已移除 Webhook 覆盖 ${id}`);
+        await refreshAll();
+      } catch (err) {
+        toast(err.message, true);
+      }
+      break;
+    }
+    case 'test-webhook': {
+      if (!isWritable() || state.webhookTestingId) return;
+      const id = el.dataset.id;
+      state.webhookTestingId = id;
+      renderMainView();
+      try {
+        const res = await api.testWebhook(id);
+        toast(res.ok ? `Webhook ${id} 测试成功（${res.elapsed_ms}ms）` : `测试失败：${res.message}`, !res.ok);
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        state.webhookTestingId = null;
+        renderMainView();
+      }
+      break;
+    }
+    case 'replay-webhook-delivery': {
+      if (!isWritable()) return;
+      const deliveryId = el.dataset.deliveryId;
+      try {
+        await api.replayWebhookDelivery(deliveryId);
+        toast('已重新入队，将在数秒内重试投递');
+        await refreshAll();
+      } catch (err) {
+        toast(err.message, true);
+      }
+      break;
+    }
     case 'run-doctor':
       if (!isWritable() || state.doctorRunning) return;
       state.doctorRunning = true;
@@ -3346,7 +3614,7 @@ document.addEventListener('keydown', (ev) => {
     }
   } else if (ev.key === 'Enter' && state.modal.open && ev.target.tagName === 'INPUT') {
     ev.preventDefault();
-    if (['auth', 'approval', 'trigger', 'github-pat', 'host-secret', 'global-env'].includes(state.modal.kind)) {
+    if (['auth', 'approval', 'trigger', 'github-pat', 'host-secret', 'global-env', 'webhook'].includes(state.modal.kind)) {
       submitActiveModal();
     }
   }

@@ -23,6 +23,7 @@ import {
   createHostSecretDraft,
   createProjectDraft,
   createTriggerDraft,
+  createWebhookDraft,
   environmentsListToMap,
   environmentsMapToList,
   kvListToMap,
@@ -33,6 +34,7 @@ import {
   validateHostSecretDraft,
   validateProjectDraft,
   validateTriggerDraft,
+  validateWebhookDraft,
 } from '../src/drafts.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -215,6 +217,7 @@ store.openProject(null);
 store.openGithubPat().token = 'ghp_ephemeral_token_123456';
 store.openHostSecret(null, 'create').value = 'ephemeral_sec';
 store.openGlobalEnv(null).key = 'TZ';
+store.openWebhook(null).token_value = 'ephemeral_wh_tok';
 store.openApproval({ job_run_id: 'j1', environment_name: 'prod', repo: 'a/b' }, 'approve');
 store.openPrune();
 store.getState().authToken = 'ephemeral';
@@ -224,10 +227,32 @@ assert.equal(store.getState().project, null);
 assert.equal(store.getState().githubPat, null);
 assert.equal(store.getState().hostSecret, null);
 assert.equal(store.getState().globalEnv, null);
+assert.equal(store.getState().webhook, null);
 assert.equal(store.getState().approval, null);
 assert.equal(store.getState().prune, null);
 assert.equal(store.getState().authToken, '');
 assert.equal(store.getState().confirmPurgeBareRepo, false);
+
+// 3c. Webhook draft validation
+const badWh = createWebhookDraft(null);
+badWh.id = 'bad id!';
+badWh.url = 'ftp://invalid';
+badWh.token_env = 'ghp_not-an-env';
+badWh.eventsText = 'unknown.event';
+assert.equal(validateWebhookDraft(badWh).valid, false);
+const goodWh = createWebhookDraft(null);
+goodWh.id = 'taskflow-issues';
+goodWh.adapter = 'taskflow_draft';
+goodWh.url = 'http://127.0.0.1:8080/api/v1/ingest/drafts';
+goodWh.eventsText = 'run.failed';
+goodWh.reposText = 'muidea/act-flow';
+goodWh.default_workspace_id = 'WS-123';
+goodWh.token_env = 'env:TASKFLOW_INGEST_TOKEN';
+const goodWhRes = validateWebhookDraft(goodWh);
+assert.equal(goodWhRes.valid, true);
+assert.equal(goodWhRes.payload.options.dispatch_immediately, 'false');
+assert.equal(goodWhRes.payload.options.workspace_hint, 'WS-123');
+assert.deepEqual(goodWhRes.payload.events, ['run.failed']);
 
 // 3b. GitHub PAT draft validation
 const emptyPat = createGithubPatDraft();

@@ -28,6 +28,7 @@ pub struct TakeoverConfig {
     pub shims: ShimsConfig,
     pub runner: RunnerConfig,
     pub projects: Vec<ProjectConfig>,
+    pub webhooks: Vec<WebhookConfig>,
 }
 
 /// Global runtime, port, storage, and recovery configuration.
@@ -40,6 +41,7 @@ pub struct GlobalConfig {
     pub stub_bind: String,
     pub ui_bind: String,
     pub public_base_url: Option<String>,
+    pub allowed_origins: Vec<String>,
     pub admin_token_env: String,
     pub ui_readonly: bool,
     pub ui_public_readonly: bool,
@@ -57,6 +59,7 @@ impl Default for GlobalConfig {
             stub_bind: "127.0.0.1:0".to_string(),
             ui_bind: "127.0.0.1:9420".to_string(),
             public_base_url: Some("http://127.0.0.1:9420".to_string()),
+            allowed_origins: Vec::new(),
             admin_token_env: "ACTFLOW_ADMIN_TOKEN".to_string(),
             ui_readonly: false,
             ui_public_readonly: true,
@@ -182,6 +185,8 @@ pub struct HostProfile {
     pub extra_path: Vec<String>,
     pub inherit_host_env: bool,
     pub allow_env_keys: Vec<String>,
+    #[serde(default = "default_true")]
+    pub isolate_tool_homes: bool,
 }
 
 impl Default for HostProfile {
@@ -202,6 +207,122 @@ impl Default for HostProfile {
                 "CARGO_HOME".to_string(),
                 "GOPATH".to_string(),
             ],
+            isolate_tool_homes: true,
+        }
+    }
+}
+
+/// Outbound webhook payload adapter format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookAdapter {
+    #[default]
+    Generic,
+    TaskflowDraft,
+    TaskflowTodo,
+}
+
+impl WebhookAdapter {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Generic => "generic",
+            Self::TaskflowDraft => "taskflow_draft",
+            Self::TaskflowTodo => "taskflow_todo",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "generic" => Some(Self::Generic),
+            "taskflow_draft" => Some(Self::TaskflowDraft),
+            "taskflow_todo" => Some(Self::TaskflowTodo),
+            _ => None,
+        }
+    }
+}
+
+/// Subscribed lifecycle event emitted to outbound webhooks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WebhookEvent {
+    #[serde(rename = "run.succeeded")]
+    RunSucceeded,
+    #[default]
+    #[serde(rename = "run.failed")]
+    RunFailed,
+    #[serde(rename = "run.cancelled")]
+    RunCancelled,
+    #[serde(rename = "job.waiting_approval")]
+    JobWaitingApproval,
+    #[serde(rename = "job.approval_decided")]
+    JobApprovalDecided,
+}
+
+impl WebhookEvent {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::RunSucceeded => "run.succeeded",
+            Self::RunFailed => "run.failed",
+            Self::RunCancelled => "run.cancelled",
+            Self::JobWaitingApproval => "job.waiting_approval",
+            Self::JobApprovalDecided => "job.approval_decided",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "run.succeeded" => Some(Self::RunSucceeded),
+            "run.failed" => Some(Self::RunFailed),
+            "run.cancelled" => Some(Self::RunCancelled),
+            "job.waiting_approval" => Some(Self::JobWaitingApproval),
+            "job.approval_decided" => Some(Self::JobApprovalDecided),
+            _ => None,
+        }
+    }
+}
+
+fn default_webhook_timeout_secs() -> u64 {
+    10
+}
+
+fn default_webhook_max_attempts() -> u32 {
+    5
+}
+
+/// Outbound webhook subscription defined in `takeover.toml` (`[[webhooks]]`).
+/// Plaintext bearer tokens and HMAC secrets are forbidden in TOML; use `token_env` / `hmac_secret_env`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebhookConfig {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub adapter: WebhookAdapter,
+    pub url: String,
+    pub repos: Vec<String>,
+    pub events: Vec<WebhookEvent>,
+    pub token_env: Option<String>,
+    pub hmac_secret_env: Option<String>,
+    #[serde(default = "default_webhook_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_webhook_max_attempts")]
+    pub max_attempts: u32,
+    pub options: BTreeMap<String, String>,
+}
+
+impl Default for WebhookConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            enabled: true,
+            adapter: WebhookAdapter::Generic,
+            url: String::new(),
+            repos: Vec::new(),
+            events: vec![WebhookEvent::RunFailed],
+            token_env: None,
+            hmac_secret_env: None,
+            timeout_secs: default_webhook_timeout_secs(),
+            max_attempts: default_webhook_max_attempts(),
+            options: BTreeMap::new(),
         }
     }
 }
@@ -356,6 +477,16 @@ impl TakeoverConfig {
                 validate_secret_refs(&env_cfg.secrets)?;
             }
         }
+        let mut seen_webhooks = std::collections::BTreeSet::new();
+        for wh in &self.webhooks {
+            validate_webhook_config(wh)?;
+            if !seen_webhooks.insert(wh.id.clone()) {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate webhook id '{}'",
+                    wh.id
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -484,6 +615,72 @@ pub fn validate_secret_refs(secrets: &BTreeMap<String, String>) -> Result<(), Co
     Ok(())
 }
 
+/// Validate webhook identifier (`[A-Za-z0-9._-]`, 1..=64 chars).
+pub fn is_valid_webhook_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Normalize and validate an env-var reference (`KEY` or `env:KEY`), rejecting plaintext literals.
+pub fn normalize_env_key_ref(raw: &str, field: &str) -> Result<String, ConfigError> {
+    let trimmed = raw.trim();
+    let key = trimmed.strip_prefix("env:").unwrap_or(trimmed);
+    if !is_valid_env_ident(key) {
+        return Err(ConfigError::Validation(format!(
+            "{field} must reference a valid environment variable name (KEY or env:KEY); plaintext secrets are forbidden"
+        )));
+    }
+    Ok(key.to_string())
+}
+
+/// Validate an outbound webhook configuration (URL scheme, ID, bounds, env-ref secrets).
+pub fn validate_webhook_config(wh: &WebhookConfig) -> Result<(), ConfigError> {
+    if !is_valid_webhook_id(&wh.id) {
+        return Err(ConfigError::Validation(format!(
+            "invalid webhook id '{}': expected 1..=64 chars of [A-Za-z0-9._-]",
+            wh.id
+        )));
+    }
+    let url = wh.url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://"))
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ConfigError::Validation(format!(
+            "webhook '{}' url must start with http:// or https:// without whitespace",
+            wh.id
+        )));
+    }
+    if wh.timeout_secs == 0 || wh.timeout_secs > 120 {
+        return Err(ConfigError::Validation(format!(
+            "webhook '{}' timeout_secs must be within 1..=120",
+            wh.id
+        )));
+    }
+    if wh.max_attempts == 0 || wh.max_attempts > 20 {
+        return Err(ConfigError::Validation(format!(
+            "webhook '{}' max_attempts must be within 1..=20",
+            wh.id
+        )));
+    }
+    if let Some(tok_env) = wh.token_env.as_deref().filter(|s| !s.trim().is_empty()) {
+        normalize_env_key_ref(tok_env, &format!("webhook '{}'.token_env", wh.id))?;
+    }
+    if let Some(hmac_env) = wh
+        .hmac_secret_env
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        normalize_env_key_ref(hmac_env, &format!("webhook '{}'.hmac_secret_env", wh.id))?;
+    }
+    for repo in &wh.repos {
+        validate_repo_slug(repo)?;
+    }
+    Ok(())
+}
+
 /// Validate POSIX-style environment variable identifier.
 pub fn is_valid_env_ident(name: &str) -> bool {
     let mut chars = name.chars();
@@ -551,6 +748,44 @@ CARGO_TOKEN = "env:LOCAL_CARGO_TOKEN"
         let cfg: TakeoverConfig = toml::from_str(toml_str).expect("parse toml");
         assert!(cfg.validate().is_ok());
         assert_eq!(cfg.projects.len(), 1);
+        assert!(cfg.runner.host_profiles["default"].isolate_tool_homes);
+    }
+
+    #[test]
+    fn webhook_config_validates_env_refs_urls_and_defaults() {
+        let toml_str = r#"
+[[webhooks]]
+id = "taskflow-issues"
+adapter = "taskflow_draft"
+url = "http://127.0.0.1:8080/api/v1/ingest/drafts"
+repos = ["muidea/act-flow"]
+events = ["run.failed"]
+token_env = "env:TASKFLOW_INGEST_TOKEN"
+"#;
+        let cfg: TakeoverConfig = toml::from_str(toml_str).expect("parse webhook toml");
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.webhooks.len(), 1);
+        assert_eq!(cfg.webhooks[0].adapter, WebhookAdapter::TaskflowDraft);
+        assert_eq!(cfg.webhooks[0].timeout_secs, 10);
+        assert_eq!(cfg.webhooks[0].max_attempts, 5);
+        assert!(cfg.webhooks[0].enabled);
+
+        let bad_secret = r#"
+[[webhooks]]
+id = "bad"
+url = "https://example.com/hook"
+token_env = "ghp_plaintext-secret"
+"#;
+        let bad_cfg: TakeoverConfig = toml::from_str(bad_secret).unwrap();
+        assert!(bad_cfg.validate().is_err());
+
+        let bad_url = r#"
+[[webhooks]]
+id = "badurl"
+url = "ftp://example.com/hook"
+"#;
+        let bad_url_cfg: TakeoverConfig = toml::from_str(bad_url).unwrap();
+        assert!(bad_url_cfg.validate().is_err());
     }
 
     #[test]

@@ -185,4 +185,23 @@ export const api = {
       method: 'POST',
       body: token ? { token } : {},
     }),
+  listWebhooks: () => apiRequest('/api/v1/admin/webhooks'),
+  saveWebhook: (id, body) =>
+    apiRequest(`/api/v1/admin/webhooks/${encodeURIComponent(id)}`, { method: 'PUT', body }),
+  deleteWebhook: (id) =>
+    apiRequest(`/api/v1/admin/webhooks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  testWebhook: (id) =>
+    apiRequest(`/api/v1/admin/webhooks/${encodeURIComponent(id)}/test`, { method: 'POST' }),
+  listWebhookDeliveries: (params = {}) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v && v !== 'all') qs.set(k, String(v));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest(`/api/v1/admin/webhooks/deliveries${suffix}`);
+  },
+  replayWebhookDelivery: (deliveryId) =>
+    apiRequest(`/api/v1/admin/webhooks/deliveries/${encodeURIComponent(deliveryId)}/replay`, {
+      method: 'POST',
+    }),
 };

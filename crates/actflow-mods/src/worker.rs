@@ -580,6 +580,16 @@ impl WorkerConcurrentHandler {
 
         let mut job_env =
             crate::credentials_store::resolve_runtime_env_for_backend(&data_dir, job.backend);
+        if job.backend == BackendKind::Host
+            && self
+                .config
+                .runner
+                .host_profiles
+                .get(&job.profile_or_image)
+                .is_none_or(|p| p.isolate_tool_homes)
+        {
+            apply_host_tool_home_isolation(&data_dir, &mut job_env);
+        }
         job_env.insert("CI".to_string(), "true".to_string());
         job_env.insert("GITHUB_ACTIONS".to_string(), "true".to_string());
         job_env.insert("GITHUB_REPOSITORY".to_string(), job.repo.clone());
@@ -2044,6 +2054,42 @@ fn extract_stub_host(stub_url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_string())
 }
 
+/// Redirect mutable cache/tool homes for Host backend runs into `<data_dir>/tool_cache/`
+/// so actions such as `Swatinem/rust-cache` cannot delete host `$HOME/.cargo/bin/rustup`,
+/// while keeping `RUSTUP_HOME` pointing at the installed host toolchains.
+fn apply_host_tool_home_isolation(data_dir: &Path, job_env: &mut BTreeMap<String, String>) {
+    let base = data_dir.join("tool_cache");
+    for (key, subdir) in [
+        ("CARGO_HOME", "cargo_home"),
+        ("NPM_CONFIG_CACHE", "npm_cache"),
+        ("PIP_CACHE_DIR", "pip_cache"),
+        ("GOCACHE", "go_cache"),
+    ] {
+        if !job_env.contains_key(key) {
+            let dir = base.join(subdir);
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                tracing::warn!(key, path = %dir.display(), error = %e, "failed to create isolated tool cache dir");
+            }
+            job_env.insert(key.to_string(), dir.to_string_lossy().to_string());
+        }
+    }
+    if !job_env.contains_key("RUSTUP_HOME") {
+        if let Ok(val) = std::env::var("RUSTUP_HOME")
+            && !val.trim().is_empty()
+        {
+            job_env.insert("RUSTUP_HOME".to_string(), val);
+        } else if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            let candidate = PathBuf::from(home).join(".rustup");
+            if candidate.exists() {
+                job_env.insert(
+                    "RUSTUP_HOME".to_string(),
+                    candidate.to_string_lossy().to_string(),
+                );
+            }
+        }
+    }
+}
+
 fn ensure_stub_host_in_no_proxy(
     env: &mut BTreeMap<String, String>,
     stub_url: &str,
@@ -2107,6 +2153,7 @@ fn ensure_stub_host_in_no_proxy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     #[test]
     fn apply_extra_paths_preserves_sandbox_base_path() {
@@ -2273,5 +2320,41 @@ mod tests {
             ipv6.get("NO_PROXY").map(String::as_str),
             Some("127.0.0.1,localhost,::1")
         );
+    }
+
+    #[test]
+    fn host_tool_home_isolation_sets_defaults_and_respects_overrides() {
+        let tmp = std::env::temp_dir().join(format!("actflow-tool-iso-{}", Uuid::new_v4()));
+        let mut env = BTreeMap::new();
+        env.insert("CARGO_HOME".to_string(), "/custom/cargo".to_string());
+        apply_host_tool_home_isolation(&tmp, &mut env);
+
+        assert_eq!(
+            env.get("CARGO_HOME").map(String::as_str),
+            Some("/custom/cargo")
+        );
+        assert_eq!(
+            env.get("NPM_CONFIG_CACHE").map(String::as_str),
+            Some(tmp.join("tool_cache/npm_cache").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env.get("PIP_CACHE_DIR").map(String::as_str),
+            Some(tmp.join("tool_cache/pip_cache").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env.get("GOCACHE").map(String::as_str),
+            Some(tmp.join("tool_cache/go_cache").to_string_lossy().as_ref())
+        );
+        assert!(tmp.join("tool_cache/npm_cache").is_dir());
+        assert!(!tmp.join("tool_cache/cargo_home").exists());
+
+        let mut env_default = BTreeMap::new();
+        apply_host_tool_home_isolation(&tmp, &mut env_default);
+        assert_eq!(
+            env_default.get("CARGO_HOME").map(String::as_str),
+            Some(tmp.join("tool_cache/cargo_home").to_string_lossy().as_ref())
+        );
+        assert!(tmp.join("tool_cache/cargo_home").is_dir());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

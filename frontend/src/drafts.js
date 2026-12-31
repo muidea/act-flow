@@ -646,6 +646,137 @@ export function validateGlobalEnvDraft(draft) {
   };
 }
 
+export function createWebhookDraft(existing) {
+  const opts = (existing && existing.options) || {};
+  return existing
+    ? {
+        mode: 'edit',
+        isIdLocked: true,
+        id: existing.id || '',
+        enabled: existing.enabled !== false,
+        adapter: existing.adapter || 'taskflow_draft',
+        url: existing.url || '',
+        reposText: (existing.repos || []).join(', '),
+        eventsText: (existing.events || ['run.failed']).join(', '),
+        token_env: existing.token_env || '',
+        token_value: '',
+        clear_token: false,
+        hmac_secret_env: existing.hmac_secret_env || '',
+        hmac_secret_value: '',
+        clear_hmac_secret: false,
+        timeout_secs: String(existing.timeout_secs || 10),
+        max_attempts: String(existing.max_attempts || 5),
+        default_workspace_id: opts.default_workspace_id || opts.workspace_hint || '',
+        dispatch_immediately: String(opts.dispatch_immediately || 'false').toLowerCase() === 'true',
+        auto_resolve_on_decision: String(opts.auto_resolve_on_decision || 'true').toLowerCase() !== 'false',
+        saving: false,
+        errors: [],
+      }
+    : {
+        mode: 'create',
+        isIdLocked: false,
+        id: '',
+        enabled: true,
+        adapter: 'taskflow_draft',
+        url: '',
+        reposText: '',
+        eventsText: 'run.failed',
+        token_env: '',
+        token_value: '',
+        clear_token: false,
+        hmac_secret_env: '',
+        hmac_secret_value: '',
+        clear_hmac_secret: false,
+        timeout_secs: '10',
+        max_attempts: '5',
+        default_workspace_id: '',
+        dispatch_immediately: false,
+        auto_resolve_on_decision: true,
+        saving: false,
+        errors: [],
+      };
+}
+
+export function validateWebhookDraft(draft) {
+  const errors = [];
+  const id = String(draft?.id || '').trim();
+  if (!id || !/^[A-Za-z0-9._-]{1,64}$/.test(id)) {
+    errors.push('Webhook ID 仅支持 1–64 位字母、数字、点、下划线或连字符');
+  }
+  const adapter = String(draft?.adapter || 'generic');
+  if (!['generic', 'taskflow_draft', 'taskflow_todo'].includes(adapter)) {
+    errors.push('适配器仅支持 generic / taskflow_draft / taskflow_todo');
+  }
+  const url = String(draft?.url || '').trim();
+  if (!/^https?:\/\/\S+$/i.test(url)) {
+    errors.push('目标 URL 必须以 http:// 或 https:// 开头且不含空白字符');
+  }
+  const validEvents = new Set([
+    'run.succeeded',
+    'run.failed',
+    'run.cancelled',
+    'job.waiting_approval',
+    'job.approval_decided',
+  ]);
+  const events = parseCsvList(draft?.eventsText);
+  if (!events.length) {
+    errors.push('请至少订阅一个事件');
+  } else {
+    for (const ev of events) {
+      if (!validEvents.has(ev)) {
+        errors.push(`未知事件类型：${ev}`);
+      }
+    }
+  }
+  const repos = parseCsvList(draft?.reposText);
+  const timeoutSecs = Number.parseInt(String(draft?.timeout_secs || '10'), 10);
+  if (!Number.isFinite(timeoutSecs) || timeoutSecs < 1 || timeoutSecs > 120) {
+    errors.push('超时时间须在 1–120 秒之间');
+  }
+  const maxAttempts = Number.parseInt(String(draft?.max_attempts || '5'), 10);
+  if (!Number.isFinite(maxAttempts) || maxAttempts < 1 || maxAttempts > 20) {
+    errors.push('最大重试次数须在 1–20 之间');
+  }
+  const tokenEnv = String(draft?.token_env || '').trim();
+  if (tokenEnv && !/^(env:)?[A-Za-z_][A-Za-z0-9_]*$/.test(tokenEnv)) {
+    errors.push('token_env 必须为合法环境变量名（KEY 或 env:KEY）');
+  }
+  const hmacEnv = String(draft?.hmac_secret_env || '').trim();
+  if (hmacEnv && !/^(env:)?[A-Za-z_][A-Za-z0-9_]*$/.test(hmacEnv)) {
+    errors.push('hmac_secret_env 必须为合法环境变量名（KEY 或 env:KEY）');
+  }
+  const options = {};
+  const wsHint = String(draft?.default_workspace_id || '').trim();
+  if (adapter === 'taskflow_draft') {
+    options.dispatch_immediately = draft?.dispatch_immediately ? 'true' : 'false';
+    if (wsHint) options.workspace_hint = wsHint;
+  } else if (adapter === 'taskflow_todo') {
+    options.auto_resolve_on_decision = draft?.auto_resolve_on_decision ? 'true' : 'false';
+    if (wsHint) options.default_workspace_id = wsHint;
+  }
+  return {
+    valid: errors.length === 0,
+    errors,
+    id,
+    payload: {
+      enabled: Boolean(draft?.enabled),
+      adapter,
+      url,
+      repos,
+      events,
+      token_env: tokenEnv || null,
+      token_value: String(draft?.token_value || '').trim() || null,
+      clear_token: Boolean(draft?.clear_token),
+      hmac_secret_env: hmacEnv || null,
+      hmac_secret_value: String(draft?.hmac_secret_value || '').trim() || null,
+      clear_hmac_secret: Boolean(draft?.clear_hmac_secret),
+      timeout_secs: timeoutSecs,
+      max_attempts: maxAttempts,
+      options,
+    },
+  };
+}
+
 export function createDraftStore() {
   let state = {
     project: null,
@@ -655,6 +786,7 @@ export function createDraftStore() {
     githubPat: null,
     hostSecret: null,
     globalEnv: null,
+    webhook: null,
     authToken: '',
     authError: '',
     confirmPurgeBareRepo: false,
@@ -691,6 +823,10 @@ export function createDraftStore() {
       state.globalEnv = createGlobalEnvDraft(existing);
       return state.globalEnv;
     },
+    openWebhook(existing) {
+      state.webhook = createWebhookDraft(existing);
+      return state.webhook;
+    },
     resetAll() {
       state = {
         project: null,
@@ -700,6 +836,7 @@ export function createDraftStore() {
         githubPat: null,
         hostSecret: null,
         globalEnv: null,
+        webhook: null,
         authToken: '',
         authError: '',
         confirmPurgeBareRepo: false,

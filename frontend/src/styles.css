@@ -915,6 +915,23 @@ pre,
   margin-top: 2px;
 }
 
+.cell-wrap {
+  word-break: break-all;
+}
+
+.section-subtitle {
+  margin: 16px 0 8px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.empty-cell {
+  text-align: center;
+  color: var(--ink-muted);
+  padding: 18px 12px;
+}
+
 .cell-error-preview {
   font-size: 11.5px;
   color: var(--danger);

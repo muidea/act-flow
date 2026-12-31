@@ -658,6 +658,7 @@ async fn cmd_run(args: RunArgs) -> Result<i32, String> {
             local_repo_dir: Some(repo_dir),
             event_payload_json: serde_json::json!({ "ref": ref_name }).to_string(),
             default_branch: "refs/heads/main".to_string(),
+            ..Default::default()
         };
         (AssemblyMode::RunLocal, req)
     } else {
@@ -712,6 +713,7 @@ async fn cmd_run(args: RunArgs) -> Result<i32, String> {
             })
             .to_string(),
             default_branch: resolved.default_branch,
+            ..Default::default()
         };
         (
             AssemblyMode::RunRepo {

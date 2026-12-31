@@ -9,11 +9,12 @@ use std::time::Duration;
 use actflow_proto::{
     ApiErrorEnvelope, ApprovalDecisionRequest, ApprovalStatus, BackendKind, CancelRunMsg,
     ExecuteOnceAck, ExecuteOnceRequest, HealthSnapshotDto, JobApprovalDecidedMsg, JobDetailDto,
-    ManagedProjectView, PollNowMsg, ProjectsChangedMsg, RunDetailDto, StorageSummaryDto,
-    TakeoverConfig, TestGithubPatRequest, TriggerRunRequest, TriggerSource, UpdateGithubPatRequest,
-    UpdateGithubPatResponse, UpsertHostSecretRequest, UpsertProjectRequest,
-    UpsertRuntimeEnvRequest, UpsertRuntimeEnvResponse, WorkflowRunListItemDto, WorkflowRunStatus,
-    component_id, normalize_repo_slug, topic,
+    JobLogTailDto, ManagedProjectView, PollNowMsg, ProjectsChangedMsg, RunDetailDto,
+    StorageSummaryDto, TakeoverConfig, TestGithubPatRequest, TriggerRunRequest, TriggerSource,
+    UpdateGithubPatRequest, UpdateGithubPatResponse, UpsertHostSecretRequest, UpsertProjectRequest,
+    UpsertRuntimeEnvRequest, UpsertRuntimeEnvResponse, UpsertWebhookRequest,
+    WorkflowRunListItemDto, WorkflowRunStatus, component_id, normalize_repo_slug, topic,
+    validate_external_ref, validate_idempotency_key,
 };
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
@@ -46,7 +47,9 @@ use crate::credentials_store;
 use crate::doctor::run_doctor_checks;
 use crate::git::{self, GitPoolService};
 use crate::pat_store;
+use crate::reporter;
 use crate::store::{self, StateStoreService, StoreError};
+use crate::webhook_store;
 
 pub const SERVICE_NAME: &str = "runtime_stub";
 
@@ -2269,10 +2272,16 @@ fn build_ui_router(state: UiAppState) -> Router {
             "/api/v1/readonly/artifacts/{artifact_id}/download",
             get(ui_download_artifact),
         )
+        .route(
+            "/api/v1/readonly/runs/{run_id}/jobs/{job_run_id}/log",
+            get(ui_get_job_log_tail),
+        )
         .route("/runs/{run_id}/jobs/{job_run_id}/events", get(ui_job_sse))
         // Auth session exchange
         .route("/api/v1/auth/login", post(ui_login))
         .route("/api/v1/auth/logout", post(ui_logout))
+        // Unauthenticated minimal liveness/readiness probe
+        .route("/healthz", get(ui_healthz))
         // Health & Admin APIs
         .route("/_health", get(ui_health))
         .route("/api/v1/admin/overview", get(ui_health))
@@ -2332,6 +2341,20 @@ fn build_ui_router(state: UiAppState) -> Router {
                 .delete(ui_delete_github_pat),
         )
         .route("/api/v1/admin/github-pat/test", post(ui_test_github_pat))
+        .route("/api/v1/admin/webhooks", get(ui_list_webhooks))
+        .route(
+            "/api/v1/admin/webhooks/deliveries",
+            get(ui_list_webhook_deliveries),
+        )
+        .route(
+            "/api/v1/admin/webhooks/deliveries/{delivery_id}/replay",
+            post(ui_replay_webhook_delivery),
+        )
+        .route(
+            "/api/v1/admin/webhooks/{id}",
+            put(ui_put_webhook).delete(ui_delete_webhook),
+        )
+        .route("/api/v1/admin/webhooks/{id}/test", post(ui_test_webhook))
         .with_state(state)
 }
 
@@ -2431,20 +2454,23 @@ async fn serve_app_js(State(st): State<UiAppState>) -> Response {
     )
 }
 
-fn is_authenticated_admin(st: &UiAppState, headers: &HeaderMap) -> bool {
-    if let Some(bearer) = headers
+fn is_valid_bearer_admin(st: &UiAppState, headers: &HeaderMap) -> bool {
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
-    {
-        if bearer
-            .as_bytes()
-            .ct_eq(st.host.admin_token.as_bytes())
-            .unwrap_u8()
-            == 1
-        {
-            return true;
-        }
+        .is_some_and(|bearer| {
+            bearer
+                .as_bytes()
+                .ct_eq(st.host.admin_token.as_bytes())
+                .unwrap_u8()
+                == 1
+        })
+}
+
+fn is_authenticated_admin(st: &UiAppState, headers: &HeaderMap) -> bool {
+    if is_valid_bearer_admin(st, headers) {
+        return true;
     }
     if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
         for part in cookie_hdr.split(';').map(str::trim) {
@@ -2471,7 +2497,9 @@ fn check_admin_guard(st: &UiAppState, headers: &HeaderMap, is_write: bool) -> Re
         )
             .into_response());
     }
-    if !is_authenticated_admin(st, headers) {
+    let bearer_ok = is_valid_bearer_admin(st, headers);
+    let cookie_present = headers.get(header::COOKIE).is_some();
+    if !bearer_ok && !is_authenticated_admin(st, headers) {
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(ApiErrorEnvelope::new(
@@ -2483,30 +2511,53 @@ fn check_admin_guard(st: &UiAppState, headers: &HeaderMap, is_write: bool) -> Re
             .into_response());
     }
     if is_write {
-        let has_csrf_hdr = headers
-            .get("x-actflow-admin")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v == "1");
-        if !has_csrf_hdr {
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(ApiErrorEnvelope::new(
-                    "CSRF_REJECTED",
-                    "missing required X-ActFlow-Admin header",
-                    false,
-                )),
-            )
-                .into_response());
+        // Pure Bearer machine-to-machine requests (without Cookie) bypass the browser CSRF header,
+        // while still enforcing origin allow-list checks when Origin / Sec-Fetch-Site is sent.
+        let is_pure_bearer = bearer_ok && !cookie_present;
+        if !is_pure_bearer {
+            let has_csrf_hdr = headers
+                .get("x-actflow-admin")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v == "1");
+            if !has_csrf_hdr {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(ApiErrorEnvelope::new(
+                        "CSRF_REJECTED",
+                        "missing required X-ActFlow-Admin header",
+                        false,
+                    )),
+                )
+                    .into_response());
+            }
         }
-        check_csrf_origin(headers, st.config.global.public_base_url.as_deref())?;
+        check_csrf_origin(
+            headers,
+            st.config.global.public_base_url.as_deref(),
+            &st.config.global.allowed_origins,
+        )?;
     }
     Ok(())
 }
 
 #[allow(clippy::result_large_err)]
-fn check_csrf_origin(headers: &HeaderMap, public_base_url: Option<&str>) -> Result<(), Response> {
+fn check_csrf_origin(
+    headers: &HeaderMap,
+    public_base_url: Option<&str>,
+    allowed_origins: &[String],
+) -> Result<(), Response> {
+    let origin_header = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    let explicit_allowed_origin = origin_header.is_some_and(|origin| {
+        let norm = origin.trim().trim_end_matches('/');
+        !norm.is_empty()
+            && allowed_origins.iter().any(|a| {
+                let target = a.trim().trim_end_matches('/');
+                !target.is_empty() && norm.eq_ignore_ascii_case(target)
+            })
+    });
     if let Some(sec_fetch) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
         && !matches!(sec_fetch, "same-origin" | "none")
+        && !explicit_allowed_origin
     {
         return Err((
             StatusCode::FORBIDDEN,
@@ -2518,8 +2569,8 @@ fn check_csrf_origin(headers: &HeaderMap, public_base_url: Option<&str>) -> Resu
         )
             .into_response());
     }
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
-        && !is_allowed_origin(origin, headers, public_base_url)
+    if let Some(origin) = origin_header
+        && !is_allowed_origin(origin, headers, public_base_url, allowed_origins)
     {
         return Err((
             StatusCode::FORBIDDEN,
@@ -2534,7 +2585,12 @@ fn check_csrf_origin(headers: &HeaderMap, public_base_url: Option<&str>) -> Resu
     Ok(())
 }
 
-fn is_allowed_origin(origin: &str, headers: &HeaderMap, public_base_url: Option<&str>) -> bool {
+fn is_allowed_origin(
+    origin: &str,
+    headers: &HeaderMap,
+    public_base_url: Option<&str>,
+    allowed_origins: &[String],
+) -> bool {
     let norm_origin = origin.trim().trim_end_matches('/');
     if norm_origin.is_empty() {
         return false;
@@ -2549,7 +2605,6 @@ fn is_allowed_origin(origin: &str, headers: &HeaderMap, public_base_url: Option<
     }
     if let Some(pub_url) = public_base_url {
         let trimmed = pub_url.trim().trim_end_matches('/');
-        // Extract scheme://authority prefix of public_base_url
         if let Some(scheme_idx) = trimmed.find("://") {
             let after_scheme = &trimmed[scheme_idx + 3..];
             let authority = after_scheme.split('/').next().unwrap_or("");
@@ -2557,6 +2612,12 @@ fn is_allowed_origin(origin: &str, headers: &HeaderMap, public_base_url: Option<
             if norm_origin.eq_ignore_ascii_case(&pub_origin) {
                 return true;
             }
+        }
+    }
+    for allowed in allowed_origins {
+        let a = allowed.trim().trim_end_matches('/');
+        if !a.is_empty() && norm_origin.eq_ignore_ascii_case(a) {
+            return true;
         }
     }
     false
@@ -2599,7 +2660,11 @@ async fn ui_login(
         )
             .into_response();
     }
-    if let Err(resp) = check_csrf_origin(&headers, st.config.global.public_base_url.as_deref()) {
+    if let Err(resp) = check_csrf_origin(
+        &headers,
+        st.config.global.public_base_url.as_deref(),
+        &st.config.global.allowed_origins,
+    ) {
         return resp;
     }
     let eq = req
@@ -2657,6 +2722,39 @@ async fn ui_logout(State(st): State<UiAppState>, headers: HeaderMap) -> Response
     resp
 }
 
+async fn ui_healthz(State(st): State<UiAppState>) -> Response {
+    let guard = st.host.app_handle_slot.read().unwrap();
+    let (ready, total, ok) = match guard.as_ref() {
+        Some(handle) => {
+            let snap = HealthSnapshotDto::capture(handle, StorageSummaryDto::default());
+            let total = snap.components.len();
+            let ready = snap
+                .components
+                .iter()
+                .filter(|c| c.state == "Ready")
+                .count();
+            (ready, total, total > 0 && ready == total && snap.ready)
+        }
+        None => (0, 0, false),
+    };
+    let code = if ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        code,
+        Json(serde_json::json!({
+            "ok": ok,
+            "version": env!("CARGO_PKG_VERSION"),
+            "ready": ready,
+            "total": total,
+            "draining": false,
+        })),
+    )
+        .into_response()
+}
+
 async fn ui_health(State(st): State<UiAppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = check_admin_guard(&st, &headers, false) {
         return resp;
@@ -2696,11 +2794,17 @@ async fn ui_health(State(st): State<UiAppState>, headers: HeaderMap) -> Response
     Json(snapshot).into_response()
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct RunsQuery {
     repo: Option<String>,
+    head_sha: Option<String>,
     status: Option<String>,
+    external_ref_source: Option<String>,
+    workspace_id: Option<String>,
+    task_id: Option<String>,
     limit: Option<usize>,
+    offset: Option<usize>,
 }
 
 async fn ui_list_runs(
@@ -2715,15 +2819,44 @@ async fn ui_list_runs(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let status = q.status.as_deref().and_then(WorkflowRunStatus::parse_str);
-    match store.list_workflow_runs(q.repo.as_deref(), status, None, q.limit.unwrap_or(50)) {
+    match store.list_workflow_runs_filtered(
+        q.repo.as_deref(),
+        q.head_sha.as_deref(),
+        status,
+        None,
+        q.external_ref_source.as_deref(),
+        q.workspace_id.as_deref(),
+        q.task_id.as_deref(),
+        q.limit.unwrap_or(50).clamp(1, 200),
+        q.offset.unwrap_or(0),
+    ) {
         Ok(runs) => {
             let run_ids: Vec<String> = runs.iter().map(|r| r.run_id.clone()).collect();
             let summaries = store.summarize_jobs_for_runs(&run_ids).unwrap_or_default();
+            let pub_base = st
+                .config
+                .global
+                .public_base_url
+                .as_deref()
+                .map(|b| b.trim_end_matches('/').to_string());
             let items: Vec<WorkflowRunListItemDto> = runs
                 .into_iter()
                 .map(|run| {
                     let job_summary = summaries.get(&run.run_id).cloned().unwrap_or_default();
-                    WorkflowRunListItemDto { run, job_summary }
+                    let share_url = pub_base
+                        .as_ref()
+                        .map(|b| format!("{b}/runs/{}", run.run_id));
+                    let failure_excerpt = if run.status == WorkflowRunStatus::Failed {
+                        job_summary.first_error.clone()
+                    } else {
+                        None
+                    };
+                    WorkflowRunListItemDto {
+                        run,
+                        job_summary,
+                        share_url,
+                        failure_excerpt,
+                    }
                 })
                 .collect();
             Json(items).into_response()
@@ -2734,6 +2867,66 @@ async fn ui_list_runs(
         )
             .into_response(),
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct JobLogQuery {
+    tail: Option<usize>,
+    format: Option<String>,
+}
+
+async fn ui_get_job_log_tail(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath((run_id, job_run_id)): AxumPath<(String, String)>,
+    Query(q): Query<JobLogQuery>,
+) -> Response {
+    if !st.config.global.ui_public_readonly && !is_authenticated_admin(&st, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if run_id.contains("..")
+        || run_id.contains('/')
+        || job_run_id.contains("..")
+        || job_run_id.contains('/')
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let log_path = st
+        .config
+        .resolved_data_dir()
+        .join("logs")
+        .join(&run_id)
+        .join(format!("{job_run_id}.log"));
+    let content = match tokio::fs::read_to_string(&log_path).await {
+        Ok(s) => s,
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let all_lines: Vec<String> = content.lines().map(ToString::to_string).collect();
+    let total_lines = all_lines.len();
+    let tail_n = q.tail.unwrap_or(100).clamp(1, 2000);
+    let start = total_lines.saturating_sub(tail_n);
+    let lines = all_lines[start..].to_vec();
+    let truncated = start > 0;
+    if q.format
+        .as_deref()
+        .is_some_and(|f| f.eq_ignore_ascii_case("text"))
+    {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header("X-Content-Type-Options", "nosniff")
+            .body(Body::from(lines.join("\n")))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    Json(JobLogTailDto {
+        run_id,
+        job_run_id,
+        total_lines,
+        truncated,
+        lines,
+    })
+    .into_response()
 }
 
 async fn ui_get_run_detail(
@@ -2810,14 +3003,27 @@ fn is_job_terminal(
         .is_some_and(|j| j.status.is_terminal())
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SseQuery {
+    last_event_id: Option<usize>,
+}
+
 async fn ui_job_sse(
     State(st): State<UiAppState>,
     headers: HeaderMap,
     AxumPath((run_id, job_run_id)): AxumPath<(String, String)>,
+    Query(q): Query<SseQuery>,
 ) -> Response {
     if !st.config.global.ui_public_readonly && !is_authenticated_admin(&st, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let resume_after = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .or(q.last_event_id)
+        .unwrap_or(0);
     // Subscribe before inspecting history & terminal status to avoid missing trailing lines.
     let rx = st.stub_svc.subscribe_log_stream();
     let log_path = st
@@ -2829,38 +3035,50 @@ async fn ui_job_sse(
     let history: Vec<String> = std::fs::read_to_string(&log_path)
         .map(|s| s.lines().map(ToString::to_string).collect())
         .unwrap_or_default();
+    let hist_len = history.len();
     let already_done = is_job_terminal(&st.store, &run_id, &job_run_id);
 
-    let hist_stream = stream::iter(
-        history
-            .into_iter()
-            .map(|line| Ok::<SseEvent, Infallible>(SseEvent::default().data(line))),
-    );
+    let hist_stream = stream::iter(history.into_iter().enumerate().filter_map(
+        move |(idx, line)| {
+            let seq = idx + 1;
+            if seq <= resume_after {
+                None
+            } else {
+                Some(Ok::<SseEvent, Infallible>(
+                    SseEvent::default().id(seq.to_string()).data(line),
+                ))
+            }
+        },
+    ));
     let live_stream = stream::unfold(
         (
             rx,
             st.store.clone(),
             run_id,
             job_run_id,
+            hist_len,
             already_done,
             false,
         ),
-        |(mut rx, store, rid, jid, emit_done_only, done_sent)| async move {
+        |(mut rx, store, rid, jid, mut seq, emit_done_only, done_sent)| async move {
             if done_sent {
                 return None;
             }
             if emit_done_only {
                 return Some((
                     Ok::<SseEvent, Infallible>(SseEvent::default().event("done").data("eof")),
-                    (rx, store, rid, jid, true, true),
+                    (rx, store, rid, jid, seq, true, true),
                 ));
             }
             loop {
                 match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
                     Ok(Ok(ev)) if ev.run_id == rid && ev.job_run_id == jid => {
+                        seq += 1;
                         return Some((
-                            Ok::<SseEvent, Infallible>(SseEvent::default().data(ev.line)),
-                            (rx, store, rid, jid, false, false),
+                            Ok::<SseEvent, Infallible>(
+                                SseEvent::default().id(seq.to_string()).data(ev.line),
+                            ),
+                            (rx, store, rid, jid, seq, false, false),
                         ));
                     }
                     Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
@@ -2869,7 +3087,7 @@ async fn ui_job_sse(
                             Ok::<SseEvent, Infallible>(
                                 SseEvent::default().event("done").data("eof"),
                             ),
-                            (rx, store, rid, jid, true, true),
+                            (rx, store, rid, jid, seq, true, true),
                         ));
                     }
                     Err(_) => {
@@ -2878,7 +3096,7 @@ async fn ui_job_sse(
                                 Ok::<SseEvent, Infallible>(
                                     SseEvent::default().event("done").data("eof"),
                                 ),
-                                (rx, store, rid, jid, true, true),
+                                (rx, store, rid, jid, seq, true, true),
                             ));
                         }
                     }
@@ -3118,6 +3336,47 @@ async fn ui_trigger_run(
                 .into_response();
         }
     };
+    let idempotency_key = match req
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match validate_idempotency_key(raw) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ApiErrorEnvelope::new("INVALID_IDEMPOTENCY_KEY", e, false)),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
+    if let Some(ext) = &req.external_ref
+        && let Err(e) = validate_external_ref(ext)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorEnvelope::new("INVALID_EXTERNAL_REF", e, false)),
+        )
+            .into_response();
+    }
+    if let Some(key) = idempotency_key.as_deref()
+        && let Ok(store) = st.store.acquire()
+        && let Ok(Some(existing)) = store.find_workflow_run_by_idempotency_key(&repo, key)
+    {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "run_id": existing.run_id,
+                "run_attempt": existing.run_attempt,
+                "deduplicated": true,
+            })),
+        )
+            .into_response();
+    }
     let git_handle = st.git.clone();
     let repo_for_git = repo.clone();
     let target_kind = req.target_kind.clone();
@@ -3174,6 +3433,8 @@ async fn ui_trigger_run(
         local_repo_dir: None,
         event_payload_json: event_payload.to_string(),
         default_branch: resolved.default_branch,
+        idempotency_key,
+        external_ref: req.external_ref,
     };
     let opts = MessageOptions {
         lane_key: Some(format!("manual:{repo}:web")),
@@ -3901,6 +4162,197 @@ async fn ui_test_github_pat(
     }
 }
 
+// ---- Outbound Webhook & Outbox Management APIs ----
+
+async fn ui_list_webhooks(State(st): State<UiAppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, false) {
+        return resp;
+    }
+    let data_dir = st.config.resolved_data_dir();
+    match webhook_store::list_webhook_summaries(&data_dir, &st.config.webhooks) {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("WEBHOOK_STORE_ERROR", e, false)),
+        )
+            .into_response(),
+    }
+}
+
+async fn ui_put_webhook(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let req: UpsertWebhookRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorEnvelope::new(
+                    "INVALID_JSON",
+                    format!("invalid webhook payload: {e}"),
+                    false,
+                )),
+            )
+                .into_response();
+        }
+    };
+    let data_dir = st.config.resolved_data_dir();
+    match webhook_store::upsert_webhook(&data_dir, &id, &req) {
+        Ok(summary) => Json(summary).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorEnvelope::new("INVALID_WEBHOOK", e, false)),
+        )
+            .into_response(),
+    }
+}
+
+async fn ui_delete_webhook(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let data_dir = st.config.resolved_data_dir();
+    match webhook_store::delete_webhook_override(&data_dir, &id) {
+        Ok(true) => Json(serde_json::json!({ "ok": true, "id": id })).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorEnvelope::new(
+                "NOT_FOUND",
+                format!("webhook override '{id}' not found"),
+                false,
+            )),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("WEBHOOK_STORE_ERROR", e, false)),
+        )
+            .into_response(),
+    }
+}
+
+async fn ui_test_webhook(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let data_dir = st.config.resolved_data_dir();
+    let hooks = match webhook_store::resolve_effective_webhooks(&data_dir, &st.config.webhooks) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiErrorEnvelope::new("WEBHOOK_STORE_ERROR", e, false)),
+            )
+                .into_response();
+        }
+    };
+    let Some(wh) = hooks.into_iter().find(|w| w.id == id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorEnvelope::new(
+                "NOT_FOUND",
+                format!("webhook '{id}' not found"),
+                false,
+            )),
+        )
+            .into_response();
+    };
+    let pub_base = st.config.global.public_base_url.clone();
+    match tokio::task::spawn_blocking(move || reporter::send_test_webhook(&wh, pub_base.as_deref()))
+        .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new(
+                "WEBHOOK_TEST_ERROR",
+                format!("test task failed: {e}"),
+                true,
+            )),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct DeliveriesQuery {
+    webhook_id: Option<String>,
+    status: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn ui_list_webhook_deliveries(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    Query(q): Query<DeliveriesQuery>,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, false) {
+        return resp;
+    }
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match store.list_webhook_deliveries(
+        q.webhook_id.as_deref(),
+        q.status.as_deref(),
+        q.limit.unwrap_or(50),
+    ) {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("STORE_ERROR", e.to_string(), false)),
+        )
+            .into_response(),
+    }
+}
+
+async fn ui_replay_webhook_delivery(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    AxumPath(delivery_id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let Ok(store) = st.store.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match store.replay_webhook_delivery(&delivery_id) {
+        Ok(true) => {
+            Json(serde_json::json!({ "ok": true, "delivery_id": delivery_id })).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorEnvelope::new(
+                "NOT_FOUND",
+                format!("delivery '{delivery_id}' not found or not replayable"),
+                false,
+            )),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("STORE_ERROR", e.to_string(), false)),
+        )
+            .into_response(),
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct ApprovalsQuery {
@@ -4114,13 +4566,39 @@ mod tests {
     fn origin_csrf_check_enforces_same_origin() {
         let mut headers = HeaderMap::new();
         headers.insert(header::HOST, "127.0.0.1:9420".parse().unwrap());
-        assert!(is_allowed_origin("http://127.0.0.1:9420", &headers, None));
-        assert!(!is_allowed_origin("https://evil.example", &headers, None));
+        assert!(is_allowed_origin(
+            "http://127.0.0.1:9420",
+            &headers,
+            None,
+            &[]
+        ));
+        assert!(!is_allowed_origin(
+            "https://evil.example",
+            &headers,
+            None,
+            &[]
+        ));
         assert!(is_allowed_origin(
             "https://ci.internal.local",
             &headers,
-            Some("https://ci.internal.local/prefix")
+            Some("https://ci.internal.local/prefix"),
+            &[],
         ));
+        assert!(is_allowed_origin(
+            "https://tunnel.corp.local",
+            &headers,
+            None,
+            &["https://tunnel.corp.local/".to_string()],
+        ));
+
+        let mut xsite = HeaderMap::new();
+        xsite.insert(header::HOST, "127.0.0.1:9420".parse().unwrap());
+        xsite.insert(header::ORIGIN, "https://tunnel.corp.local".parse().unwrap());
+        xsite.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        assert!(
+            check_csrf_origin(&xsite, None, &["https://tunnel.corp.local/".to_string()]).is_ok()
+        );
+        assert!(check_csrf_origin(&xsite, None, &[]).is_err());
     }
 
     #[test]
@@ -4169,6 +4647,8 @@ mod tests {
                 event_payload_json: "{}".to_string(),
                 status: WorkflowRunStatus::Running,
                 report_status: false,
+                idempotency_key: None,
+                external_ref: None,
                 created_at_ms: 1,
                 started_at_ms: Some(1),
                 finished_at_ms: None,
@@ -4637,6 +5117,7 @@ jobs:
             local_repo_dir: Some(repo_dir),
             event_payload_json: "{}".to_string(),
             default_branch: "refs/heads/main".to_string(),
+            ..Default::default()
         };
         let ack = handle
             .event_hub()

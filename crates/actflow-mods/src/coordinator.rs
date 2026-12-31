@@ -7,8 +7,9 @@ use actflow_proto::{
     ApprovalStatus, BackendKind, CancelRunMsg, EnvironmentApprovalRecord, EventName,
     ExecuteOnceAck, ExecuteOnceRequest, JobApprovalDecidedMsg, JobCompletedMsg, JobDispatchMsg,
     JobRunRecord, JobRunStatus, LabelRoute, ManagedProjectRecord, RecoveryPolicy, RunOutcome,
-    StatusReportMsg, TakeoverConfig, TriggerDetectedMsg, TriggerSource, WorkflowEnqueueMsg,
-    WorkflowRunRecord, WorkflowRunStatus, component_id, topic,
+    StatusReportMsg, TakeoverConfig, TriggerDetectedMsg, TriggerSource, WebhookEvent,
+    WebhookNotifyMsg, WorkflowEnqueueMsg, WorkflowRunRecord, WorkflowRunStatus, component_id,
+    topic,
 };
 use actflow_workflow::{
     CallSecretsPolicy, ExprContext, WorkflowIr, eval_if_condition, expand_matrix,
@@ -406,6 +407,8 @@ impl CoordinatorLaneHandler {
                 workflow_yaml: yaml,
                 default_branch: msg.default_branch.clone(),
                 is_fork_pr: msg.is_fork_pr,
+                idempotency_key: None,
+                external_ref: None,
             };
             let opts = MessageOptions {
                 lane_key: Some(format!("{}:{group}", msg.repo)),
@@ -496,6 +499,8 @@ impl CoordinatorLaneHandler {
                 req.default_branch.clone()
             },
             is_fork_pr: false,
+            idempotency_key: req.idempotency_key.clone(),
+            external_ref: req.external_ref.clone(),
         };
 
         let opts = MessageOptions {
@@ -596,6 +601,23 @@ impl CoordinatorLaneHandler {
                 self.shared.cancel_run(&old_id);
                 let _ = store.cancel_pending_approvals_for_run(&old_id, "Preempted by newer run");
                 let _ = store.update_workflow_run_status(&old_id, WorkflowRunStatus::Cancelled);
+                if let Some(old_run) = store.get_workflow_run(&old_id).ok().flatten() {
+                    publish_webhook_best_effort(
+                        ctx,
+                        WebhookNotifyMsg {
+                            event: WebhookEvent::RunCancelled,
+                            repo: old_run.repo,
+                            run_id: old_run.run_id,
+                            workflow_name: old_run.workflow_name,
+                            workflow_path: old_run.workflow_path,
+                            ref_name: old_run.ref_name,
+                            head_sha: old_run.head_sha,
+                            failure_excerpt: Some("Preempted by newer run".to_string()),
+                            external_ref: old_run.external_ref,
+                            ..Default::default()
+                        },
+                    );
+                }
             }
         }
 
@@ -619,6 +641,8 @@ impl CoordinatorLaneHandler {
             event_payload_json: msg.event_payload_json.clone(),
             status: WorkflowRunStatus::Queued,
             report_status: msg.report_status,
+            idempotency_key: msg.idempotency_key.clone(),
+            external_ref: msg.external_ref.clone(),
             created_at_ms: now_ms(),
             started_at_ms: None,
             finished_at_ms: None,
@@ -802,34 +826,49 @@ impl CoordinatorLaneHandler {
         self.shared.cancel_run(&msg.run_id);
         let _ = store.cancel_pending_approvals_for_run(&msg.run_id, &msg.reason);
         let _ = store.update_workflow_run_status(&msg.run_id, WorkflowRunStatus::Cancelled);
-        if let Some(run) = store.get_workflow_run(&msg.run_id).ok().flatten()
-            && let Ok(jobs) = store.list_job_runs_for_run(&msg.run_id)
-        {
-            for j in jobs {
-                if !j.status.is_terminal() {
-                    let _ = store.update_job_run_status(
-                        &j.job_run_id,
-                        JobRunStatus::Cancelled,
-                        None,
-                        Some(&msg.reason),
-                    );
-                    if run.report_status {
-                        publish_status_best_effort(
-                            ctx,
-                            StatusReportMsg {
-                                repo: run.repo.clone(),
-                                run_id: run.run_id.clone(),
-                                job_run_id: j.job_run_id.clone(),
-                                status_target_sha: run.head_sha.clone(),
-                                workflow_name: run.workflow_name.clone(),
-                                job_display_name: j.display_name.clone(),
-                                state: JobRunStatus::Cancelled,
-                                description: format!("Cancelled: {}", msg.reason),
-                            },
+        if let Some(run) = store.get_workflow_run(&msg.run_id).ok().flatten() {
+            if let Ok(jobs) = store.list_job_runs_for_run(&msg.run_id) {
+                for j in jobs {
+                    if !j.status.is_terminal() {
+                        let _ = store.update_job_run_status(
+                            &j.job_run_id,
+                            JobRunStatus::Cancelled,
+                            None,
+                            Some(&msg.reason),
                         );
+                        if run.report_status {
+                            publish_status_best_effort(
+                                ctx,
+                                StatusReportMsg {
+                                    repo: run.repo.clone(),
+                                    run_id: run.run_id.clone(),
+                                    job_run_id: j.job_run_id.clone(),
+                                    status_target_sha: run.head_sha.clone(),
+                                    workflow_name: run.workflow_name.clone(),
+                                    job_display_name: j.display_name.clone(),
+                                    state: JobRunStatus::Cancelled,
+                                    description: format!("Cancelled: {}", msg.reason),
+                                },
+                            );
+                        }
                     }
                 }
             }
+            publish_webhook_best_effort(
+                ctx,
+                WebhookNotifyMsg {
+                    event: WebhookEvent::RunCancelled,
+                    repo: run.repo,
+                    run_id: run.run_id,
+                    workflow_name: run.workflow_name,
+                    workflow_path: run.workflow_path,
+                    ref_name: run.ref_name,
+                    head_sha: run.head_sha,
+                    failure_excerpt: Some(msg.reason.clone()),
+                    external_ref: run.external_ref,
+                    ..Default::default()
+                },
+            );
         }
         self.notify_outcome(
             &msg.run_id,
@@ -897,7 +936,7 @@ impl CoordinatorLaneHandler {
         {
             self.schedule_ready_jobs(ctx, &store, &run, &ir, "refs/heads/main", false)?;
         } else {
-            self.finalize_if_all_terminal(&store, &run);
+            self.finalize_if_all_terminal(ctx, &store, &run);
         }
         Ok(())
     }
@@ -945,6 +984,32 @@ impl CoordinatorLaneHandler {
             }
         }
 
+        let jobs_for_ev = store.list_job_runs_for_run(&msg.run_id).unwrap_or_default();
+        let target_job_ev = jobs_for_ev.iter().find(|j| j.job_run_id == msg.job_run_id);
+        publish_webhook_best_effort(
+            ctx,
+            WebhookNotifyMsg {
+                event: WebhookEvent::JobApprovalDecided,
+                repo: run.repo.clone(),
+                run_id: run.run_id.clone(),
+                job_run_id: Some(msg.job_run_id.clone()),
+                job_display_name: target_job_ev.map(|j| j.display_name.clone()),
+                workflow_name: run.workflow_name.clone(),
+                workflow_path: run.workflow_path.clone(),
+                ref_name: run.ref_name.clone(),
+                head_sha: run.head_sha.clone(),
+                environment_name: target_job_ev.and_then(|j| j.environment_name.clone()),
+                approval_approved: Some(msg.approved),
+                approval_note: if msg.note.trim().is_empty() {
+                    None
+                } else {
+                    Some(msg.note.trim().to_string())
+                },
+                external_ref: run.external_ref.clone(),
+                ..Default::default()
+            },
+        );
+
         let cached_yaml = self
             .shared
             .workflow_yaml_cache
@@ -955,7 +1020,7 @@ impl CoordinatorLaneHandler {
         {
             self.schedule_ready_jobs(ctx, &store, &run, &ir, "refs/heads/main", false)?;
         } else {
-            self.finalize_if_all_terminal(&store, &run);
+            self.finalize_if_all_terminal(ctx, &store, &run);
         }
         Ok(())
     }
@@ -1201,6 +1266,23 @@ impl CoordinatorLaneHandler {
                                     },
                                 );
                             }
+                            publish_webhook_best_effort(
+                                ctx,
+                                WebhookNotifyMsg {
+                                    event: WebhookEvent::JobWaitingApproval,
+                                    repo: run.repo.clone(),
+                                    run_id: run.run_id.clone(),
+                                    job_run_id: Some(j.job_run_id.clone()),
+                                    job_display_name: Some(j.display_name.clone()),
+                                    workflow_name: run.workflow_name.clone(),
+                                    workflow_path: run.workflow_path.clone(),
+                                    ref_name: run.ref_name.clone(),
+                                    head_sha: run.head_sha.clone(),
+                                    environment_name: Some(env_name.to_string()),
+                                    external_ref: run.external_ref.clone(),
+                                    ..Default::default()
+                                },
+                            );
                             continue;
                         }
                     }
@@ -1336,12 +1418,17 @@ impl CoordinatorLaneHandler {
         if any_dispatched && run.status == WorkflowRunStatus::Queued {
             let _ = store.update_workflow_run_status(&run.run_id, WorkflowRunStatus::Running);
         } else {
-            self.finalize_if_all_terminal(store, run);
+            self.finalize_if_all_terminal(ctx, store, run);
         }
         Ok(())
     }
 
-    fn finalize_if_all_terminal(&self, store: &StateStoreService, run: &WorkflowRunRecord) {
+    fn finalize_if_all_terminal(
+        &self,
+        ctx: &HandlerContext,
+        store: &StateStoreService,
+        run: &WorkflowRunRecord,
+    ) {
         let jobs = store.list_job_runs_for_run(&run.run_id).unwrap_or_default();
         if jobs.is_empty() || jobs.iter().any(|j| !j.status.is_terminal()) {
             return;
@@ -1361,6 +1448,41 @@ impl CoordinatorLaneHandler {
             WorkflowRunStatus::Cancelled => 130,
             _ => 1,
         };
+        let duration_ms = run.started_at_ms.map(|s| (now_ms() - s).max(0));
+        let wh_event = match final_status {
+            WorkflowRunStatus::Succeeded => Some(WebhookEvent::RunSucceeded),
+            WorkflowRunStatus::Failed => Some(WebhookEvent::RunFailed),
+            WorkflowRunStatus::Cancelled => Some(WebhookEvent::RunCancelled),
+            _ => None,
+        };
+        if let Some(event) = wh_event {
+            let data_dir = self.config.resolved_data_dir();
+            let (failed_job_id, failed_job_name, excerpt, tail_log) =
+                if final_status == WorkflowRunStatus::Failed {
+                    extract_failed_job_summary(&data_dir, &jobs)
+                } else {
+                    (None, None, None, None)
+                };
+            publish_webhook_best_effort(
+                ctx,
+                WebhookNotifyMsg {
+                    event,
+                    repo: run.repo.clone(),
+                    run_id: run.run_id.clone(),
+                    job_run_id: failed_job_id,
+                    job_display_name: failed_job_name,
+                    workflow_name: run.workflow_name.clone(),
+                    workflow_path: run.workflow_path.clone(),
+                    ref_name: run.ref_name.clone(),
+                    head_sha: run.head_sha.clone(),
+                    duration_ms,
+                    failure_excerpt: excerpt,
+                    tail_log,
+                    external_ref: run.external_ref.clone(),
+                    ..Default::default()
+                },
+            );
+        }
         self.shared.run_cancels.remove(&run.run_id);
         self.shared.workflow_yaml_cache.remove(&run.run_id);
         self.shared.local_source_cache.remove(&run.run_id);
@@ -1554,6 +1676,70 @@ pub fn publish_status_best_effort(ctx: &HandlerContext, msg: StatusReportMsg) {
     {
         tracing::warn!(error = %err, "failed to enqueue status report event");
     }
+}
+
+/// Publish an outbound webhook notification only when `ci.reporter` is active.
+pub fn publish_webhook_best_effort(ctx: &HandlerContext, msg: WebhookNotifyMsg) {
+    let opts = MessageOptions {
+        lane_key: Some(format!("webhook:{}", msg.repo)),
+        ..Default::default()
+    };
+    let res = ctx.event_hub.publish(
+        topic::WEBHOOK_NOTIFY,
+        Destination::Component(ComponentRef::module(component_id::REPORTER)),
+        msg,
+        opts,
+        PublishPolicy::Reject,
+    );
+    if let Err(err) = res
+        && !matches!(err, FrameworkError::Unroutable(_))
+    {
+        tracing::warn!(error = %err, "failed to enqueue webhook notify event");
+    }
+}
+
+pub(crate) fn extract_failed_job_summary(
+    data_dir: &std::path::Path,
+    jobs: &[JobRunRecord],
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let Some(failed) = jobs.iter().find(|j| j.status == JobRunStatus::Failed) else {
+        return (None, None, None, None);
+    };
+    let excerpt_raw = failed
+        .error_message
+        .clone()
+        .unwrap_or_else(|| format!("Job '{}' failed", failed.display_name));
+    let mut end = excerpt_raw.len().min(512);
+    while end > 0 && !excerpt_raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let excerpt = Some(excerpt_raw[..end].to_string());
+    let tail_log = failed.log_rel_path.as_deref().and_then(|rel| {
+        let content = std::fs::read_to_string(data_dir.join(rel)).ok()?;
+        let lines: Vec<&str> = content.lines().collect();
+        let start = lines.len().saturating_sub(40);
+        let joined = lines[start..].join("\n");
+        let mut cap = joined.len().min(4096);
+        while cap > 0 && !joined.is_char_boundary(cap) {
+            cap -= 1;
+        }
+        if cap == 0 {
+            None
+        } else {
+            Some(joined[..cap].to_string())
+        }
+    });
+    (
+        Some(failed.job_run_id.clone()),
+        Some(failed.display_name.clone()),
+        excerpt,
+        tail_log,
+    )
 }
 
 #[allow(dead_code)]

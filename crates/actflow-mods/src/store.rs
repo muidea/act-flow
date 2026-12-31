@@ -172,6 +172,38 @@ CREATE TABLE IF NOT EXISTS environment_approvals (
     decided_at_ms       INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON environment_approvals(status, created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    delivery_id      TEXT PRIMARY KEY,
+    webhook_id       TEXT NOT NULL,
+    adapter          TEXT NOT NULL,
+    event_type       TEXT NOT NULL,
+    repo             TEXT NOT NULL,
+    run_id           TEXT NOT NULL,
+    job_run_id       TEXT,
+    idempotency_key  TEXT NOT NULL,
+    target_url       TEXT NOT NULL,
+    payload_json     TEXT NOT NULL,
+    status           TEXT NOT NULL,
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    max_attempts     INTEGER NOT NULL DEFAULT 5,
+    next_retry_at_ms INTEGER NOT NULL,
+    last_http_status INTEGER,
+    last_error       TEXT,
+    created_at_ms    INTEGER NOT NULL,
+    updated_at_ms    INTEGER NOT NULL,
+    UNIQUE (webhook_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due
+    ON webhook_deliveries(status, next_retry_at_ms);
+
+CREATE TABLE IF NOT EXISTS approval_todo_links (
+    job_run_id      TEXT PRIMARY KEY,
+    webhook_id      TEXT NOT NULL,
+    workspace_id    TEXT NOT NULL,
+    todo_id         TEXT NOT NULL,
+    created_at_ms   INTEGER NOT NULL
+);
 "#;
 
 /// Cursor snapshot `(etag, last_seen_sha, updated_at_ms)`.
@@ -637,13 +669,18 @@ impl StateStoreService {
 
     pub fn insert_workflow_run(&self, run: &WorkflowRunRecord) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap();
+        let ext_json = run
+            .external_ref
+            .as_ref()
+            .and_then(|e| serde_json::to_string(e).ok());
         conn.execute(
             "INSERT INTO workflow_runs (
                 run_id, repo, workflow_path, workflow_name, trigger_source, event_name,
                 ref_name, head_sha, checkout_sha, run_attempt, concurrency_group,
                 cancel_in_progress, event_payload_json, status, report_status,
-                created_at_ms, started_at_ms, finished_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                created_at_ms, started_at_ms, finished_at_ms,
+                idempotency_key, external_ref_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 run.run_id,
                 run.repo,
@@ -663,6 +700,8 @@ impl StateStoreService {
                 run.created_at_ms,
                 run.started_at_ms,
                 run.finished_at_ms,
+                run.idempotency_key,
+                ext_json,
             ],
         )?;
         Ok(())
@@ -702,9 +741,32 @@ impl StateStoreService {
             "SELECT run_id, repo, workflow_path, workflow_name, trigger_source, event_name,
                     ref_name, head_sha, checkout_sha, run_attempt, concurrency_group,
                     cancel_in_progress, event_payload_json, status, report_status,
-                    created_at_ms, started_at_ms, finished_at_ms
+                    created_at_ms, started_at_ms, finished_at_ms,
+                    idempotency_key, external_ref_json
              FROM workflow_runs WHERE run_id = ?1",
             params![run_id],
+            map_run_row,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn find_workflow_run_by_idempotency_key(
+        &self,
+        repo: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<WorkflowRunRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT run_id, repo, workflow_path, workflow_name, trigger_source, event_name,
+                    ref_name, head_sha, checkout_sha, run_attempt, concurrency_group,
+                    cancel_in_progress, event_payload_json, status, report_status,
+                    created_at_ms, started_at_ms, finished_at_ms,
+                    idempotency_key, external_ref_json
+             FROM workflow_runs
+             WHERE repo = ?1 AND idempotency_key = ?2
+             LIMIT 1",
+            params![repo, idempotency_key],
             map_run_row,
         )
         .optional()
@@ -718,18 +780,49 @@ impl StateStoreService {
         trigger_source: Option<TriggerSource>,
         limit: usize,
     ) -> Result<Vec<WorkflowRunRecord>, StoreError> {
+        self.list_workflow_runs_filtered(
+            repo,
+            None,
+            status,
+            trigger_source,
+            None,
+            None,
+            None,
+            limit,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_workflow_runs_filtered(
+        &self,
+        repo: Option<&str>,
+        head_sha_prefix: Option<&str>,
+        status: Option<WorkflowRunStatus>,
+        trigger_source: Option<TriggerSource>,
+        external_ref_source: Option<&str>,
+        workspace_id: Option<&str>,
+        task_id: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<WorkflowRunRecord>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut sql = String::from(
             "SELECT run_id, repo, workflow_path, workflow_name, trigger_source, event_name,
                     ref_name, head_sha, checkout_sha, run_attempt, concurrency_group,
                     cancel_in_progress, event_payload_json, status, report_status,
-                    created_at_ms, started_at_ms, finished_at_ms
+                    created_at_ms, started_at_ms, finished_at_ms,
+                    idempotency_key, external_ref_json
              FROM workflow_runs WHERE 1=1",
         );
         let mut bound: Vec<String> = Vec::new();
-        if let Some(r) = repo {
+        if let Some(r) = repo.filter(|s| !s.is_empty()) {
             sql.push_str(&format!(" AND repo = ?{}", bound.len() + 1));
             bound.push(r.to_string());
+        }
+        if let Some(sha) = head_sha_prefix.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND head_sha LIKE ?{}", bound.len() + 1));
+            bound.push(format!("{sha}%"));
         }
         if let Some(s) = status {
             sql.push_str(&format!(" AND status = ?{}", bound.len() + 1));
@@ -739,9 +832,31 @@ impl StateStoreService {
             sql.push_str(&format!(" AND trigger_source = ?{}", bound.len() + 1));
             bound.push(t.as_str().to_string());
         }
+        if let Some(src) = external_ref_source.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(
+                " AND json_extract(external_ref_json, '$.source') = ?{}",
+                bound.len() + 1
+            ));
+            bound.push(src.to_string());
+        }
+        if let Some(ws) = workspace_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(
+                " AND json_extract(external_ref_json, '$.workspace_id') = ?{}",
+                bound.len() + 1
+            ));
+            bound.push(ws.to_string());
+        }
+        if let Some(tid) = task_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(
+                " AND json_extract(external_ref_json, '$.task_id') = ?{}",
+                bound.len() + 1
+            ));
+            bound.push(tid.to_string());
+        }
         sql.push_str(&format!(
-            " ORDER BY created_at_ms DESC LIMIT {}",
-            limit.max(1)
+            " ORDER BY created_at_ms DESC LIMIT {} OFFSET {}",
+            limit.clamp(1, 200),
+            offset
         ));
 
         let mut stmt = conn.prepare(&sql)?;
@@ -799,7 +914,8 @@ impl StateStoreService {
             "SELECT run_id, repo, workflow_path, workflow_name, trigger_source, event_name,
                     ref_name, head_sha, checkout_sha, run_attempt, concurrency_group,
                     cancel_in_progress, event_payload_json, status, report_status,
-                    created_at_ms, started_at_ms, finished_at_ms
+                    created_at_ms, started_at_ms, finished_at_ms,
+                    idempotency_key, external_ref_json
              FROM workflow_runs WHERE status IN ('Queued', 'Running')",
         )?;
         let rows = stmt.query_map([], map_run_row)?;
@@ -1590,6 +1706,235 @@ impl StateStoreService {
         )?;
         Ok((cache_bytes.max(0) as u64, artifact_bytes.max(0) as u64))
     }
+
+    // -----------------------------------------------------------------
+    // Outbound Webhook Delivery Outbox & Approval Todo Links
+    // -----------------------------------------------------------------
+
+    pub fn enqueue_webhook_delivery(
+        &self,
+        rec: &actflow_proto::WebhookDeliveryRecord,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO webhook_deliveries (
+                delivery_id, webhook_id, adapter, event_type, repo, run_id, job_run_id,
+                idempotency_key, target_url, payload_json, status, attempts, max_attempts,
+                next_retry_at_ms, last_http_status, last_error, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            params![
+                rec.delivery_id,
+                rec.webhook_id,
+                rec.adapter,
+                rec.event_type,
+                rec.repo,
+                rec.run_id,
+                rec.job_run_id,
+                rec.idempotency_key,
+                rec.target_url,
+                rec.payload_json,
+                rec.status,
+                rec.attempts as i64,
+                rec.max_attempts as i64,
+                rec.next_retry_at_ms,
+                rec.last_http_status.map(i64::from),
+                rec.last_error,
+                rec.created_at_ms,
+                rec.updated_at_ms,
+            ],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    /// Reset any rows left in `Delivering` after an unclean shutdown back to `RetryWait`.
+    pub fn recover_inflight_webhook_deliveries(&self) -> Result<usize, StoreError> {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE webhook_deliveries
+             SET status = 'RetryWait', next_retry_at_ms = ?1, updated_at_ms = ?1,
+                 last_error = COALESCE(last_error, 'interrupted by daemon restart')
+             WHERE status = 'Delivering'",
+            params![now],
+        )?;
+        Ok(n)
+    }
+
+    /// Atomically claim up to `limit` due webhook deliveries by moving them to `Delivering`.
+    pub fn claim_due_webhook_deliveries(
+        &self,
+        now_ms_val: i64,
+        limit: usize,
+    ) -> Result<Vec<actflow_proto::WebhookDeliveryRecord>, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT delivery_id FROM webhook_deliveries
+                 WHERE status IN ('Pending', 'RetryWait') AND next_retry_at_ms <= ?1
+                 ORDER BY next_retry_at_ms ASC, created_at_ms ASC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![now_ms_val, limit.max(1) as i64], |r| r.get(0))?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        };
+        let mut claimed = Vec::with_capacity(ids.len());
+        for id in ids {
+            tx.execute(
+                "UPDATE webhook_deliveries
+                 SET status = 'Delivering', attempts = attempts + 1, updated_at_ms = ?2
+                 WHERE delivery_id = ?1",
+                params![id, now_ms_val],
+            )?;
+            let rec = tx.query_row(
+                "SELECT delivery_id, webhook_id, adapter, event_type, repo, run_id, job_run_id,
+                        idempotency_key, target_url, payload_json, status, attempts, max_attempts,
+                        next_retry_at_ms, last_http_status, last_error, created_at_ms, updated_at_ms
+                 FROM webhook_deliveries WHERE delivery_id = ?1",
+                params![id],
+                map_webhook_delivery_row,
+            )?;
+            claimed.push(rec);
+        }
+        tx.commit()?;
+        Ok(claimed)
+    }
+
+    pub fn mark_webhook_delivery_succeeded(
+        &self,
+        delivery_id: &str,
+        http_status: u16,
+    ) -> Result<(), StoreError> {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE webhook_deliveries
+             SET status = 'Succeeded', last_http_status = ?2, last_error = NULL, updated_at_ms = ?3
+             WHERE delivery_id = ?1",
+            params![delivery_id, i64::from(http_status), now],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_webhook_delivery_retry_or_dead(
+        &self,
+        delivery_id: &str,
+        dead_letter: bool,
+        http_status: Option<u16>,
+        error_msg: &str,
+        next_retry_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let now = now_ms();
+        let next_status = if dead_letter {
+            "DeadLetter"
+        } else {
+            "RetryWait"
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE webhook_deliveries
+             SET status = ?2, last_http_status = ?3, last_error = ?4,
+                 next_retry_at_ms = ?5, updated_at_ms = ?6
+             WHERE delivery_id = ?1",
+            params![
+                delivery_id,
+                next_status,
+                http_status.map(i64::from),
+                error_msg,
+                next_retry_at_ms,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_webhook_deliveries(
+        &self,
+        webhook_id: Option<&str>,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<actflow_proto::WebhookDeliveryRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut sql = String::from(
+            "SELECT delivery_id, webhook_id, adapter, event_type, repo, run_id, job_run_id,
+                    idempotency_key, target_url, payload_json, status, attempts, max_attempts,
+                    next_retry_at_ms, last_http_status, last_error, created_at_ms, updated_at_ms
+             FROM webhook_deliveries WHERE 1=1",
+        );
+        let mut bound: Vec<String> = Vec::new();
+        if let Some(wid) = webhook_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND webhook_id = ?{}", bound.len() + 1));
+            bound.push(wid.to_string());
+        }
+        if let Some(st) = status.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND status = ?{}", bound.len() + 1));
+            bound.push(st.to_string());
+        }
+        sql.push_str(&format!(
+            " ORDER BY created_at_ms DESC LIMIT {}",
+            limit.clamp(1, 200)
+        ));
+        let mut stmt = conn.prepare(&sql)?;
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            bound.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let rows = stmt.query_map(refs.as_slice(), map_webhook_delivery_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn replay_webhook_delivery(&self, delivery_id: &str) -> Result<bool, StoreError> {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE webhook_deliveries
+             SET status = 'Pending', attempts = 0, next_retry_at_ms = ?2,
+                 last_error = NULL, updated_at_ms = ?2
+             WHERE delivery_id = ?1 AND status IN ('DeadLetter', 'RetryWait', 'Succeeded')",
+            params![delivery_id, now],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn upsert_approval_todo_link(
+        &self,
+        job_run_id: &str,
+        webhook_id: &str,
+        workspace_id: &str,
+        todo_id: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO approval_todo_links (job_run_id, webhook_id, workspace_id, todo_id, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(job_run_id) DO UPDATE SET
+               webhook_id = excluded.webhook_id,
+               workspace_id = excluded.workspace_id,
+               todo_id = excluded.todo_id",
+            params![job_run_id, webhook_id, workspace_id, todo_id, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_approval_todo_link(
+        &self,
+        job_run_id: &str,
+    ) -> Result<Option<(String, String, String)>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT webhook_id, workspace_id, todo_id FROM approval_todo_links WHERE job_run_id = ?1",
+            params![job_run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
 }
 
 fn run_rolling_migrations(conn: &Connection) -> Result<(), StoreError> {
@@ -1612,6 +1957,25 @@ fn run_rolling_migrations(conn: &Connection) -> Result<(), StoreError> {
     if !has_col("job_runs", "environment_name")? {
         conn.execute("ALTER TABLE job_runs ADD COLUMN environment_name TEXT", [])?;
     }
+    if !has_col("workflow_runs", "external_ref_json")? {
+        conn.execute(
+            "ALTER TABLE workflow_runs ADD COLUMN external_ref_json TEXT",
+            [],
+        )?;
+    }
+    if !has_col("workflow_runs", "idempotency_key")? {
+        conn.execute(
+            "ALTER TABLE workflow_runs ADD COLUMN idempotency_key TEXT",
+            [],
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_runs_repo_idem
+           ON workflow_runs(repo, idempotency_key)
+           WHERE idempotency_key IS NOT NULL AND idempotency_key != '';
+         CREATE INDEX IF NOT EXISTS idx_workflow_runs_created
+           ON workflow_runs(created_at_ms DESC);",
+    )?;
     Ok(())
 }
 
@@ -1669,6 +2033,35 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowRunRecord> {
         created_at_ms: row.get(15)?,
         started_at_ms: row.get(16)?,
         finished_at_ms: row.get(17)?,
+        idempotency_key: row.get(18)?,
+        external_ref: row
+            .get::<_, Option<String>>(19)?
+            .and_then(|s| serde_json::from_str(&s).ok()),
+    })
+}
+
+fn map_webhook_delivery_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<actflow_proto::WebhookDeliveryRecord> {
+    Ok(actflow_proto::WebhookDeliveryRecord {
+        delivery_id: row.get(0)?,
+        webhook_id: row.get(1)?,
+        adapter: row.get(2)?,
+        event_type: row.get(3)?,
+        repo: row.get(4)?,
+        run_id: row.get(5)?,
+        job_run_id: row.get(6)?,
+        idempotency_key: row.get(7)?,
+        target_url: row.get(8)?,
+        payload_json: row.get(9)?,
+        status: row.get(10)?,
+        attempts: row.get::<_, i64>(11)?.max(0) as u32,
+        max_attempts: row.get::<_, i64>(12)?.max(1) as u32,
+        next_retry_at_ms: row.get(13)?,
+        last_http_status: row.get::<_, Option<i64>>(14)?.map(|v| v as u16),
+        last_error: row.get(15)?,
+        created_at_ms: row.get(16)?,
+        updated_at_ms: row.get(17)?,
     })
 }
 
@@ -2152,6 +2545,8 @@ mod tests {
                     created_at_ms: 1,
                     started_at_ms: Some(1),
                     finished_at_ms: None,
+                    idempotency_key: None,
+                    external_ref: None,
                 })
                 .unwrap();
         }
@@ -2173,6 +2568,152 @@ mod tests {
                 .find_active_runs_in_group("muidea/magicWebPortal", group, "run-b")
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn workflow_runs_idempotency_external_ref_filter_and_webhook_outbox_lifecycle() {
+        let store = StateStoreService::open_in_memory().unwrap();
+        let ext = actflow_proto::ExternalRunRef {
+            source: "taskflow".to_string(),
+            workspace_id: Some("WS-1".to_string()),
+            task_id: Some("TSK-42".to_string()),
+            item_id: Some("ITM-7".to_string()),
+            extra: BTreeMap::new(),
+        };
+        store
+            .insert_workflow_run(&WorkflowRunRecord {
+                run_id: "run-idem-1".to_string(),
+                repo: "muidea/act-flow".to_string(),
+                workflow_path: ".github/workflows/ci.yml".to_string(),
+                workflow_name: "CI".to_string(),
+                trigger_source: TriggerSource::Manual,
+                event_name: EventName::WorkflowDispatch,
+                ref_name: "refs/heads/master".to_string(),
+                head_sha: "deadbeef1234567890abcdef1234567890abcdef".to_string(),
+                checkout_sha: "deadbeef1234567890abcdef1234567890abcdef".to_string(),
+                run_attempt: 1,
+                concurrency_group: "g".to_string(),
+                cancel_in_progress: true,
+                event_payload_json: "{}".to_string(),
+                status: WorkflowRunStatus::Queued,
+                report_status: false,
+                idempotency_key: Some("idem-key-1".to_string()),
+                external_ref: Some(ext.clone()),
+                created_at_ms: 100,
+                started_at_ms: None,
+                finished_at_ms: None,
+            })
+            .unwrap();
+
+        let hit = store
+            .find_workflow_run_by_idempotency_key("muidea/act-flow", "idem-key-1")
+            .unwrap()
+            .expect("should find run");
+        assert_eq!(hit.run_id, "run-idem-1");
+        assert_eq!(hit.external_ref.as_ref(), Some(&ext));
+
+        let filtered = store
+            .list_workflow_runs_filtered(
+                Some("muidea/act-flow"),
+                Some("deadbeef"),
+                None,
+                None,
+                Some("taskflow"),
+                Some("WS-1"),
+                Some("TSK-42"),
+                10,
+                0,
+            )
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert!(
+            store
+                .list_workflow_runs_filtered(
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("WS-OTHER"),
+                    None,
+                    10,
+                    0
+                )
+                .unwrap()
+                .is_empty()
+        );
+
+        let rec = actflow_proto::WebhookDeliveryRecord {
+            delivery_id: "del-1".to_string(),
+            webhook_id: "tf-draft".to_string(),
+            adapter: "taskflow_draft".to_string(),
+            event_type: "run.failed".to_string(),
+            repo: "muidea/act-flow".to_string(),
+            run_id: "run-idem-1".to_string(),
+            job_run_id: None,
+            idempotency_key: "actflow:run-idem-1:run.failed".to_string(),
+            target_url: "http://127.0.0.1:8080/api/v1/ingest/drafts".to_string(),
+            payload_json: "{}".to_string(),
+            status: "Pending".to_string(),
+            attempts: 0,
+            max_attempts: 3,
+            next_retry_at_ms: 0,
+            last_http_status: None,
+            last_error: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        };
+        assert!(store.enqueue_webhook_delivery(&rec).unwrap());
+        // Duplicate (webhook_id, idempotency_key) ignored cleanly
+        let mut dup = rec.clone();
+        dup.delivery_id = "del-2".to_string();
+        assert!(!store.enqueue_webhook_delivery(&dup).unwrap());
+
+        let claimed = store.claim_due_webhook_deliveries(1000, 10).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].status, "Delivering");
+        assert_eq!(claimed[0].attempts, 1);
+
+        // Recovering inflight rows moves Delivering -> RetryWait
+        assert_eq!(store.recover_inflight_webhook_deliveries().unwrap(), 1);
+        let claimed2 = store
+            .claim_due_webhook_deliveries(now_ms() + 1000, 10)
+            .unwrap();
+        assert_eq!(claimed2.len(), 1);
+        assert_eq!(claimed2[0].attempts, 2);
+
+        store
+            .mark_webhook_delivery_retry_or_dead("del-1", true, Some(400), "bad request", 0)
+            .unwrap();
+        let listed = store
+            .list_webhook_deliveries(Some("tf-draft"), Some("DeadLetter"), 10)
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].last_http_status, Some(400));
+
+        assert!(store.replay_webhook_delivery("del-1").unwrap());
+        let replayed = store
+            .claim_due_webhook_deliveries(now_ms() + 1000, 10)
+            .unwrap();
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0].attempts, 1);
+        store.mark_webhook_delivery_succeeded("del-1", 201).unwrap();
+        let done = store
+            .list_webhook_deliveries(Some("tf-draft"), Some("Succeeded"), 10)
+            .unwrap();
+        assert_eq!(done.len(), 1);
+
+        store
+            .upsert_approval_todo_link("jr-1", "tf-todo", "WS-1", "TODO-9")
+            .unwrap();
+        assert_eq!(
+            store.get_approval_todo_link("jr-1").unwrap(),
+            Some((
+                "tf-todo".to_string(),
+                "WS-1".to_string(),
+                "TODO-9".to_string()
+            ))
         );
     }
 }

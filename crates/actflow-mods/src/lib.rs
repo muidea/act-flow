@@ -15,6 +15,7 @@ pub mod reporter;
 pub mod runtime_http;
 pub mod sandbox;
 pub mod store;
+pub mod webhook_store;
 pub mod worker;
 
 use std::sync::Arc;
@@ -555,6 +556,7 @@ jobs:
             local_repo_dir: Some(repo_dir.clone()),
             event_payload_json: "{}".to_string(),
             default_branch: "main".to_string(),
+            ..Default::default()
         };
 
         let ack = handle
@@ -815,6 +817,7 @@ jobs:
             local_repo_dir: Some(repo_dir.clone()),
             event_payload_json: "{}".to_string(),
             default_branch: "main".to_string(),
+            ..Default::default()
         };
 
         let ack = handle
@@ -959,6 +962,7 @@ jobs:
             local_repo_dir: Some(repo_dir.clone()),
             event_payload_json: "{}".to_string(),
             default_branch: "main".to_string(),
+            ..Default::default()
         };
 
         let ack = handle
@@ -1158,9 +1162,25 @@ jobs:
                 .unwrap();
             assert_eq!(r.status().as_u16(), 401);
 
-            // 2. Missing CSRF header -> 403 CSRF_REJECTED
+            // 2. Cookie session missing CSRF header -> 403 CSRF_REJECTED
+            let login_r = ureq::post(&format!("{base}/api/v1/auth/login"))
+                .config()
+                .http_status_as_error(false)
+                .proxy(None)
+                .build()
+                .send_json(serde_json::json!({ "token": tok }))
+                .unwrap();
+            let cookie = login_r
+                .headers()
+                .get("set-cookie")
+                .and_then(|v| v.to_str().ok())
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_string();
             let mut r = ureq::put(&format!("{base}/api/v1/admin/github-pat"))
-                .header("Authorization", &format!("Bearer {tok}"))
+                .header("Cookie", &cookie)
                 .config()
                 .http_status_as_error(false)
                 .proxy(None)
@@ -1526,6 +1546,7 @@ jobs:
             local_repo_dir: Some(repo_dir),
             event_payload_json: "{}".to_string(),
             default_branch: "refs/heads/main".to_string(),
+            ..Default::default()
         };
 
         let ack = handle
@@ -1685,6 +1706,7 @@ jobs:
             local_repo_dir: Some(repo_dir),
             event_payload_json: "{}".to_string(),
             default_branch: "refs/heads/main".to_string(),
+            ..Default::default()
         };
 
         let ack = handle
@@ -1835,10 +1857,25 @@ jobs:
                     .as_u16(),
                 401
             );
+            // Pure Bearer write without X-ActFlow-Admin succeeds (Batch 1 CSRF exemption);
+            // Cookie-authenticated write without X-ActFlow-Admin is still rejected with 403.
+            let login_resp = agent
+                .post(&format!("{base}/api/v1/auth/login"))
+                .send_json(serde_json::json!({ "token": tok_clone }))
+                .unwrap();
+            let cookie_hdr = login_resp
+                .headers()
+                .get("set-cookie")
+                .and_then(|v| v.to_str().ok())
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_string();
             assert_eq!(
                 agent
                     .put(&format!("{base}/api/v1/admin/secrets/LOCAL_E2E_DEMO"))
-                    .header("Authorization", &auth)
+                    .header("Cookie", &cookie_hdr)
                     .send_json(serde_json::json!({ "value": raw_secret, "description": "no csrf" }))
                     .unwrap()
                     .status()
@@ -2397,6 +2434,371 @@ jobs:
             .await
             .unwrap();
         assert_eq!(receipt, ShutdownReceipt::GracefullyStopped);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn batch1_healthz_bearer_idempotency_logs_sse_and_webhooks_e2e() {
+        use axum::body::Bytes;
+        use axum::extract::{Path as AxumPath, State};
+        use axum::http::HeaderMap;
+        use axum::routing::post;
+        use axum::{Router, http::StatusCode};
+        use hmac::{Hmac, KeyInit, Mac};
+        use sha2::Sha256;
+        use std::sync::Mutex;
+
+        type Captured = (String, Vec<(String, String)>, Vec<u8>);
+        let captured: Arc<Mutex<Vec<Captured>>> = Arc::new(Mutex::new(Vec::new()));
+        let recv_app = Router::new()
+            .route(
+                "/{hook}",
+                post(
+                    |State(store): State<Arc<Mutex<Vec<Captured>>>>,
+                     AxumPath(hook): AxumPath<String>,
+                     headers: HeaderMap,
+                     body: Bytes| async move {
+                        let hdrs = headers
+                            .iter()
+                            .filter_map(|(k, v)| {
+                                v.to_str()
+                                    .ok()
+                                    .map(|s| (k.as_str().to_lowercase(), s.to_string()))
+                            })
+                            .collect();
+                        store.lock().unwrap().push((hook, hdrs, body.to_vec()));
+                        StatusCode::OK
+                    },
+                ),
+            )
+            .with_state(captured.clone());
+        let recv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let recv_addr = recv_listener.local_addr().unwrap();
+        let recv_task = tokio::spawn(async move {
+            let _ = axum::serve(recv_listener, recv_app).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!("actflow-b1-e2e-{}", uuid::Uuid::new_v4()));
+        let repo_dir = tmp.join("repo");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(repo_dir.join(".github/workflows")).unwrap();
+        std::fs::write(
+            repo_dir.join(".github/workflows/fail-hook.yml"),
+            r#"name: FailHook
+on: [push]
+jobs:
+  fail_job:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Emit secret then fail
+        run: |
+          echo "::add-mask::super-secret-b1-value"
+          echo "line-1 super-secret-b1-value"
+          echo "line-2 before failure"
+          exit 1
+"#,
+        )
+        .unwrap();
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ui_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let base = format!("http://127.0.0.1:{ui_port}");
+
+        let mut cfg = TakeoverConfig::default();
+        cfg.global.data_dir = data_dir.to_string_lossy().to_string();
+        cfg.global.stub_bind = "127.0.0.1:0".to_string();
+        cfg.global.ui_bind = format!("127.0.0.1:{ui_port}");
+        cfg.global.public_base_url = Some(base.clone());
+        cfg.global.ui_public_readonly = false;
+        cfg.global.poll_interval_secs = 3600;
+        let cfg = Arc::new(cfg);
+
+        let token = "b1-admin-bearer-token".to_string();
+        let host = HostHandles::new(token.clone(), true);
+        let mode = AssemblyMode::Daemon {
+            trigger_head_on_init: false,
+        };
+        let mut builder = ApplicationBuilder::new("actflow-b1-e2e");
+        register_all(&mut builder, cfg, host.clone(), mode).unwrap();
+        let handle = builder
+            .selection(build_selection(mode))
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        host.attach_handle(handle.clone());
+
+        let base_c = base.clone();
+        let token_c = token.clone();
+        let recv_base = format!("http://{recv_addr}");
+        tokio::task::spawn_blocking(move || {
+            // 1. Unauthenticated /healthz succeeds even with ui_public_readonly = false
+            let mut h = ureq::get(&format!("{base_c}/healthz")).call().unwrap();
+            assert_eq!(h.status().as_u16(), 200);
+            let h_json: serde_json::Value = h.body_mut().read_json().unwrap();
+            assert_eq!(h_json["ok"], true);
+            assert_eq!(h_json["ready"], h_json["total"]);
+            assert!(h_json["total"].as_u64().unwrap() >= 9);
+
+            // 2. Pure Bearer PUT configures webhooks without X-ActFlow-Admin header
+            let draft_url = format!("{recv_base}/draft");
+            let gen_url = format!("{recv_base}/generic");
+            let mut r1 = ureq::put(&format!("{base_c}/api/v1/admin/webhooks/tf-draft"))
+                .header("Authorization", &format!("Bearer {token_c}"))
+                .send_json(serde_json::json!({
+                    "enabled": true,
+                    "adapter": "taskflow_draft",
+                    "url": draft_url,
+                    "events": ["run.failed"],
+                    "token_value": "tf-tok-secret",
+                    "options": { "workspace_hint": "WS-E2E" }
+                }))
+                .unwrap();
+            assert_eq!(r1.status().as_u16(), 200);
+            let r1_json: serde_json::Value = r1.body_mut().read_json().unwrap();
+            assert!(!r1_json.to_string().contains("tf-tok-secret"));
+
+            let mut r2 = ureq::put(&format!("{base_c}/api/v1/admin/webhooks/gen-hook"))
+                .header("Authorization", &format!("Bearer {token_c}"))
+                .send_json(serde_json::json!({
+                    "enabled": true,
+                    "adapter": "generic",
+                    "url": gen_url,
+                    "events": ["run.failed"],
+                    "hmac_secret_value": "hmac-secret-123"
+                }))
+                .unwrap();
+            assert_eq!(r2.status().as_u16(), 200);
+            let r2_json: serde_json::Value = r2.body_mut().read_json().unwrap();
+            assert!(!r2_json.to_string().contains("hmac-secret-123"));
+
+            // 3. GET masks secrets
+            let list_body = ureq::get(&format!("{base_c}/api/v1/admin/webhooks"))
+                .header("Authorization", &format!("Bearer {token_c}"))
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_to_string()
+                .unwrap();
+            assert!(!list_body.contains("tf-tok-secret"));
+            assert!(!list_body.contains("hmac-secret-123"));
+
+            // 4. Cookie-authenticated POST without X-ActFlow-Admin still gets 403 CSRF_REJECTED
+            let login_resp = ureq::post(&format!("{base_c}/api/v1/auth/login"))
+                .send_json(serde_json::json!({ "token": token_c }))
+                .unwrap();
+            let set_cookie = login_resp
+                .headers()
+                .get("set-cookie")
+                .and_then(|v| v.to_str().ok())
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_string();
+            let mut csrf_resp = ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .build()
+                .new_agent()
+                .post(&format!("{base_c}/api/v1/admin/webhooks/gen-hook/test"))
+                .header("Cookie", &set_cookie)
+                .send_empty()
+                .unwrap();
+            assert_eq!(csrf_resp.status().as_u16(), 403);
+            let csrf_body = csrf_resp.body_mut().read_to_string().unwrap();
+            assert!(csrf_body.contains("CSRF_REJECTED"));
+        })
+        .await
+        .unwrap();
+
+        // 5. Execute a failing local workflow run carrying idempotency_key & external_ref
+        let req = ExecuteOnceRequest {
+            repo: "local/b1-hook".to_string(),
+            trigger_source: TriggerSource::Local,
+            event_name: EventName::Push,
+            ref_name: "refs/heads/main".to_string(),
+            head_sha: "1111111111111111111111111111111111111111".to_string(),
+            checkout_sha: "1111111111111111111111111111111111111111".to_string(),
+            workflow_file: Some("fail-hook.yml".to_string()),
+            report_status: false,
+            local_repo_dir: Some(repo_dir),
+            event_payload_json: "{}".to_string(),
+            default_branch: "refs/heads/main".to_string(),
+            idempotency_key: Some("idem-e2e-1".to_string()),
+            external_ref: Some(actflow_proto::ExternalRunRef {
+                source: "taskflow".to_string(),
+                workspace_id: Some("WS-E2E".to_string()),
+                task_id: Some("TSK-1".to_string()),
+                item_id: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let ack = handle
+            .event_hub()
+            .external()
+            .request_wait::<_, ExecuteOnceAck>(
+                topic::RUN_EXECUTE_ONCE,
+                Destination::Component(ComponentRef::module(component_id::COORDINATOR)),
+                req,
+                MessageOptions {
+                    lane_key: Some("manual:local/b1-hook:test".to_string()),
+                    ..Default::default()
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap()
+            .wait(Duration::from_secs(10))
+            .await
+            .unwrap();
+        let mut rx = ack.outcome_rx.clone();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if rx.borrow().is_some() {
+                    break;
+                }
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("failing run finishes");
+
+        let run_id = ack.run_id.clone();
+        let store = store::StateStoreService::open(&data_dir.join("state.db")).unwrap();
+        let job_run_id = store
+            .list_job_runs_for_run(&run_id)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .job_run_id;
+
+        // 6. Verify trigger idempotency dedup, filtered runs, log tail, and SSE Last-Event-ID
+        let base_c2 = base.clone();
+        let token_c2 = token.clone();
+        let run_id_c = run_id.clone();
+        let job_id_c = job_run_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut dedup = ureq::post(&format!("{base_c2}/api/v1/admin/runs/trigger"))
+                .header("Authorization", &format!("Bearer {token_c2}"))
+                .send_json(serde_json::json!({
+                    "repo": "local/b1-hook",
+                    "target_kind": "branch",
+                    "target_value": "main",
+                    "idempotency_key": "idem-e2e-1"
+                }))
+                .unwrap();
+            assert_eq!(dedup.status().as_u16(), 200);
+            let dedup_json: serde_json::Value = dedup.body_mut().read_json().unwrap();
+            assert_eq!(dedup_json["deduplicated"], true);
+            assert_eq!(dedup_json["run_id"], run_id_c);
+
+            let mut runs_resp = ureq::get(&format!(
+                "{base_c2}/api/v1/readonly/runs?workspace_id=WS-E2E&task_id=TSK-1"
+            ))
+            .header("Authorization", &format!("Bearer {token_c2}"))
+            .call()
+            .unwrap();
+            assert_eq!(runs_resp.status().as_u16(), 200);
+            let runs_json: serde_json::Value = runs_resp.body_mut().read_json().unwrap();
+            let arr = runs_json.as_array().expect("runs array");
+            assert_eq!(arr.len(), 1);
+            assert_eq!(arr[0]["run_id"], run_id_c);
+            assert!(
+                arr[0]["share_url"]
+                    .as_str()
+                    .is_some_and(|u| u.contains(&run_id_c))
+            );
+            assert!(
+                arr[0]["failure_excerpt"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
+
+            let mut tail_resp = ureq::get(&format!(
+                "{base_c2}/api/v1/readonly/runs/{run_id_c}/jobs/{job_id_c}/log?tail=2"
+            ))
+            .header("Authorization", &format!("Bearer {token_c2}"))
+            .call()
+            .unwrap();
+            assert_eq!(tail_resp.status().as_u16(), 200);
+            let tail_json: serde_json::Value = tail_resp.body_mut().read_json().unwrap();
+            let lines = tail_json["lines"].as_array().unwrap();
+            assert!(!lines.is_empty() && lines.len() <= 2);
+            assert!(tail_json["total_lines"].as_u64().unwrap() >= 2);
+            assert!(!tail_json.to_string().contains("super-secret-b1-value"));
+
+            let sse_body = ureq::get(&format!("{base_c2}/runs/{run_id_c}/jobs/{job_id_c}/events"))
+                .header("Authorization", &format!("Bearer {token_c2}"))
+                .header("Last-Event-ID", "1")
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_to_string()
+                .unwrap();
+            assert!(!sse_body.contains("id: 1\n"));
+            assert!(sse_body.contains("id: 2\n"));
+            assert!(sse_body.contains("event: done"));
+        })
+        .await
+        .unwrap();
+
+        // 7. Wait up to 8s for Outbox dispatcher to deliver both webhooks
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if captured.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("outbox webhooks delivered");
+
+        let recs = captured.lock().unwrap().clone();
+        let draft_rec = recs
+            .iter()
+            .find(|(p, _, _)| p == "draft")
+            .expect("draft webhook");
+        let auth_hdr = draft_rec
+            .1
+            .iter()
+            .find(|(k, _)| k == "authorization")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(auth_hdr, Some("Bearer tf-tok-secret"));
+        assert!(draft_rec.1.iter().any(|(k, _)| k == "idempotency-key"));
+        let draft_str = String::from_utf8_lossy(&draft_rec.2);
+        assert!(!draft_str.contains("super-secret-b1-value"));
+        let draft_json: serde_json::Value = serde_json::from_slice(&draft_rec.2).unwrap();
+        assert_eq!(draft_json["dispatch_immediately"], false);
+        assert_eq!(draft_json["workspace_hint"], "WS-E2E");
+        assert_eq!(draft_json["external_ref"], format!("actflow:{run_id}"));
+
+        let gen_rec = recs
+            .iter()
+            .find(|(p, _, _)| p == "generic")
+            .expect("generic webhook");
+        let sig_hdr = gen_rec
+            .1
+            .iter()
+            .find(|(k, _)| k == "x-actflow-signature-256")
+            .map(|(_, v)| v.as_str())
+            .expect("signature header");
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"hmac-secret-123").unwrap();
+        mac.update(&gen_rec.2);
+        let expected_sig = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+        assert_eq!(sig_hdr, expected_sig);
+
+        host.clear_handle();
+        let receipt = handle
+            .shutdown_checked(ShutdownOptions::graceful())
+            .await
+            .unwrap();
+        assert_eq!(receipt, ShutdownReceipt::GracefullyStopped);
+        recv_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
