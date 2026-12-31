@@ -1,6 +1,6 @@
 # ActFlow 部署与使用指南
 
-本文档面向部署、维护和使用 ActFlow（`v0.1.0-rc.4`）的研发与运维团队，涵盖目录布局、安装升级回滚、核心配置、PAT 权限、Web 管理台与 CLI 用法、多节点分工及常见问题排查。
+本文档面向部署、维护和使用 ActFlow（`v0.1.0-rc.5`）的研发与运维团队，涵盖目录布局、安装升级回滚、核心配置、PAT 权限、Web 管理台与 CLI 用法、多节点分工及常见问题排查。
 
 > **安全红线**：本文档中的所有地址、Token 与 Secret 键名均为占位示例；真实环境切勿将明文 PAT、管理员口令或业务 Secret 写入 `takeover.toml`、Git 仓库或工单日志。
 
@@ -51,10 +51,10 @@ curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/inst
 sudo loginctl enable-linger "$USER"
 
 # 指定版本（推荐生产/团队环境显式锁定）
-curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.sh | bash -s -- --version v0.1.0-rc.4
+curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.sh | bash -s -- --version v0.1.0-rc.5
 
 # 系统级部署（适合多用户共享构建机）
-curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.sh | sudo bash -s -- --system --version v0.1.0-rc.4
+curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.sh | sudo bash -s -- --system --version v0.1.0-rc.5
 ```
 
 常用可选参数：`--prerelease`、`--no-service`、`--install-dir <dir>`、`--config-dir <dir>`、`--data-dir <dir>`、`--force`、`--dry-run`、`--uninstall`。
@@ -66,7 +66,7 @@ curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/inst
 irm https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.ps1 | iex
 
 # 锁定版本并设置启动方式（Automatic / Manual）
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.ps1))) -Version v0.1.0-rc.4 -StartupType Automatic
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.ps1))) -Version v0.1.0-rc.5 -StartupType Automatic
 ```
 
 常用可选参数：`-Prerelease`、`-NoService`、`-ServiceName <name>`、`-NoPathUpdate`、`-StopRunning`、`-Force`、`-DryRun`、`-Uninstall`。
@@ -78,21 +78,21 @@ irm https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.ps1
 ```bash
 # Linux
 ./scripts/install.sh \
-  --from-file ./actflow-v0.1.0-rc.4-x86_64-unknown-linux-gnu.tar.gz \
+  --from-file ./actflow-v0.1.0-rc.5-x86_64-unknown-linux-gnu.tar.gz \
   --checksum-file ./SHA256SUMS.txt
 ```
 
 ```powershell
 # Windows（管理员 PowerShell）
 .\scripts\install.ps1 `
-  -FromFile .\actflow-v0.1.0-rc.4-x86_64-pc-windows-msvc.zip `
+  -FromFile .\actflow-v0.1.0-rc.5-x86_64-pc-windows-msvc.zip `
   -ChecksumFile .\SHA256SUMS.txt
 ```
 
 ### 2.4 备份与回滚
 
 - **升级不会覆盖已有 `takeover.toml`、`actflow.env`、`state.db` 与 `github.pat.json`**。
-- 回滚只需重新运行安装脚本并锁定旧版本标签（例如 `--version v0.1.0-rc.3` / `-Version v0.1.0-rc.3`），脚本会自动校验校验和、替换二进制并重启服务。
+- 回滚只需重新运行安装脚本并锁定旧版本标签（例如 `--version v0.1.0-rc.4` / `-Version v0.1.0-rc.4`），脚本会自动校验校验和、替换二进制并重启服务。
 - 建议定期通过 Web 管理台「导出 TOML」（`GET /api/v1/admin/projects/export-toml`）备份当前纳管项目配置。
 
 ---

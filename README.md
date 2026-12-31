@@ -2,7 +2,7 @@
 
 基于 `modorch-rs`（`0.0.4`，Rust Edition 2024）构建的**零侵入、轻量级 GitHub Actions 灾备与自托管执行器**。无需修改业务仓库的 `runs-on` 标签，也无需公网域名或 Webhook，即可在 GitHub Actions 配额耗尽、限额锁死或云端队列拥堵时快速接管 CI/CD。
 
-- **最新预发布版本**：[`v0.1.0-rc.4`](https://github.com/muidea/act-flow/releases/tag/v0.1.0-rc.4)
+- **最新预发布版本**：[`v0.1.0-rc.5`](https://github.com/muidea/act-flow/releases/tag/v0.1.0-rc.5)
 - **完整部署与运维手册**：[docs/DEPLOYMENT_AND_USAGE.md](docs/DEPLOYMENT_AND_USAGE.md)
 
 ## 核心特性
@@ -37,8 +37,8 @@ curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/inst
 # 推荐：开启 linger，防止 SSH 退出后用户级服务中止
 sudo loginctl enable-linger "$USER"
 
-# 固定版本（例如 v0.1.0-rc.4）
-curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.sh | bash -s -- --version v0.1.0-rc.4
+# 固定版本（例如 v0.1.0-rc.5）
+curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.sh | bash -s -- --version v0.1.0-rc.5
 
 # 系统级部署（/usr/local/bin、/etc/actflow、/var/lib/actflow、/etc/systemd/system/actflow.service）
 curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.sh | sudo bash -s -- --system
@@ -47,7 +47,7 @@ curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/inst
 curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.sh | bash -s -- --no-service
 
 # 离线 / 内网安装或升级
-./scripts/install.sh --from-file ./actflow-v0.1.0-rc.4-x86_64-unknown-linux-gnu.tar.gz --checksum-file ./SHA256SUMS.txt
+./scripts/install.sh --from-file ./actflow-v0.1.0-rc.5-x86_64-unknown-linux-gnu.tar.gz --checksum-file ./SHA256SUMS.txt
 
 # 卸载服务与二进制（保留配置和数据）
 ./scripts/install.sh --uninstall
@@ -68,13 +68,13 @@ journalctl --user -u actflow.service -f
 irm https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.ps1 | iex
 
 # 固定版本并设为手动启动
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.ps1))) -Version v0.1.0-rc.4 -StartupType Manual
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.ps1))) -Version v0.1.0-rc.5 -StartupType Manual
 
 # 非管理员仅安装二进制（不注册系统服务）
 .\scripts\install.ps1 -NoService
 
 # 离线 / 内网升级
-.\scripts\install.ps1 -FromFile .\actflow-v0.1.0-rc.4-x86_64-pc-windows-msvc.zip -ChecksumFile .\SHA256SUMS.txt
+.\scripts\install.ps1 -FromFile .\actflow-v0.1.0-rc.5-x86_64-pc-windows-msvc.zip -ChecksumFile .\SHA256SUMS.txt
 
 # 卸载服务、二进制与 PATH 条目（保留 C:\ProgramData\ActFlow 配置和数据）
 .\scripts\install.ps1 -Uninstall
