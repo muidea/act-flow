@@ -1233,6 +1233,7 @@ fn cmd_trigger(args: TriggerArgs) -> Result<i32, String> {
     }
 
     let deadline = std::time::Instant::now() + Duration::from_secs(args.timeout_secs);
+    let not_found_grace = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         let (st, body) = target.call_json(
             "GET",
@@ -1240,6 +1241,13 @@ fn cmd_trigger(args: TriggerArgs) -> Result<i32, String> {
             None,
             false,
         )?;
+        if st == 404 {
+            let now = std::time::Instant::now();
+            if now < not_found_grace && now < deadline {
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+        }
         if !(200..300).contains(&st) {
             return Err(format!("polling run {run_id} returned HTTP {st}: {body}"));
         }

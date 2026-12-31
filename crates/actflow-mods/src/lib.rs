@@ -3220,4 +3220,152 @@ jobs:
         gh_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn trigger_api_awaits_run_persistence_before_202_e2e() {
+        let tmp =
+            std::env::temp_dir().join(format!("actflow-trig-race-e2e-{}", uuid::Uuid::new_v4()));
+        let upstream = tmp.join("upstream");
+        let wf_dir = upstream.join(".github/workflows");
+        std::fs::create_dir_all(&wf_dir).unwrap();
+        std::fs::write(
+            wf_dir.join("ci.yml"),
+            "name: trigger-race\non: [workflow_dispatch]\njobs:\n  ok:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo trigger-ok\n",
+        )
+        .unwrap();
+
+        let run_git = |args: &[&str], dir: &std::path::Path| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-b", "main"], &upstream);
+        run_git(&["config", "user.name", "ActFlow Test"], &upstream);
+        run_git(&["config", "user.email", "test@example.com"], &upstream);
+        run_git(&["add", "."], &upstream);
+        run_git(
+            &["-c", "commit.gpgsign=false", "commit", "-m", "init"],
+            &upstream,
+        );
+
+        let data_dir = tmp.join("data");
+        let bare = data_dir.join("repos/local/trigger-race.git");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        run_git(&["init", "--bare", bare.to_str().unwrap()], &tmp);
+        run_git(
+            &["remote", "add", "origin", upstream.to_str().unwrap()],
+            &bare,
+        );
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ui_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let base = format!("http://127.0.0.1:{ui_port}");
+
+        let mut cfg = TakeoverConfig::default();
+        cfg.global.data_dir = data_dir.to_string_lossy().to_string();
+        cfg.global.stub_bind = "127.0.0.1:0".to_string();
+        cfg.global.ui_bind = format!("127.0.0.1:{ui_port}");
+        cfg.global.public_base_url = Some(base.clone());
+        cfg.global.poll_interval_secs = 3600;
+        cfg.global.maintenance_interval_secs = 0;
+        cfg.runner.labels.insert(
+            "ubuntu-latest".to_string(),
+            actflow_proto::LabelRoute::Host {
+                profile: "default".to_string(),
+            },
+        );
+        let cfg = Arc::new(cfg);
+
+        let token = "trig-race-admin-token".to_string();
+        let host = HostHandles::new(token.clone(), true);
+        let mode = AssemblyMode::Daemon {
+            trigger_head_on_init: false,
+        };
+        let mut builder = ApplicationBuilder::new("actflow-trig-race-e2e");
+        register_all(&mut builder, cfg, host.clone(), mode).unwrap();
+        let handle = builder
+            .selection(build_selection(mode))
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        host.attach_handle(handle.clone());
+
+        let base_c = base.clone();
+        let token_c = token.clone();
+        tokio::task::spawn_blocking(move || {
+            let agent = ureq::Agent::config_builder()
+                .proxy(None)
+                .http_status_as_error(false)
+                .build()
+                .new_agent();
+            let auth = format!("Bearer {token_c}");
+            let mut trig = agent
+                .post(&format!("{base_c}/api/v1/admin/runs/trigger"))
+                .header("Authorization", &auth)
+                .send_json(serde_json::json!({
+                    "repo": "local/trigger-race",
+                    "target_kind": "branch",
+                    "target_value": "main",
+                    "report_status": false
+                }))
+                .unwrap();
+            assert_eq!(trig.status().as_u16(), 202);
+            let trig_json: serde_json::Value = trig.body_mut().read_json().unwrap();
+            let run_id = trig_json["run_id"].as_str().expect("run_id").to_string();
+
+            // Immediate GET with zero sleep must observe the persisted run (not HTTP 404).
+            let mut imm = agent
+                .get(&format!("{base_c}/api/v1/readonly/runs/{run_id}"))
+                .header("Authorization", &auth)
+                .call()
+                .unwrap();
+            assert_eq!(
+                imm.status().as_u16(),
+                200,
+                "immediate GET right after trigger 202 must return 200"
+            );
+            let imm_json: serde_json::Value = imm.body_mut().read_json().unwrap();
+            assert_eq!(imm_json["run"]["run_id"], run_id);
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let mut r = agent
+                    .get(&format!("{base_c}/api/v1/readonly/runs/{run_id}"))
+                    .header("Authorization", &auth)
+                    .call()
+                    .unwrap();
+                assert_eq!(r.status().as_u16(), 200);
+                let detail: serde_json::Value = r.body_mut().read_json().unwrap();
+                let status = detail["run"]["status"].as_str().unwrap_or("");
+                if status == "Succeeded" {
+                    break;
+                }
+                assert!(
+                    !matches!(status, "Failed" | "Cancelled" | "Skipped"),
+                    "unexpected terminal status: {detail}"
+                );
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for run {run_id}, last status: {status}"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })
+        .await
+        .unwrap();
+
+        host.clear_handle();
+        let receipt = handle
+            .shutdown_checked(ShutdownOptions::graceful())
+            .await
+            .unwrap();
+        assert_eq!(receipt, ShutdownReceipt::GracefullyStopped);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

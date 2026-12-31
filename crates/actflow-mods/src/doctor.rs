@@ -597,7 +597,20 @@ mod tests {
         let found = find_binary_in_dirs("node", &dirs).expect("should find executable mock node");
         assert_eq!(found, exec_node);
 
-        let out = Command::new(&found).arg("--version").output().unwrap();
+        let mut out = None;
+        for attempt in 0..10 {
+            match Command::new(&found).arg("--version").output() {
+                Ok(o) => {
+                    out = Some(o);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 9 => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("failed to invoke mock node: {e}"),
+            }
+        }
+        let out = out.expect("mock node output");
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "v24.99.0");
 

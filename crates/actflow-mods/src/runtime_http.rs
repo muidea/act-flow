@@ -3751,14 +3751,28 @@ async fn ui_trigger_run(
         .await
     {
         Ok(handle) => match handle.wait(Duration::from_secs(10)).await {
-            Ok(ack) => (
-                StatusCode::ACCEPTED,
-                Json(serde_json::json!({
-                    "run_id": ack.run_id,
-                    "run_attempt": ack.run_attempt
-                })),
-            )
-                .into_response(),
+            Ok(ack) => {
+                for _ in 0..80 {
+                    let persisted = st
+                        .store
+                        .acquire()
+                        .ok()
+                        .and_then(|store| store.get_workflow_run(&ack.run_id).ok().flatten())
+                        .is_some();
+                    if persisted {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                (
+                    StatusCode::ACCEPTED,
+                    Json(serde_json::json!({
+                        "run_id": ack.run_id,
+                        "run_attempt": ack.run_attempt
+                    })),
+                )
+                    .into_response()
+            }
             Err(e) => (
                 StatusCode::BAD_REQUEST,
                 Json(ApiErrorEnvelope::new(
