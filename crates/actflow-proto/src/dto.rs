@@ -426,6 +426,12 @@ pub struct HealthSnapshotDto {
     pub state: String,
     pub live: bool,
     pub ready: bool,
+    #[serde(default)]
+    pub draining: bool,
+    #[serde(default)]
+    pub active_jobs: usize,
+    #[serde(default)]
+    pub active_runs: usize,
     pub pending_operations: usize,
     pub hub_accepted: u64,
     pub hub_rejected: u64,
@@ -707,6 +713,9 @@ impl HealthSnapshotDto {
             state: format!("{:?}", health.state),
             live: health.live,
             ready: health.ready,
+            draining: false,
+            active_jobs: 0,
+            active_runs: 0,
             pending_operations: health.pending.operations,
             hub_accepted: metrics.hub.accepted,
             hub_rejected: metrics.hub.rejected,

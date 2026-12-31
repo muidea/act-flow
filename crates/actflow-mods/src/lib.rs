@@ -12,6 +12,7 @@ pub(crate) mod http_client;
 pub mod pat_store;
 pub mod poller;
 pub mod reporter;
+pub mod runner_store;
 pub mod runtime_http;
 pub mod sandbox;
 pub mod store;
@@ -60,6 +61,7 @@ pub fn register_all(
     builder.register_initiator(git::GitPoolFactory::new(config.clone()))?;
     builder.register_initiator(sandbox::SandboxFactory::new(config.clone()))?;
     builder.register_initiator(github::GithubApiFactory::new(config.clone()))?;
+    let draining = host.draining_flag();
     builder.register_initiator(runtime_http::RuntimeHttpFactory::new(config.clone(), host))?;
 
     builder.register_module(coordinator::CoordinatorFactory::new(
@@ -71,7 +73,11 @@ pub fn register_all(
         coord_shared.clone(),
     ))?;
     builder.register_module(reporter::ReporterFactory::new(config.clone()))?;
-    builder.register_module(poller::PollerFactory::new(config, trigger_head_on_init))?;
+    builder.register_module(poller::PollerFactory::new(
+        config,
+        trigger_head_on_init,
+        draining,
+    ))?;
 
     Ok(coord_shared)
 }
@@ -2799,6 +2805,265 @@ jobs:
             .unwrap();
         assert_eq!(receipt, ShutdownReceipt::GracefullyStopped);
         recv_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn batch2_runner_override_drain_summary_masking_and_retention_e2e() {
+        let tmp = std::env::temp_dir().join(format!("actflow-b2-e2e-{}", uuid::Uuid::new_v4()));
+        let repo_dir = tmp.join("repo");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(repo_dir.join(".github/workflows")).unwrap();
+        std::fs::write(
+            repo_dir.join(".github/workflows/summary-mask.yml"),
+            r#"name: SummaryMask
+on: [push]
+jobs:
+  sum_job:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write secret into summary
+        run: |
+          echo "::add-mask::b2-dyn-secret-xyz"
+          echo "summary leaked b2-dyn-secret-xyz" >> "$GITHUB_STEP_SUMMARY"
+          echo "ok"
+"#,
+        )
+        .unwrap();
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ui_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let base = format!("http://127.0.0.1:{ui_port}");
+
+        let mut cfg = TakeoverConfig::default();
+        cfg.global.data_dir = data_dir.to_string_lossy().to_string();
+        cfg.global.stub_bind = "127.0.0.1:0".to_string();
+        cfg.global.ui_bind = format!("127.0.0.1:{ui_port}");
+        cfg.global.public_base_url = Some(base.clone());
+        cfg.global.poll_interval_secs = 3600;
+        cfg.global.maintenance_interval_secs = 0;
+        cfg.global.log_retention_days = 14;
+        cfg.global.max_run_history = 100;
+        let cfg = Arc::new(cfg);
+
+        let token = "b2-admin-bearer-token".to_string();
+        let host = HostHandles::new(token.clone(), true);
+        let mode = AssemblyMode::Daemon {
+            trigger_head_on_init: false,
+        };
+        let mut builder = ApplicationBuilder::new("actflow-b2-e2e");
+        register_all(&mut builder, cfg.clone(), host.clone(), mode).unwrap();
+        let handle = builder
+            .selection(build_selection(mode))
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        host.attach_handle(handle.clone());
+
+        let base_c = base.clone();
+        let token_c = token.clone();
+        tokio::task::spawn_blocking(move || {
+            let agent = ureq::Agent::config_builder()
+                .proxy(None)
+                .http_status_as_error(false)
+                .build()
+                .new_agent();
+            let auth = format!("Bearer {token_c}");
+
+            // 1. Runner route override validation (400 on unknown host profile) + PUT/GET/DELETE round-trip
+            let bad = agent
+                .put(&format!("{base_c}/api/v1/admin/runner-config"))
+                .header("Authorization", &auth)
+                .send_json(serde_json::json!({
+                    "labels": {
+                        "ubuntu-latest": { "backend": "host", "profile": "no-such-profile" }
+                    }
+                }))
+                .unwrap();
+            assert_eq!(bad.status().as_u16(), 400);
+
+            let mut put_ok = agent
+                .put(&format!("{base_c}/api/v1/admin/runner-config"))
+                .header("Authorization", &auth)
+                .send_json(serde_json::json!({
+                    "labels": {
+                        "ubuntu-latest": { "backend": "host", "profile": "default" },
+                        "custom-skip": { "backend": "skip", "skipped_as_success": true }
+                    }
+                }))
+                .unwrap();
+            assert_eq!(put_ok.status().as_u16(), 200);
+            let put_json: serde_json::Value = put_ok.body_mut().read_json().unwrap();
+            assert_eq!(put_json["override_active"], true);
+            assert!(put_json["labels"]["custom-skip"].is_object());
+
+            let mut del_ok = agent
+                .delete(&format!("{base_c}/api/v1/admin/runner-config"))
+                .header("Authorization", &auth)
+                .call()
+                .unwrap();
+            assert_eq!(del_ok.status().as_u16(), 200);
+            let del_json: serde_json::Value = del_ok.body_mut().read_json().unwrap();
+            assert_eq!(del_json["override_active"], false);
+
+            // 2. Drain mode sets /healthz draining=true and blocks triggers with 503 DRAINING
+            let mut d_on = agent
+                .post(&format!("{base_c}/api/v1/admin/drain"))
+                .header("Authorization", &auth)
+                .send_json(serde_json::json!({ "draining": true }))
+                .unwrap();
+            assert_eq!(d_on.status().as_u16(), 200);
+            assert_eq!(
+                d_on.body_mut().read_json::<serde_json::Value>().unwrap()["draining"],
+                true
+            );
+            let h_drain: serde_json::Value = agent
+                .get(&format!("{base_c}/healthz"))
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap();
+            assert_eq!(h_drain["draining"], true);
+
+            let mut trig = agent
+                .post(&format!("{base_c}/api/v1/admin/runs/trigger"))
+                .header("Authorization", &auth)
+                .send_json(serde_json::json!({
+                    "repo": "a/b",
+                    "target_kind": "branch",
+                    "target_value": "main"
+                }))
+                .unwrap();
+            assert_eq!(trig.status().as_u16(), 503);
+            assert!(
+                trig.body_mut()
+                    .read_to_string()
+                    .unwrap()
+                    .contains("DRAINING")
+            );
+
+            let d_off = agent
+                .post(&format!("{base_c}/api/v1/admin/drain"))
+                .header("Authorization", &auth)
+                .send_json(serde_json::json!({ "draining": false }))
+                .unwrap();
+            assert_eq!(d_off.status().as_u16(), 200);
+            let h_resumed: serde_json::Value = agent
+                .get(&format!("{base_c}/healthz"))
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap();
+            assert_eq!(h_resumed["draining"], false);
+        })
+        .await
+        .unwrap();
+
+        // 3. Summary masking inside *.summary.md and GET /api/v1/readonly/runs/{run_id}
+        let req = ExecuteOnceRequest {
+            repo: "local/b2-sum".to_string(),
+            trigger_source: TriggerSource::Local,
+            event_name: EventName::Push,
+            ref_name: "refs/heads/main".to_string(),
+            head_sha: "2222222222222222222222222222222222222222".to_string(),
+            checkout_sha: "2222222222222222222222222222222222222222".to_string(),
+            workflow_file: Some("summary-mask.yml".to_string()),
+            report_status: false,
+            local_repo_dir: Some(repo_dir),
+            event_payload_json: "{}".to_string(),
+            default_branch: "refs/heads/main".to_string(),
+            ..Default::default()
+        };
+        let ack = handle
+            .event_hub()
+            .external()
+            .request_wait::<_, ExecuteOnceAck>(
+                topic::RUN_EXECUTE_ONCE,
+                Destination::Component(ComponentRef::module(component_id::COORDINATOR)),
+                req,
+                MessageOptions {
+                    lane_key: Some("manual:local/b2-sum:test".to_string()),
+                    ..Default::default()
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap()
+            .wait(Duration::from_secs(10))
+            .await
+            .unwrap();
+        let mut rx = ack.outcome_rx.clone();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if rx.borrow().is_some() {
+                    break;
+                }
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("summary mask run finishes");
+
+        let run_id = ack.run_id.clone();
+        let base_c2 = base.clone();
+        tokio::task::spawn_blocking(move || {
+            let detail: serde_json::Value =
+                ureq::get(&format!("{base_c2}/api/v1/readonly/runs/{run_id}"))
+                    .config()
+                    .proxy(None)
+                    .build()
+                    .call()
+                    .unwrap()
+                    .body_mut()
+                    .read_json()
+                    .unwrap();
+            let sum_md = detail["jobs"][0]["summary_markdown"].as_str().unwrap_or("");
+            assert!(
+                sum_md.contains("***"),
+                "expected masked summary, got: {sum_md}"
+            );
+            assert!(!sum_md.contains("b2-dyn-secret-xyz"));
+        })
+        .await
+        .unwrap();
+
+        // 4. Retention sweep removes aged terminal run & log dir
+        let store = store::StateStoreService::open(&data_dir.join("state.db")).unwrap();
+        let old_ms = store::now_ms() - 20 * 86_400_000;
+        store
+            .insert_workflow_run(&actflow_proto::WorkflowRunRecord {
+                run_id: "b2-aged-run".to_string(),
+                repo: "a/b".to_string(),
+                workflow_path: "ci.yml".to_string(),
+                workflow_name: "CI".to_string(),
+                trigger_source: TriggerSource::Manual,
+                event_name: EventName::Push,
+                ref_name: "refs/heads/main".to_string(),
+                head_sha: "3".repeat(40),
+                checkout_sha: "3".repeat(40),
+                run_attempt: 1,
+                status: actflow_proto::WorkflowRunStatus::Succeeded,
+                created_at_ms: old_ms,
+                finished_at_ms: Some(old_ms),
+                ..Default::default()
+            })
+            .unwrap();
+        std::fs::create_dir_all(data_dir.join("logs/b2-aged-run")).unwrap();
+        let report = poller::run_retention_sweep(&store, &cfg);
+        assert_eq!(report.pruned_runs, 1);
+        assert!(!data_dir.join("logs/b2-aged-run").exists());
+
+        host.clear_handle();
+        let receipt = handle
+            .shutdown_checked(ShutdownOptions::graceful())
+            .await
+            .unwrap();
+        assert_eq!(receipt, ShutdownReceipt::GracefullyStopped);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

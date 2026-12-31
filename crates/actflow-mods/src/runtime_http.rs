@@ -3,6 +3,7 @@ use std::convert::Infallible;
 use std::io::{Read, SeekFrom};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -119,6 +120,7 @@ pub struct HostHandles {
     pub enable_ui_port: bool,
     /// Optional local directory for hot-reading `frontend/` assets during development (`--ui-dev-dir`).
     pub ui_dev_dir: Option<PathBuf>,
+    draining: Arc<AtomicBool>,
     bound_stub_addr: Arc<RwLock<Option<SocketAddr>>>,
     bound_ui_addr: Arc<RwLock<Option<SocketAddr>>>,
 }
@@ -131,9 +133,22 @@ impl HostHandles {
             admin_token,
             enable_ui_port,
             ui_dev_dir: None,
+            draining: Arc::new(AtomicBool::new(false)),
             bound_stub_addr: Arc::new(RwLock::new(None)),
             bound_ui_addr: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub fn draining_flag(&self) -> Arc<AtomicBool> {
+        self.draining.clone()
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Relaxed)
+    }
+
+    pub fn set_draining(&self, val: bool) {
+        self.draining.store(val, Ordering::Relaxed);
     }
 
     pub fn set_bound_addrs(&self, stub: SocketAddr, ui: Option<SocketAddr>) {
@@ -2322,7 +2337,13 @@ fn build_ui_router(state: UiAppState) -> Router {
         )
         .route("/api/v1/admin/storage", get(ui_get_storage))
         .route("/api/v1/admin/storage/prune", post(ui_prune_storage))
-        .route("/api/v1/admin/runner-config", get(ui_runner_config))
+        .route("/api/v1/admin/drain", post(ui_set_drain))
+        .route(
+            "/api/v1/admin/runner-config",
+            get(ui_runner_config)
+                .put(ui_put_runner_config)
+                .delete(ui_delete_runner_config),
+        )
         .route("/api/v1/admin/doctor", post(ui_run_doctor))
         .route("/api/v1/admin/secrets", get(ui_list_host_secrets))
         .route(
@@ -2737,6 +2758,12 @@ async fn ui_healthz(State(st): State<UiAppState>) -> Response {
         }
         None => (0, 0, false),
     };
+    let (active_runs, active_jobs) = st
+        .store
+        .acquire()
+        .ok()
+        .and_then(|s| s.active_counts().ok())
+        .unwrap_or((0, 0));
     let code = if ok {
         StatusCode::OK
     } else {
@@ -2749,7 +2776,9 @@ async fn ui_healthz(State(st): State<UiAppState>) -> Response {
             "version": env!("CARGO_PKG_VERSION"),
             "ready": ready,
             "total": total,
-            "draining": false,
+            "draining": st.host.is_draining(),
+            "active_runs": active_runs,
+            "active_jobs": active_jobs,
         })),
     )
         .into_response()
@@ -2781,8 +2810,9 @@ async fn ui_health(State(st): State<UiAppState>, headers: HeaderMap) -> Response
         orphan_repo_count: orphans.len(),
     };
 
+    let (active_runs, active_jobs) = store.active_counts().unwrap_or((0, 0));
     let guard = st.host.app_handle_slot.read().unwrap();
-    let snapshot = match guard.as_ref() {
+    let mut snapshot = match guard.as_ref() {
         Some(handle) => HealthSnapshotDto::capture(handle, storage),
         None => HealthSnapshotDto {
             name: "actflow".to_string(),
@@ -2791,6 +2821,9 @@ async fn ui_health(State(st): State<UiAppState>, headers: HeaderMap) -> Response
             ..Default::default()
         },
     };
+    snapshot.draining = st.host.is_draining();
+    snapshot.active_runs = active_runs;
+    snapshot.active_jobs = active_jobs;
     Json(snapshot).into_response()
 }
 
@@ -3326,6 +3359,17 @@ async fn ui_trigger_run(
     if let Err(resp) = check_admin_guard(&st, &headers, true) {
         return resp;
     }
+    if st.host.is_draining() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiErrorEnvelope::new(
+                "DRAINING",
+                "daemon is in drain mode; refusing new triggers",
+                true,
+            )),
+        )
+            .into_response();
+    }
     let repo = match normalize_repo_slug(&req.repo) {
         Ok(r) => r,
         Err(e) => {
@@ -3650,10 +3694,54 @@ async fn ui_prune_storage(
     Json(serde_json::json!({ "ok": true, "freed_bytes": freed })).into_response()
 }
 
-async fn ui_runner_config(State(st): State<UiAppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_admin_guard(&st, &headers, false) {
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct DrainRequest {
+    draining: Option<bool>,
+}
+
+async fn ui_set_drain(State(st): State<UiAppState>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
         return resp;
     }
+    let val = if body.is_empty() {
+        true
+    } else {
+        match serde_json::from_slice::<DrainRequest>(&body) {
+            Ok(req) => req.draining.unwrap_or(true),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ApiErrorEnvelope::new(
+                        "INVALID_JSON",
+                        format!("invalid drain request: {e}"),
+                        false,
+                    )),
+                )
+                    .into_response();
+            }
+        }
+    };
+    st.host.set_draining(val);
+    let (active_runs, active_jobs) = st
+        .store
+        .acquire()
+        .ok()
+        .and_then(|s| s.active_counts().ok())
+        .unwrap_or((0, 0));
+    Json(serde_json::json!({
+        "ok": true,
+        "draining": val,
+        "active_runs": active_runs,
+        "active_jobs": active_jobs,
+    }))
+    .into_response()
+}
+
+fn build_runner_config_payload(st: &UiAppState) -> Result<serde_json::Value, String> {
+    let data_dir = st.config.resolved_data_dir();
+    let (effective, override_active) =
+        crate::runner_store::resolve_effective_labels(&data_dir, &st.config.runner.labels)?;
     let profiles: HashMap<String, serde_json::Value> = st
         .config
         .runner
@@ -3666,15 +3754,101 @@ async fn ui_runner_config(State(st): State<UiAppState>, headers: HeaderMap) -> R
                     "shell": p.shell,
                     "extra_path": p.extra_path,
                     "inherit_host_env": p.inherit_host_env,
-                    "allow_env_keys": p.allow_env_keys
+                    "allow_env_keys": p.allow_env_keys,
+                    "isolate_tool_homes": p.isolate_tool_homes,
                 }),
             )
         })
         .collect();
-    Json(serde_json::json!({
-        "labels": st.config.runner.labels,
+    Ok(serde_json::json!({
+        "labels": effective,
+        "toml_labels": st.config.runner.labels,
+        "override_active": override_active,
         "host_profiles": profiles,
         "shims": st.config.shims
+    }))
+}
+
+async fn ui_runner_config(State(st): State<UiAppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, false) {
+        return resp;
+    }
+    match build_runner_config_payload(&st) {
+        Ok(payload) => Json(payload).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("RUNNER_OVERRIDE_ERROR", e, false)),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct UpdateRunnerConfigRequest {
+    labels: BTreeMap<String, actflow_proto::LabelRoute>,
+}
+
+async fn ui_put_runner_config(
+    State(st): State<UiAppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let req: UpdateRunnerConfigRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorEnvelope::new(
+                    "INVALID_JSON",
+                    format!("invalid runner config payload: {e}"),
+                    false,
+                )),
+            )
+                .into_response();
+        }
+    };
+    let data_dir = st.config.resolved_data_dir();
+    if let Err(e) = crate::runner_store::save_label_overrides(
+        &data_dir,
+        &req.labels,
+        &st.config.runner.host_profiles,
+    ) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorEnvelope::new("INVALID_RUNNER_CONFIG", e, false)),
+        )
+            .into_response();
+    }
+    match build_runner_config_payload(&st) {
+        Ok(payload) => Json(payload).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("RUNNER_OVERRIDE_ERROR", e, false)),
+        )
+            .into_response(),
+    }
+}
+
+async fn ui_delete_runner_config(State(st): State<UiAppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, true) {
+        return resp;
+    }
+    let data_dir = st.config.resolved_data_dir();
+    if let Err(e) = crate::runner_store::delete_label_overrides(&data_dir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorEnvelope::new("RUNNER_OVERRIDE_ERROR", e, false)),
+        )
+            .into_response();
+    }
+    Json(serde_json::json!({
+        "ok": true,
+        "override_active": false,
+        "labels": st.config.runner.labels,
     }))
     .into_response()
 }

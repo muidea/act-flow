@@ -22,6 +22,7 @@ import {
   createGlobalEnvDraft,
   createHostSecretDraft,
   createProjectDraft,
+  createRunnerRoutesDraft,
   createTriggerDraft,
   createWebhookDraft,
   environmentsListToMap,
@@ -33,6 +34,7 @@ import {
   validateGlobalEnvDraft,
   validateHostSecretDraft,
   validateProjectDraft,
+  validateRunnerRoutesDraft,
   validateTriggerDraft,
   validateWebhookDraft,
 } from '../src/drafts.js';
@@ -218,6 +220,7 @@ store.openGithubPat().token = 'ghp_ephemeral_token_123456';
 store.openHostSecret(null, 'create').value = 'ephemeral_sec';
 store.openGlobalEnv(null).key = 'TZ';
 store.openWebhook(null).token_value = 'ephemeral_wh_tok';
+store.openRunnerRoutes({ 'ubuntu-latest': { backend: 'host', profile: 'default' } }, { default: {} });
 store.openApproval({ job_run_id: 'j1', environment_name: 'prod', repo: 'a/b' }, 'approve');
 store.openPrune();
 store.getState().authToken = 'ephemeral';
@@ -228,6 +231,7 @@ assert.equal(store.getState().githubPat, null);
 assert.equal(store.getState().hostSecret, null);
 assert.equal(store.getState().globalEnv, null);
 assert.equal(store.getState().webhook, null);
+assert.equal(store.getState().runnerRoute, null);
 assert.equal(store.getState().approval, null);
 assert.equal(store.getState().prune, null);
 assert.equal(store.getState().authToken, '');
@@ -253,6 +257,23 @@ assert.equal(goodWhRes.valid, true);
 assert.equal(goodWhRes.payload.options.dispatch_immediately, 'false');
 assert.equal(goodWhRes.payload.options.workspace_hint, 'WS-123');
 assert.deepEqual(goodWhRes.payload.events, ['run.failed']);
+
+// 3d. Runner label routes draft validation
+const rrDraft = createRunnerRoutesDraft(
+  {
+    'ubuntu-latest': { backend: 'host', profile: 'default' },
+    'self-hosted': { backend: 'docker', image: 'catthehacker/ubuntu:act-24.04' },
+    'macos-latest': { backend: 'skip', skipped_as_success: true },
+  },
+  { default: {} }
+);
+const rrOk = validateRunnerRoutesDraft(rrDraft, { default: {} });
+assert.equal(rrOk.valid, true);
+assert.equal(rrOk.labels['self-hosted'].backend, 'docker');
+rrDraft.rows.push({ label: 'bad-prof', backend: 'host', profile: 'unknown', image: '', skipped_as_success: true });
+assert.equal(validateRunnerRoutesDraft(rrDraft, { default: {} }).valid, false);
+rrDraft.rows[3] = { label: 'ubuntu-latest', backend: 'docker', image: '', profile: 'default', skipped_as_success: true };
+assert.equal(validateRunnerRoutesDraft(rrDraft, { default: {} }).valid, false);
 
 // 3b. GitHub PAT draft validation
 const emptyPat = createGithubPatDraft();

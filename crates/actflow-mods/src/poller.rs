@@ -1,5 +1,6 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
 use actflow_proto::{
     EventName, ForkPrPolicy, ManagedProjectRecord, PollNowMsg, ProjectsChangedMsg, TakeoverConfig,
@@ -20,13 +21,19 @@ use crate::store::{self, StateStoreService};
 pub struct PollerFactory {
     config: Arc<TakeoverConfig>,
     trigger_head_on_init: bool,
+    draining: Arc<AtomicBool>,
 }
 
 impl PollerFactory {
-    pub fn new(config: Arc<TakeoverConfig>, trigger_head_on_init: bool) -> Self {
+    pub fn new(
+        config: Arc<TakeoverConfig>,
+        trigger_head_on_init: bool,
+        draining: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             config,
             trigger_head_on_init,
+            draining,
         }
     }
 }
@@ -40,11 +47,13 @@ impl ModuleFactory for PollerFactory {
         Ok(Box::new(PollerModule {
             config: self.config.clone(),
             trigger_head_on_init: self.trigger_head_on_init,
+            draining: self.draining.clone(),
             store: None,
             git: None,
             github: None,
             tasks: None,
             timer: None,
+            maintenance_timer: None,
         }))
     }
 }
@@ -64,11 +73,13 @@ fn poller_descriptor() -> ComponentDescriptor {
 pub struct PollerModule {
     config: Arc<TakeoverConfig>,
     trigger_head_on_init: bool,
+    draining: Arc<AtomicBool>,
     store: Option<ServiceHandle<StateStoreService>>,
     git: Option<ServiceHandle<GitPoolService>>,
     github: Option<ServiceHandle<GithubApiService>>,
     tasks: Option<TaskScheduler>,
     timer: Option<TimerHandle>,
+    maintenance_timer: Option<TimerHandle>,
 }
 
 #[async_trait]
@@ -92,6 +103,10 @@ impl Lifecycle for PollerModule {
 
     async fn begin_shutdown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
         if let Some(timer) = self.timer.take() {
+            timer.cancel();
+            let _ = timer.wait().await;
+        }
+        if let Some(timer) = self.maintenance_timer.take() {
             timer.cancel();
             let _ = timer.wait().await;
         }
@@ -155,6 +170,7 @@ impl Module for PollerModule {
         let tasks = ctx.tasks.clone();
         let external_hub = ctx.event_hub.external();
         let trigger_head_on_init = self.trigger_head_on_init;
+        let draining = self.draining.clone();
 
         let factory: TaskFactory = Arc::new(move |cancel| {
             let store = store.clone();
@@ -162,8 +178,13 @@ impl Module for PollerModule {
             let github = github.clone();
             let tasks = tasks.clone();
             let external_hub = external_hub.clone();
+            let draining = draining.clone();
             Box::pin(async move {
                 if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                if draining.load(Ordering::Relaxed) {
+                    tracing::debug!("poller skipped tick: daemon is draining");
                     return Ok(());
                 }
                 let Ok(store_lease) = store.acquire() else {
@@ -212,8 +233,159 @@ impl Module for PollerModule {
             factory,
         )?;
         self.timer = Some(timer);
+
+        if self.config.global.maintenance_interval_secs > 0 {
+            let m_store = self.store.clone().ok_or_else(|| {
+                FrameworkError::ServiceUnavailable(store::SERVICE_NAME.to_string())
+            })?;
+            let m_cfg = self.config.clone();
+            let m_factory: TaskFactory = Arc::new(move |cancel| {
+                let m_store = m_store.clone();
+                let m_cfg = m_cfg.clone();
+                Box::pin(async move {
+                    if cancel.is_cancelled() {
+                        return Ok(());
+                    }
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let Ok(store_lease) = m_store.acquire() else {
+                            return;
+                        };
+                        let report = run_retention_sweep(&store_lease, &m_cfg);
+                        if report.pruned_runs > 0
+                            || report.pruned_artifacts > 0
+                            || report.removed_work_dirs > 0
+                        {
+                            tracing::info!(
+                                pruned_runs = report.pruned_runs,
+                                pruned_artifacts = report.pruned_artifacts,
+                                removed_work_dirs = report.removed_work_dirs,
+                                "retention sweep completed"
+                            );
+                        }
+                    })
+                    .await;
+                    Ok(())
+                })
+            });
+            let m_period =
+                Duration::from_secs(self.config.global.maintenance_interval_secs.max(60));
+            self.maintenance_timer = Some(ctx.tasks.interval(
+                IntervalSpec {
+                    period: m_period,
+                    policy: TickPolicy::SkipIfRunning,
+                },
+                m_factory,
+            )?);
+        }
         Ok(())
     }
+}
+
+/// Summary counts produced by one automatic retention cleanup sweep.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RetentionSweepReport {
+    pub pruned_artifacts: usize,
+    pub pruned_runs: usize,
+    pub removed_work_dirs: usize,
+}
+
+/// Automatically purge expired/old artifacts, aged/excess terminal workflow runs (+ log dirs),
+/// and orphaned `work/<run_id>` directories older than 600s that are not active.
+pub fn run_retention_sweep(
+    store: &StateStoreService,
+    config: &TakeoverConfig,
+) -> RetentionSweepReport {
+    let data_dir = config.resolved_data_dir();
+    let mut report = RetentionSweepReport::default();
+
+    let artifact_max_age = if config.global.artifact_retention_days > 0 {
+        Some(config.global.artifact_retention_days)
+    } else {
+        None
+    };
+    match store.prune_artifacts(artifact_max_age, false) {
+        Ok(removed_arts) => {
+            report.pruned_artifacts = removed_arts.len();
+            for (rel, _) in removed_arts {
+                let path = data_dir.join(rel);
+                if path.exists()
+                    && let Err(e) = std::fs::remove_file(&path)
+                {
+                    tracing::warn!(path = %path.display(), error = %e, "failed to delete expired artifact file");
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "retention sweep failed to prune artifacts"),
+    }
+
+    match store.prune_old_runs(
+        config.global.log_retention_days,
+        config.global.max_run_history,
+    ) {
+        Ok((deleted_runs, art_rels)) => {
+            report.pruned_runs = deleted_runs.len();
+            for rel in art_rels {
+                let path = data_dir.join(rel);
+                if path.exists()
+                    && let Err(e) = std::fs::remove_file(&path)
+                {
+                    tracing::warn!(path = %path.display(), error = %e, "failed to delete pruned run artifact");
+                }
+            }
+            let logs_root = data_dir.join("logs");
+            for rid in deleted_runs {
+                let dir = logs_root.join(&rid);
+                if dir.exists()
+                    && let Err(e) = std::fs::remove_dir_all(&dir)
+                {
+                    tracing::warn!(path = %dir.display(), error = %e, "failed to remove pruned run log dir");
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "retention sweep failed to prune old runs"),
+    }
+
+    let work_root = data_dir.join("work");
+    if work_root.is_dir() {
+        let active_ids = match store.active_run_ids() {
+            Ok(ids) => ids,
+            Err(e) => {
+                tracing::warn!(error = %e, "retention sweep skipped orphan work cleanup: failed to read active runs");
+                return report;
+            }
+        };
+        let now = SystemTime::now();
+        if let Ok(entries) = std::fs::read_dir(&work_root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if active_ids.contains(name) {
+                    continue;
+                }
+                let age_ok = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mtime| now.duration_since(mtime).ok())
+                    .is_some_and(|age| age > Duration::from_secs(600));
+                if age_ok {
+                    match std::fs::remove_dir_all(&path) {
+                        Ok(()) => report.removed_work_dirs += 1,
+                        Err(e) => {
+                            tracing::warn!(path = %path.display(), error = %e, "failed to remove orphan work dir");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    report
 }
 
 struct PollerControlHandler {
@@ -531,5 +703,87 @@ async fn poll_single_project(
                 opts,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actflow_proto::{EventName, TriggerSource, WorkflowRunRecord, WorkflowRunStatus};
+    use uuid::Uuid;
+
+    #[test]
+    fn retention_sweep_cleans_aged_logs_and_orphan_work_dirs() {
+        let tmp = std::env::temp_dir().join(format!("actflow-ret-sweep-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("logs/old-run")).unwrap();
+        std::fs::write(tmp.join("logs/old-run/job.log"), "old").unwrap();
+        std::fs::create_dir_all(tmp.join("logs/active-run")).unwrap();
+        std::fs::create_dir_all(tmp.join("work/orphan-old")).unwrap();
+        std::fs::create_dir_all(tmp.join("work/active-run")).unwrap();
+
+        // Backdate mtime on work/orphan-old and work/active-run so only active status protects active-run.
+        #[cfg(unix)]
+        let aged_ok = std::process::Command::new("touch")
+            .args(["-d", "2 hours ago"])
+            .arg(tmp.join("work/orphan-old"))
+            .arg(tmp.join("work/active-run"))
+            .status()
+            .is_ok_and(|s| s.success());
+        #[cfg(not(unix))]
+        let aged_ok = false;
+
+        let store = StateStoreService::open(&tmp.join("state.db")).unwrap();
+        let now = crate::store::now_ms();
+        store
+            .insert_workflow_run(&WorkflowRunRecord {
+                run_id: "old-run".to_string(),
+                repo: "a/b".to_string(),
+                workflow_path: "ci.yml".to_string(),
+                workflow_name: "CI".to_string(),
+                trigger_source: TriggerSource::Manual,
+                event_name: EventName::Push,
+                ref_name: "refs/heads/main".to_string(),
+                head_sha: "1".repeat(40),
+                checkout_sha: "1".repeat(40),
+                run_attempt: 1,
+                status: WorkflowRunStatus::Succeeded,
+                created_at_ms: now - 20 * 86_400_000,
+                finished_at_ms: Some(now - 20 * 86_400_000),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .insert_workflow_run(&WorkflowRunRecord {
+                run_id: "active-run".to_string(),
+                repo: "a/b".to_string(),
+                workflow_path: "ci.yml".to_string(),
+                workflow_name: "CI".to_string(),
+                trigger_source: TriggerSource::Manual,
+                event_name: EventName::Push,
+                ref_name: "refs/heads/main".to_string(),
+                head_sha: "2".repeat(40),
+                checkout_sha: "2".repeat(40),
+                run_attempt: 1,
+                status: WorkflowRunStatus::Running,
+                created_at_ms: now - 20 * 86_400_000,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut cfg = TakeoverConfig::default();
+        cfg.global.data_dir = tmp.to_string_lossy().to_string();
+        cfg.global.log_retention_days = 14;
+        cfg.global.max_run_history = 100;
+        let report = run_retention_sweep(&store, &cfg);
+        assert_eq!(report.pruned_runs, 1);
+        assert!(!tmp.join("logs/old-run").exists());
+        assert!(tmp.join("logs/active-run").exists());
+        assert!(tmp.join("work/active-run").exists());
+        if aged_ok {
+            assert!(!tmp.join("work/orphan-old").exists());
+            assert_eq!(report.removed_work_dirs, 1);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

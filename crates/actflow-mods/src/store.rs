@@ -1707,6 +1707,104 @@ impl StateStoreService {
         Ok((cache_bytes.max(0) as u64, artifact_bytes.max(0) as u64))
     }
 
+    /// Return the set of currently non-terminal `run_id`s (Queued / Running).
+    pub fn active_run_ids(&self) -> Result<HashSet<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT run_id FROM workflow_runs WHERE status NOT IN ('Succeeded', 'Failed', 'Cancelled', 'Skipped')",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = HashSet::new();
+        for row in rows {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
+    /// Return `(active_runs, active_jobs)` counts for `/healthz`, `/_health`, and `/api/v1/admin/drain`.
+    pub fn active_counts(&self) -> Result<(usize, usize), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let active_runs: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM workflow_runs WHERE status NOT IN ('Succeeded', 'Failed', 'Cancelled', 'Skipped')",
+            [],
+            |r| r.get(0),
+        )?;
+        let active_jobs: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM job_runs WHERE status IN ('Preparing', 'Running')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((active_runs.max(0) as usize, active_jobs.max(0) as usize))
+    }
+
+    /// Delete terminal workflow runs older than `max_age_days` (when > 0) or outside the newest
+    /// `max_run_history` terminal runs (when > 0), cascading child tables in a transaction.
+    /// Returns `(deleted_run_ids, artifact_rel_paths)`.
+    pub fn prune_old_runs(
+        &self,
+        max_age_days: u64,
+        max_run_history: usize,
+    ) -> Result<(Vec<String>, Vec<String>), StoreError> {
+        if max_age_days == 0 && max_run_history == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let now = now_ms();
+        let cutoff = if max_age_days > 0 {
+            Some(now.saturating_sub((max_age_days as i64) * 86_400_000))
+        } else {
+            None
+        };
+
+        let mut stmt = conn.prepare(
+            "SELECT run_id, COALESCE(finished_at_ms, created_at_ms) AS ts
+             FROM workflow_runs
+             WHERE status IN ('Succeeded', 'Failed', 'Cancelled', 'Skipped')
+             ORDER BY ts DESC",
+        )?;
+        let rows: Vec<(String, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let mut to_delete = Vec::new();
+        for (idx, (rid, ts)) in rows.into_iter().enumerate() {
+            let over_count = max_run_history > 0 && idx >= max_run_history;
+            let over_age = cutoff.is_some_and(|c| ts < c);
+            if over_count || over_age {
+                to_delete.push(rid);
+            }
+        }
+        if to_delete.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let tx = conn.transaction()?;
+        let mut artifact_rels = Vec::new();
+        for rid in &to_delete {
+            {
+                let mut astmt = tx.prepare("SELECT rel_path FROM artifacts WHERE run_id = ?1")?;
+                let rels: Vec<String> = astmt
+                    .query_map(params![rid], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                artifact_rels.extend(rels);
+            }
+            tx.execute(
+                "DELETE FROM step_runs WHERE job_run_id IN (SELECT job_run_id FROM job_runs WHERE run_id = ?1)",
+                params![rid],
+            )?;
+            tx.execute(
+                "DELETE FROM environment_approvals WHERE run_id = ?1",
+                params![rid],
+            )?;
+            tx.execute("DELETE FROM artifacts WHERE run_id = ?1", params![rid])?;
+            tx.execute("DELETE FROM job_runs WHERE run_id = ?1", params![rid])?;
+            tx.execute("DELETE FROM workflow_runs WHERE run_id = ?1", params![rid])?;
+        }
+        tx.commit()?;
+        Ok((to_delete, artifact_rels))
+    }
+
     // -----------------------------------------------------------------
     // Outbound Webhook Delivery Outbox & Approval Todo Links
     // -----------------------------------------------------------------
@@ -2715,5 +2813,86 @@ mod tests {
                 "TODO-9".to_string()
             ))
         );
+    }
+
+    #[test]
+    fn prune_old_runs_preserves_active_and_removes_aged_and_excess_terminal() {
+        let store = StateStoreService::open_in_memory().unwrap();
+        let now = now_ms();
+        let mk = |rid: &str, sha_char: &str, status: WorkflowRunStatus, age_days: i64| {
+            WorkflowRunRecord {
+                run_id: rid.to_string(),
+                repo: "a/b".to_string(),
+                workflow_path: "ci.yml".to_string(),
+                workflow_name: "CI".to_string(),
+                trigger_source: TriggerSource::Manual,
+                event_name: EventName::Push,
+                ref_name: "refs/heads/main".to_string(),
+                head_sha: sha_char.repeat(40),
+                checkout_sha: sha_char.repeat(40),
+                run_attempt: 1,
+                status,
+                created_at_ms: now - age_days * 86_400_000,
+                finished_at_ms: if status.is_terminal() {
+                    Some(now - age_days * 86_400_000)
+                } else {
+                    None
+                },
+                ..Default::default()
+            }
+        };
+
+        store
+            .insert_workflow_run(&mk("active-1", "1", WorkflowRunStatus::Running, 90))
+            .unwrap();
+        store
+            .insert_workflow_run(&mk("term-newest", "2", WorkflowRunStatus::Succeeded, 1))
+            .unwrap();
+        store
+            .insert_workflow_run(&mk("term-excess", "3", WorkflowRunStatus::Failed, 2))
+            .unwrap();
+        store
+            .insert_workflow_run(&mk("term-aged", "4", WorkflowRunStatus::Cancelled, 20))
+            .unwrap();
+        store
+            .insert_job_run(&JobRunRecord {
+                job_run_id: "jr-aged".to_string(),
+                run_id: "term-aged".to_string(),
+                logical_job_id: "build".to_string(),
+                display_name: "build".to_string(),
+                runs_on_label: "ubuntu-latest".to_string(),
+                resolved_backend: BackendKind::Host,
+                status: JobRunStatus::Failed,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .insert_job_run(&JobRunRecord {
+                job_run_id: "jr-active".to_string(),
+                run_id: "active-1".to_string(),
+                logical_job_id: "build".to_string(),
+                display_name: "build".to_string(),
+                runs_on_label: "ubuntu-latest".to_string(),
+                resolved_backend: BackendKind::Host,
+                status: JobRunStatus::Running,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .create_artifact("term-aged", "jr-aged", "dist", "artifacts/dist.zip", None)
+            .unwrap();
+
+        assert_eq!(store.active_counts().unwrap(), (1, 1));
+        assert!(store.active_run_ids().unwrap().contains("active-1"));
+
+        let (deleted, art_rels) = store.prune_old_runs(14, 1).unwrap();
+        assert_eq!(deleted.len(), 2);
+        assert!(deleted.contains(&"term-aged".to_string()));
+        assert!(deleted.contains(&"term-excess".to_string()));
+        assert_eq!(art_rels, vec!["artifacts/dist.zip".to_string()]);
+        assert!(store.get_workflow_run("active-1").unwrap().is_some());
+        assert!(store.get_workflow_run("term-newest").unwrap().is_some());
+        assert!(store.get_workflow_run("term-aged").unwrap().is_none());
+        assert!(store.list_job_runs_for_run("term-aged").unwrap().is_empty());
     }
 }

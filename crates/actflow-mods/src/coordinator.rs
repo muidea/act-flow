@@ -1073,9 +1073,18 @@ impl CoordinatorLaneHandler {
                     }
                     let statuses: Vec<JobRunStatus> =
                         dep_instances.iter().map(|x| x.status).collect();
+                    let effective_labels = crate::runner_store::resolve_effective_labels(
+                        &self.config.resolved_data_dir(),
+                        &self.config.runner.labels,
+                    )
+                    .map(|(m, _)| m)
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(error = %e, "failed to load runner.override.json; falling back to takeover.toml");
+                        self.config.runner.labels.clone()
+                    });
                     let skipped_as_ok = dep_instances.iter().all(|x| {
                         matches!(
-                            self.config.runner.labels.get(&x.runs_on_label),
+                            effective_labels.get(&x.runs_on_label),
                             Some(LabelRoute::Skip {
                                 skipped_as_success: true
                             })
@@ -1530,10 +1539,17 @@ fn resolve_label_route(
     override_backend: Option<BackendKind>,
     is_fork_pr: bool,
 ) -> (BackendKind, String) {
+    let labels = crate::runner_store::resolve_effective_labels(
+        &config.resolved_data_dir(),
+        &config.runner.labels,
+    )
+    .map(|(m, _)| m)
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "failed to load runner.override.json; falling back to takeover.toml");
+        config.runner.labels.clone()
+    });
     if is_fork_pr {
-        let docker_img = config
-            .runner
-            .labels
+        let docker_img = labels
             .values()
             .find_map(|r| match r {
                 LabelRoute::Docker { image } => Some(image.clone()),
@@ -1543,7 +1559,7 @@ fn resolve_label_route(
         return (BackendKind::Docker, docker_img);
     }
     if let Some(ov) = override_backend {
-        return match (ov, config.runner.labels.get(label)) {
+        return match (ov, labels.get(label)) {
             (BackendKind::Host, Some(LabelRoute::Host { profile })) => {
                 (BackendKind::Host, profile.clone())
             }
@@ -1552,9 +1568,7 @@ fn resolve_label_route(
                 (BackendKind::Docker, image.clone())
             }
             (BackendKind::Docker, _) => {
-                let fallback_img = config
-                    .runner
-                    .labels
+                let fallback_img = labels
                     .values()
                     .find_map(|r| match r {
                         LabelRoute::Docker { image } if !image.is_empty() => Some(image.clone()),
@@ -1566,7 +1580,7 @@ fn resolve_label_route(
             (BackendKind::Skip, _) => (BackendKind::Skip, String::new()),
         };
     }
-    match config.runner.labels.get(label) {
+    match labels.get(label) {
         Some(LabelRoute::Host { profile }) => (BackendKind::Host, profile.clone()),
         Some(LabelRoute::Docker { image }) => (BackendKind::Docker, image.clone()),
         Some(LabelRoute::Skip { .. }) => (BackendKind::Skip, String::new()),

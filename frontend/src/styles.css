@@ -1794,6 +1794,13 @@ pre,
   align-items: center;
 }
 
+.rr-editor-row {
+  display: grid;
+  grid-template-columns: minmax(130px, 1fr) 110px minmax(150px, 1.4fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+
 .kv-status-pill {
   min-width: 72px;
   justify-content: center;
@@ -1996,7 +2003,8 @@ pre,
   .env-card-grid,
   .inputs-grid,
   .kv-editor-row,
-  .kv-editor-row-secret {
+  .kv-editor-row-secret,
+  .rr-editor-row {
     grid-template-columns: repeat(1, minmax(0, 1fr));
   }
 }

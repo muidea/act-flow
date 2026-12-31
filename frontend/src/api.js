@@ -166,6 +166,11 @@ export const api = {
   getStorage: () => apiRequest('/api/v1/admin/storage'),
   pruneStorage: (body) => apiRequest('/api/v1/admin/storage/prune', { method: 'POST', body }),
   getRunnerConfig: () => apiRequest('/api/v1/admin/runner-config'),
+  saveRunnerConfig: (labels) =>
+    apiRequest('/api/v1/admin/runner-config', { method: 'PUT', body: { labels } }),
+  resetRunnerConfig: () => apiRequest('/api/v1/admin/runner-config', { method: 'DELETE' }),
+  setDrainMode: (draining = true) =>
+    apiRequest('/api/v1/admin/drain', { method: 'POST', body: { draining: Boolean(draining) } }),
   runDoctor: () => apiRequest('/api/v1/admin/doctor', { method: 'POST' }),
   listHostSecrets: () => apiRequest('/api/v1/admin/secrets'),
   saveHostSecret: (key, body) =>

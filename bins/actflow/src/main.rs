@@ -67,6 +67,9 @@ enum Commands {
         /// Print the Web Console URL and `daemon.runtime.json` path (without echoing admin_token).
         #[arg(long)]
         show_url: bool,
+        /// Output machine-readable JSON on stdout.
+        #[arg(long)]
+        json: bool,
     },
     /// View or follow sanitized logs for a run.
     Logs {
@@ -77,6 +80,9 @@ enum Commands {
         follow: bool,
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Output machine-readable JSON on stdout.
+        #[arg(long)]
+        json: bool,
     },
     /// Manage local persisted cache and artifacts.
     Cache {
@@ -87,6 +93,35 @@ enum Commands {
     Doctor {
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Output machine-readable JSON on stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Trigger a workflow run on a remote or local ActFlow daemon via Bearer API.
+    Trigger(TriggerArgs),
+    /// Cancel an active workflow run on a remote or local ActFlow daemon.
+    Cancel {
+        run_id: String,
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+    /// Toggle maintenance drain mode on a remote or local ActFlow daemon.
+    Drain {
+        /// Resume normal polling and trigger intake instead of draining.
+        #[arg(long)]
+        resume: bool,
+        /// Poll `/healthz` until `active_jobs == 0 && active_runs == 0`.
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 600)]
+        timeout_secs: u64,
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+    /// Manage monitored Git projects on a remote or local ActFlow daemon.
+    Projects {
+        #[command(subcommand)]
+        action: ProjectsSubcommand,
     },
     /// Approve a job waiting on a protected Environment approval gate (Phase 2).
     Approve {
@@ -133,10 +168,104 @@ struct RunArgs {
     job: Option<String>,
     #[arg(long)]
     matrix: Option<String>,
+    /// Workflow dispatch input pair (`KEY=VALUE`, repeatable).
+    #[arg(long = "input", value_name = "KEY=VALUE")]
+    inputs: Vec<String>,
     #[arg(long)]
     backend: Option<String>,
     #[arg(long)]
     report_status: bool,
+}
+
+#[derive(Args, Clone, Debug)]
+struct RemoteArgs {
+    /// Target daemon base URL (overrides ACTFLOW_URL and daemon.runtime.json).
+    #[arg(long)]
+    url: Option<String>,
+    /// Bearer admin token (overrides ACTFLOW_ADMIN_TOKEN and daemon.runtime.json; never echoed).
+    #[arg(long)]
+    token: Option<String>,
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Output machine-readable JSON on stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Clone, Debug)]
+struct TriggerArgs {
+    #[arg(long)]
+    repo: String,
+    #[arg(long)]
+    branch: Option<String>,
+    #[arg(long)]
+    tag: Option<String>,
+    #[arg(long)]
+    sha: Option<String>,
+    #[arg(long)]
+    pr: Option<u64>,
+    #[arg(long)]
+    workflow: Option<String>,
+    #[arg(long)]
+    job: Option<String>,
+    #[arg(long = "input", value_name = "KEY=VALUE")]
+    inputs: Vec<String>,
+    #[arg(long)]
+    report_status: bool,
+    #[arg(long)]
+    idempotency_key: Option<String>,
+    #[arg(long)]
+    source: Option<String>,
+    #[arg(long)]
+    workspace_id: Option<String>,
+    #[arg(long)]
+    task_id: Option<String>,
+    #[arg(long)]
+    item_id: Option<String>,
+    #[arg(long)]
+    wait: bool,
+    #[arg(long, default_value_t = 3600)]
+    timeout_secs: u64,
+    #[command(flatten)]
+    remote: RemoteArgs,
+}
+
+#[derive(Subcommand)]
+enum ProjectsSubcommand {
+    List {
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+    Add {
+        repo: String,
+        #[arg(long = "branch")]
+        branches: Vec<String>,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long)]
+        no_prs: bool,
+        #[arg(long)]
+        disabled: bool,
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+    Remove {
+        repo: String,
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+    Toggle {
+        repo: String,
+        #[arg(long)]
+        enabled: bool,
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+    PollNow {
+        repo: String,
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
 }
 
 #[derive(Subcommand)]
@@ -166,6 +295,9 @@ enum CacheSubcommand {
         all: bool,
         #[arg(long)]
         max_age_days: Option<u64>,
+        /// Output machine-readable JSON on stdout.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -465,21 +597,33 @@ async fn dispatch(cli: Cli) -> Result<i32, String> {
             config,
             limit,
             show_url,
-        } => cmd_status(config.as_deref(), limit, show_url),
+            json,
+        } => cmd_status(config.as_deref(), limit, show_url, json),
         Commands::Logs {
             run_id,
             job,
             follow,
             config,
-        } => cmd_logs(&run_id, job.as_deref(), follow, config.as_deref()),
+            json,
+        } => cmd_logs(&run_id, job.as_deref(), follow, config.as_deref(), json),
         Commands::Cache { action } => match action {
             CacheSubcommand::Prune {
                 config,
                 all,
                 max_age_days,
-            } => cmd_cache_prune(config.as_deref(), all, max_age_days),
+                json,
+            } => cmd_cache_prune(config.as_deref(), all, max_age_days, json),
         },
-        Commands::Doctor { config } => cmd_doctor(config.as_deref()),
+        Commands::Doctor { config, json } => cmd_doctor(config.as_deref(), json),
+        Commands::Trigger(args) => cmd_trigger(args),
+        Commands::Cancel { run_id, remote } => cmd_cancel(&run_id, &remote),
+        Commands::Drain {
+            resume,
+            wait,
+            timeout_secs,
+            remote,
+        } => cmd_drain(!resume, wait, timeout_secs, &remote),
+        Commands::Projects { action } => cmd_projects(action),
         Commands::Approve {
             job_run_id,
             note,
@@ -631,6 +775,7 @@ async fn cmd_run(args: RunArgs) -> Result<i32, String> {
         }
     }
 
+    let inputs_map = parse_cli_inputs(&args.inputs)?;
     let (mode, req) = if args.local {
         let repo_dir = match args.path {
             Some(p) => p,
@@ -643,10 +788,19 @@ async fn cmd_run(args: RunArgs) -> Result<i32, String> {
             .and_then(|n| n.to_str())
             .unwrap_or("local")
             .to_string();
+        let event_name = if !inputs_map.is_empty() {
+            EventName::WorkflowDispatch
+        } else {
+            EventName::Push
+        };
+        let mut payload = serde_json::json!({ "ref": ref_name });
+        if !inputs_map.is_empty() {
+            payload["inputs"] = serde_json::json!(inputs_map);
+        }
         let req = ExecuteOnceRequest {
             repo: format!("local/{repo_name}"),
             trigger_source: TriggerSource::Local,
-            event_name: EventName::Push,
+            event_name,
             ref_name: ref_name.clone(),
             head_sha: head_sha.clone(),
             checkout_sha: head_sha,
@@ -656,7 +810,7 @@ async fn cmd_run(args: RunArgs) -> Result<i32, String> {
             backend_override,
             report_status: false,
             local_repo_dir: Some(repo_dir),
-            event_payload_json: serde_json::json!({ "ref": ref_name }).to_string(),
+            event_payload_json: payload.to_string(),
             default_branch: "refs/heads/main".to_string(),
             ..Default::default()
         };
@@ -672,7 +826,7 @@ async fn cmd_run(args: RunArgs) -> Result<i32, String> {
         } else if let Some(tag) = args.tag {
             ("tag", tag, false)
         } else if let Some(branch) = args.branch {
-            ("branch", branch, true)
+            ("branch", branch, inputs_map.is_empty())
         } else if let Some(sha) = args.sha.clone() {
             ("sha", sha, false)
         } else {
@@ -681,7 +835,9 @@ async fn cmd_run(args: RunArgs) -> Result<i32, String> {
         let mut resolved = git_helper
             .prepare_manual_target(&repo, target_kind, &target_value)
             .map_err(|e| e.to_string())?;
-        if force_push_event {
+        if !inputs_map.is_empty() && target_kind != "pr" && target_kind != "tag" {
+            resolved.event_name = EventName::WorkflowDispatch;
+        } else if force_push_event {
             resolved.event_name = EventName::Push;
         }
         if target_kind != "sha"
@@ -692,6 +848,14 @@ async fn cmd_run(args: RunArgs) -> Result<i32, String> {
                 .map_err(|e| e.to_string())?;
             resolved.head_sha = commit_sha.clone();
             resolved.checkout_sha = commit_sha;
+        }
+        let mut payload = serde_json::json!({
+            "ref": resolved.ref_name,
+            "after": resolved.head_sha,
+            "repository": { "full_name": repo }
+        });
+        if !inputs_map.is_empty() {
+            payload["inputs"] = serde_json::json!(inputs_map);
         }
         let req = ExecuteOnceRequest {
             repo: repo.clone(),
@@ -706,12 +870,7 @@ async fn cmd_run(args: RunArgs) -> Result<i32, String> {
             backend_override,
             report_status: args.report_status,
             local_repo_dir: None,
-            event_payload_json: serde_json::json!({
-                "ref": resolved.ref_name,
-                "after": resolved.head_sha,
-                "repository": { "full_name": repo }
-            })
-            .to_string(),
+            event_payload_json: payload.to_string(),
             default_branch: resolved.default_branch,
             ..Default::default()
         };
@@ -858,7 +1017,471 @@ fn format_console_url(cfg: &TakeoverConfig, bind_addr: &str) -> String {
     }
 }
 
-fn cmd_status(config_path: Option<&Path>, limit: usize, show_url: bool) -> Result<i32, String> {
+fn parse_cli_inputs(pairs: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    for raw in pairs {
+        let Some((k, v)) = raw.split_once('=') else {
+            return Err(format!("invalid --input '{raw}', expected KEY=VALUE"));
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(format!("invalid --input '{raw}', key must not be empty"));
+        }
+        map.insert(key.to_string(), v.to_string());
+    }
+    Ok(map)
+}
+
+struct RemoteCliTarget {
+    base_url: String,
+    token: Option<String>,
+}
+
+impl RemoteCliTarget {
+    fn resolve(remote: &RemoteArgs) -> Result<Self, String> {
+        let cfg = load_config_or_default(remote.config.as_deref())?;
+        let rt_info: Option<DaemonRuntimeInfo> = std::fs::read_to_string(runtime_json_path(&cfg))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+
+        let base_url = if let Some(u) = remote
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            u.trim_end_matches('/').to_string()
+        } else if let Ok(u) = std::env::var("ACTFLOW_URL")
+            && !u.trim().is_empty()
+        {
+            u.trim().trim_end_matches('/').to_string()
+        } else if let Some(info) = &rt_info {
+            format!("http://{}", daemon_connect_addr(&info.ui_addr))
+        } else if let Some(pub_url) = cfg
+            .global
+            .public_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            pub_url.trim_end_matches('/').to_string()
+        } else {
+            format!("http://{}", daemon_connect_addr(&cfg.global.ui_bind))
+        };
+
+        let token = remote
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                std::env::var(&cfg.global.admin_token_env)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                rt_info
+                    .map(|i| i.admin_token.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+
+        Ok(Self { base_url, token })
+    }
+
+    fn agent(timeout_secs: u64) -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .proxy(None)
+            .timeout_global(Some(Duration::from_secs(timeout_secs)))
+            .http_status_as_error(false)
+            .build()
+            .new_agent()
+    }
+
+    fn call_json(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+        require_auth: bool,
+    ) -> Result<(u16, String), String> {
+        if require_auth && self.token.is_none() {
+            return Err(
+                "missing admin Bearer token (pass --token, set ACTFLOW_ADMIN_TOKEN, or run on the daemon host)"
+                    .to_string(),
+            );
+        }
+        let url = format!("{}{path}", self.base_url);
+        let agent = Self::agent(15);
+        let mut resp = match method {
+            "GET" => {
+                let mut req = agent.get(&url);
+                if let Some(t) = &self.token {
+                    req = req.header("Authorization", &format!("Bearer {t}"));
+                }
+                req.call().map_err(|e| format!("request failed: {e}"))?
+            }
+            "DELETE" => {
+                let mut req = agent.delete(&url);
+                if let Some(t) = &self.token {
+                    req = req.header("Authorization", &format!("Bearer {t}"));
+                }
+                req.call().map_err(|e| format!("request failed: {e}"))?
+            }
+            "POST" => {
+                let mut req = agent.post(&url);
+                if let Some(t) = &self.token {
+                    req = req.header("Authorization", &format!("Bearer {t}"));
+                }
+                if let Some(b) = body {
+                    req.send_json(b)
+                        .map_err(|e| format!("request failed: {e}"))?
+                } else {
+                    req.send_empty()
+                        .map_err(|e| format!("request failed: {e}"))?
+                }
+            }
+            "PATCH" => {
+                let mut req = agent.patch(&url);
+                if let Some(t) = &self.token {
+                    req = req.header("Authorization", &format!("Bearer {t}"));
+                }
+                req.send_json(body.unwrap_or_else(|| serde_json::json!({})))
+                    .map_err(|e| format!("request failed: {e}"))?
+            }
+            other => return Err(format!("unsupported HTTP method {other}")),
+        };
+        let status = resp.status().as_u16();
+        let text = resp.body_mut().read_to_string().unwrap_or_default();
+        Ok((status, text))
+    }
+}
+
+fn build_remote_trigger_payload(args: &TriggerArgs) -> Result<serde_json::Value, String> {
+    let repo = actflow_proto::normalize_repo_slug(&args.repo).map_err(|e| e.to_string())?;
+    let (target_kind, target_value) = if let Some(pr) = args.pr {
+        ("pr", pr.to_string())
+    } else if let Some(tag) = &args.tag {
+        ("tag", tag.clone())
+    } else if let Some(sha) = &args.sha {
+        ("sha", sha.clone())
+    } else {
+        (
+            "branch",
+            args.branch.clone().unwrap_or_else(|| "main".to_string()),
+        )
+    };
+    let inputs = parse_cli_inputs(&args.inputs)?;
+    let mut payload = serde_json::json!({
+        "repo": repo,
+        "target_kind": target_kind,
+        "target_value": target_value,
+        "workflow": args.workflow,
+        "job": args.job,
+        "inputs": inputs,
+        "report_status": args.report_status,
+    });
+    if let Some(k) = args
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        payload["idempotency_key"] = serde_json::Value::String(k.to_string());
+    }
+    if args.source.is_some()
+        || args.workspace_id.is_some()
+        || args.task_id.is_some()
+        || args.item_id.is_some()
+    {
+        payload["external_ref"] = serde_json::json!({
+            "source": args.source.clone().unwrap_or_else(|| "cli".to_string()),
+            "workspace_id": args.workspace_id,
+            "task_id": args.task_id,
+            "item_id": args.item_id,
+        });
+    }
+    Ok(payload)
+}
+
+fn cmd_trigger(args: TriggerArgs) -> Result<i32, String> {
+    let target = RemoteCliTarget::resolve(&args.remote)?;
+    let payload = build_remote_trigger_payload(&args)?;
+    let (status, text) =
+        target.call_json("POST", "/api/v1/admin/runs/trigger", Some(payload), true)?;
+    if !(200..300).contains(&status) {
+        return Err(format!("daemon returned HTTP {status}: {text}"));
+    }
+    let val: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let run_id = val["run_id"]
+        .as_str()
+        .ok_or_else(|| format!("missing run_id in response: {text}"))?
+        .to_string();
+
+    if !args.wait {
+        if args.remote.json {
+            println!("{text}");
+        } else {
+            let dedup = val["deduplicated"].as_bool().unwrap_or(false);
+            println!(
+                "Triggered run {run_id}{}",
+                if dedup { " (deduplicated)" } else { "" }
+            );
+        }
+        return Ok(0);
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(args.timeout_secs);
+    loop {
+        let (st, body) = target.call_json(
+            "GET",
+            &format!("/api/v1/readonly/runs/{run_id}"),
+            None,
+            false,
+        )?;
+        if !(200..300).contains(&st) {
+            return Err(format!("polling run {run_id} returned HTTP {st}: {body}"));
+        }
+        let detail: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        let run_status = detail["run"]["status"].as_str().unwrap_or("Unknown");
+        if matches!(run_status, "Succeeded" | "Failed" | "Cancelled" | "Skipped") {
+            if args.remote.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "run_id": run_id,
+                        "status": run_status,
+                        "detail": detail,
+                    })
+                );
+            } else {
+                println!("Run {run_id} finished: {run_status}");
+            }
+            return Ok(if matches!(run_status, "Succeeded" | "Skipped") {
+                0
+            } else {
+                2
+            });
+        }
+        if std::time::Instant::now() >= deadline {
+            if args.remote.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "run_id": run_id,
+                        "status": run_status,
+                        "timeout": true,
+                    })
+                );
+            } else {
+                eprintln!("Timed out waiting for run {run_id} (last status: {run_status})");
+            }
+            return Ok(3);
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+fn cmd_cancel(run_id: &str, remote: &RemoteArgs) -> Result<i32, String> {
+    let target = RemoteCliTarget::resolve(remote)?;
+    let (status, text) = target.call_json(
+        "POST",
+        &format!("/api/v1/admin/runs/{run_id}/cancel"),
+        None,
+        true,
+    )?;
+    if !(200..300).contains(&status) {
+        return Err(format!("daemon returned HTTP {status}: {text}"));
+    }
+    if remote.json {
+        println!("{text}");
+    } else {
+        println!("Cancelled run {run_id}: {text}");
+    }
+    Ok(0)
+}
+
+fn cmd_drain(
+    draining: bool,
+    wait: bool,
+    timeout_secs: u64,
+    remote: &RemoteArgs,
+) -> Result<i32, String> {
+    let target = RemoteCliTarget::resolve(remote)?;
+    let (status, text) = target.call_json(
+        "POST",
+        "/api/v1/admin/drain",
+        Some(serde_json::json!({ "draining": draining })),
+        true,
+    )?;
+    if !(200..300).contains(&status) {
+        return Err(format!("daemon returned HTTP {status}: {text}"));
+    }
+    if !draining || !wait {
+        if remote.json {
+            println!("{text}");
+        } else {
+            println!("Daemon drain mode set to {draining}: {text}");
+        }
+        return Ok(0);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        let (st, h_text) = target.call_json("GET", "/healthz", None, false)?;
+        if !(200..300).contains(&st) {
+            return Err(format!("healthz probe returned HTTP {st}: {h_text}"));
+        }
+        let h: serde_json::Value = serde_json::from_str(&h_text).map_err(|e| e.to_string())?;
+        let active_jobs = h["active_jobs"].as_u64().unwrap_or(0);
+        let active_runs = h["active_runs"].as_u64().unwrap_or(0);
+        if active_jobs == 0 && active_runs == 0 {
+            if remote.json {
+                println!("{h_text}");
+            } else {
+                println!("Daemon drained cleanly (active_runs=0, active_jobs=0).");
+            }
+            return Ok(0);
+        }
+        if std::time::Instant::now() >= deadline {
+            if remote.json {
+                println!("{h_text}");
+            } else {
+                eprintln!(
+                    "Timed out waiting for drain (active_runs={active_runs}, active_jobs={active_jobs})"
+                );
+            }
+            return Ok(3);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn cmd_projects(action: ProjectsSubcommand) -> Result<i32, String> {
+    match action {
+        ProjectsSubcommand::List { remote } => {
+            let target = RemoteCliTarget::resolve(&remote)?;
+            let (st, text) = target.call_json("GET", "/api/v1/admin/projects", None, true)?;
+            if !(200..300).contains(&st) {
+                return Err(format!("daemon returned HTTP {st}: {text}"));
+            }
+            if remote.json {
+                println!("{text}");
+            } else {
+                let items: Vec<serde_json::Value> =
+                    serde_json::from_str(&text).map_err(|e| e.to_string())?;
+                for p in items {
+                    let repo = p["repo"].as_str().unwrap_or("-");
+                    let en = p["enabled"].as_bool().unwrap_or(false);
+                    println!("{repo}\tenabled={en}");
+                }
+            }
+            Ok(0)
+        }
+        ProjectsSubcommand::Add {
+            repo,
+            branches,
+            tags,
+            no_prs,
+            disabled,
+            remote,
+        } => {
+            let target = RemoteCliTarget::resolve(&remote)?;
+            let slug = actflow_proto::normalize_repo_slug(&repo).map_err(|e| e.to_string())?;
+            let eff_branches = if branches.is_empty() {
+                vec!["main".to_string(), "master".to_string()]
+            } else {
+                branches
+            };
+            let body = serde_json::json!({
+                "repo": slug,
+                "enabled": !disabled,
+                "branches": eff_branches,
+                "tags": tags,
+                "poll_prs": !no_prs,
+            });
+            let (st, text) =
+                target.call_json("POST", "/api/v1/admin/projects", Some(body), true)?;
+            if !(200..300).contains(&st) {
+                return Err(format!("daemon returned HTTP {st}: {text}"));
+            }
+            if remote.json {
+                println!("{text}");
+            } else {
+                println!("Added project {slug}");
+            }
+            Ok(0)
+        }
+        ProjectsSubcommand::Remove { repo, remote } => {
+            let target = RemoteCliTarget::resolve(&remote)?;
+            let slug = actflow_proto::normalize_repo_slug(&repo).map_err(|e| e.to_string())?;
+            let (st, text) = target.call_json(
+                "DELETE",
+                &format!("/api/v1/admin/projects/{slug}"),
+                None,
+                true,
+            )?;
+            if !(200..300).contains(&st) {
+                return Err(format!("daemon returned HTTP {st}: {text}"));
+            }
+            if remote.json {
+                println!("{text}");
+            } else {
+                println!("Removed project {slug}");
+            }
+            Ok(0)
+        }
+        ProjectsSubcommand::Toggle {
+            repo,
+            enabled,
+            remote,
+        } => {
+            let target = RemoteCliTarget::resolve(&remote)?;
+            let slug = actflow_proto::normalize_repo_slug(&repo).map_err(|e| e.to_string())?;
+            let (st, text) = target.call_json(
+                "PATCH",
+                &format!("/api/v1/admin/projects/{slug}/toggle"),
+                Some(serde_json::json!({ "enabled": enabled })),
+                true,
+            )?;
+            if !(200..300).contains(&st) {
+                return Err(format!("daemon returned HTTP {st}: {text}"));
+            }
+            if remote.json {
+                println!("{text}");
+            } else {
+                println!("Toggled project {slug}: enabled={enabled}");
+            }
+            Ok(0)
+        }
+        ProjectsSubcommand::PollNow { repo, remote } => {
+            let target = RemoteCliTarget::resolve(&remote)?;
+            let slug = actflow_proto::normalize_repo_slug(&repo).map_err(|e| e.to_string())?;
+            let (st, text) = target.call_json(
+                "POST",
+                &format!("/api/v1/admin/projects/{slug}/poll-now"),
+                None,
+                true,
+            )?;
+            if !(200..300).contains(&st) {
+                return Err(format!("daemon returned HTTP {st}: {text}"));
+            }
+            if remote.json {
+                println!("{text}");
+            } else {
+                println!("Triggered poll-now for {slug}");
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn cmd_status(
+    config_path: Option<&Path>,
+    limit: usize,
+    show_url: bool,
+    json: bool,
+) -> Result<i32, String> {
     let cfg = load_config_or_default(config_path)?;
     let rt_path = runtime_json_path(&cfg);
 
@@ -867,8 +1490,19 @@ fn cmd_status(config_path: Option<&Path>, limit: usize, show_url: bool) -> Resul
     {
         let connect_addr = daemon_connect_addr(&info.ui_addr);
         if show_url {
-            println!("Web Console: {}", format_console_url(&cfg, &info.ui_addr));
-            println!("Runtime info (0600): {}", rt_path.display());
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "online": true,
+                        "console_url": format_console_url(&cfg, &info.ui_addr),
+                        "runtime_file": rt_path.display().to_string(),
+                    })
+                );
+            } else {
+                println!("Web Console: {}", format_console_url(&cfg, &info.ui_addr));
+                println!("Runtime info (0600): {}", rt_path.display());
+            }
             return Ok(0);
         }
         let url = format!("http://{connect_addr}/_health");
@@ -882,9 +1516,27 @@ fn cmd_status(config_path: Option<&Path>, limit: usize, show_url: bool) -> Resul
             && let Ok(body) = resp.body_mut().read_to_string()
             && let Ok(snap) = serde_json::from_str::<HealthSnapshotDto>(&body)
         {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "online": true,
+                        "pid": info.pid,
+                        "ui_url": format!("http://{connect_addr}"),
+                        "health": snap,
+                    })
+                );
+                return Ok(0);
+            }
             println!(
-                "Daemon ONLINE (pid={}, ui=http://{})\nApp: {} state={} ready={} pending_ops={}",
-                info.pid, connect_addr, snap.name, snap.state, snap.ready, snap.pending_operations
+                "Daemon ONLINE (pid={}, ui=http://{})\nApp: {} state={} ready={} draining={} pending_ops={}",
+                info.pid,
+                connect_addr,
+                snap.name,
+                snap.state,
+                snap.ready,
+                snap.draining,
+                snap.pending_operations
             );
             println!(
                 "EventHub: accepted={} rejected={} queued={} | Storage: cache={}B artifacts={}B bare_repos={}B",
@@ -907,23 +1559,46 @@ fn cmd_status(config_path: Option<&Path>, limit: usize, show_url: bool) -> Resul
 
     // Offline fallback: open state.db directly
     if show_url {
-        println!(
-            "Daemon OFFLINE (configured Web Console: {} ; runtime file: {})",
-            format_console_url(&cfg, &cfg.global.ui_bind),
-            rt_path.display()
-        );
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "online": false,
+                    "console_url": format_console_url(&cfg, &cfg.global.ui_bind),
+                    "runtime_file": rt_path.display().to_string(),
+                })
+            );
+        } else {
+            println!(
+                "Daemon OFFLINE (configured Web Console: {} ; runtime file: {})",
+                format_console_url(&cfg, &cfg.global.ui_bind),
+                rt_path.display()
+            );
+        }
         return Ok(0);
     }
-    println!("Daemon OFFLINE (falling back to read-only state.db)");
     let db_path = cfg.resolved_data_dir().join("state.db");
     if !db_path.exists() {
-        println!("No local state.db found at {}", db_path.display());
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({ "online": false, "runs": [], "state_db": db_path.display().to_string() })
+            );
+        } else {
+            println!("Daemon OFFLINE (falling back to read-only state.db)");
+            println!("No local state.db found at {}", db_path.display());
+        }
         return Ok(0);
     }
     let store = StateStoreService::open(&db_path).map_err(|e| e.to_string())?;
     let runs = store
         .list_workflow_runs(None, None, None, limit)
         .map_err(|e| e.to_string())?;
+    if json {
+        println!("{}", serde_json::json!({ "online": false, "runs": runs }));
+        return Ok(0);
+    }
+    println!("Daemon OFFLINE (falling back to read-only state.db)");
     println!("Recent runs ({}):", runs.len());
     for r in runs {
         println!(
@@ -943,11 +1618,12 @@ fn cmd_logs(
     job_filter: Option<&str>,
     follow: bool,
     config_path: Option<&Path>,
+    json: bool,
 ) -> Result<i32, String> {
     let cfg = load_config_or_default(config_path)?;
 
     // When `--follow` is requested and a live daemon is running, stream real-time SSE directly.
-    if follow {
+    if follow && !json {
         let rt_path = runtime_json_path(&cfg);
         if let Ok(raw) = std::fs::read_to_string(&rt_path)
             && let Ok(info) = serde_json::from_str::<DaemonRuntimeInfo>(&raw)
@@ -971,6 +1647,7 @@ fn cmd_logs(
         return Err(format!("no jobs found for run_id '{run_id}'"));
     }
     let data_dir = cfg.resolved_data_dir();
+    let mut json_jobs = Vec::new();
     for j in jobs {
         if let Some(filter) = job_filter
             && j.logical_job_id != filter
@@ -978,16 +1655,32 @@ fn cmd_logs(
         {
             continue;
         }
-        println!(
-            "=== Job {} ({}) [{:?}] ===",
-            j.display_name, j.job_run_id, j.status
-        );
-        if let Some(rel) = j.log_rel_path {
-            let p = data_dir.join(rel);
-            if let Ok(content) = std::fs::read_to_string(&p) {
-                print!("{content}");
-            }
+        let content = j
+            .log_rel_path
+            .as_deref()
+            .and_then(|rel| std::fs::read_to_string(data_dir.join(rel)).ok())
+            .unwrap_or_default();
+        if json {
+            json_jobs.push(serde_json::json!({
+                "job_run_id": j.job_run_id,
+                "logical_job_id": j.logical_job_id,
+                "display_name": j.display_name,
+                "status": j.status.as_str(),
+                "lines": content.lines().collect::<Vec<_>>(),
+            }));
+        } else {
+            println!(
+                "=== Job {} ({}) [{:?}] ===",
+                j.display_name, j.job_run_id, j.status
+            );
+            print!("{content}");
         }
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({ "run_id": run_id, "jobs": json_jobs })
+        );
     }
     Ok(0)
 }
@@ -1097,11 +1790,25 @@ fn cmd_cache_prune(
     config_path: Option<&Path>,
     all: bool,
     max_age_days: Option<u64>,
+    json: bool,
 ) -> Result<i32, String> {
     let cfg = load_config_or_default(config_path)?;
     let db_path = cfg.resolved_data_dir().join("state.db");
     if !db_path.exists() {
-        println!("Nothing to prune (no state.db).");
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "pruned_caches": 0,
+                    "orphan_blobs": 0,
+                    "cache_freed_bytes": 0,
+                    "pruned_artifacts": 0,
+                    "artifact_freed_bytes": 0,
+                })
+            );
+        } else {
+            println!("Nothing to prune (no state.db).");
+        }
         return Ok(0);
     }
     let store = StateStoreService::open(&db_path).map_err(|e| e.to_string())?;
@@ -1131,7 +1838,18 @@ fn cmd_cache_prune(
         art_freed = art_freed.saturating_add(*sz);
     }
 
-    if orphan_cnt > 0 {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "pruned_caches": removed_caches.len(),
+                "orphan_blobs": orphan_cnt,
+                "cache_freed_bytes": cache_freed,
+                "pruned_artifacts": removed_artifacts.len(),
+                "artifact_freed_bytes": art_freed,
+            })
+        );
+    } else if orphan_cnt > 0 {
         println!(
             "Pruned {} cache entries + {} orphan blobs ({} bytes freed) and {} artifacts ({} bytes freed).",
             removed_caches.len(),
@@ -1152,7 +1870,7 @@ fn cmd_cache_prune(
     Ok(0)
 }
 
-fn cmd_doctor(config_path: Option<&Path>) -> Result<i32, String> {
+fn cmd_doctor(config_path: Option<&Path>, json: bool) -> Result<i32, String> {
     let cfg = load_config_or_default(config_path)?;
     let db_path = cfg.resolved_data_dir().join("state.db");
     let projects = if db_path.exists() {
@@ -1164,12 +1882,16 @@ fn cmd_doctor(config_path: Option<&Path>) -> Result<i32, String> {
         Vec::new()
     };
     let checks = run_doctor_checks(&cfg, &projects, None);
-    let mut any_fail = false;
-    for c in checks {
-        if c.status == "FAIL" {
-            any_fail = true;
+    let any_fail = checks.iter().any(|c| c.status == "FAIL");
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&checks).map_err(|e| e.to_string())?
+        );
+    } else {
+        for c in checks {
+            println!("[{:4}] {} — {}", c.status, c.name, c.detail);
         }
-        println!("[{:4}] {} — {}", c.status, c.name, c.detail);
     }
     Ok(if any_fail { 1 } else { 0 })
 }
@@ -1289,5 +2011,54 @@ mod tests {
             resolve_oneshot_stub_bind("172.17.0.1:9421", true),
             "172.17.0.1:0"
         );
+    }
+
+    #[test]
+    fn parse_cli_inputs_validates_pairs() {
+        let ok = parse_cli_inputs(&["target=linux".to_string(), "expr=a=b".to_string()]).unwrap();
+        assert_eq!(ok.get("target").map(String::as_str), Some("linux"));
+        assert_eq!(ok.get("expr").map(String::as_str), Some("a=b"));
+        assert!(parse_cli_inputs(&["missing_eq".to_string()]).is_err());
+        assert!(parse_cli_inputs(&["=emptykey".to_string()]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_remote_and_json_subcommands() {
+        let cli = Cli::try_parse_from([
+            "actflow",
+            "trigger",
+            "--repo",
+            "muidea/act-flow",
+            "--branch",
+            "master",
+            "--input",
+            "tag=v0.1.0-rc.5",
+            "--idempotency-key",
+            "idem-1",
+            "--workspace-id",
+            "WS-1",
+            "--wait",
+            "--json",
+            "--url",
+            "http://127.0.0.1:9420",
+        ])
+        .unwrap();
+        if let Commands::Trigger(args) = cli.command {
+            let payload = build_remote_trigger_payload(&args).unwrap();
+            assert_eq!(payload["repo"], "muidea/act-flow");
+            assert_eq!(payload["inputs"]["tag"], "v0.1.0-rc.5");
+            assert_eq!(payload["idempotency_key"], "idem-1");
+            assert_eq!(payload["external_ref"]["workspace_id"], "WS-1");
+            assert!(args.wait);
+            assert!(args.remote.json);
+        } else {
+            panic!("expected Trigger");
+        }
+
+        assert!(Cli::try_parse_from(["actflow", "drain", "--wait", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["actflow", "cancel", "run-123", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["actflow", "projects", "list", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["actflow", "status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["actflow", "doctor", "--json"]).is_ok());
     }
 }

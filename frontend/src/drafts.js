@@ -777,6 +777,72 @@ export function validateWebhookDraft(draft) {
   };
 }
 
+export function createRunnerRoutesDraft(labelsMap = {}, hostProfiles = {}) {
+  const profileNames = Object.keys(hostProfiles || {});
+  const defaultProfile = profileNames.includes('default') ? 'default' : profileNames[0] || 'default';
+  const rows = Object.entries(labelsMap || {}).map(([label, route]) => ({
+    label,
+    backend: route?.backend || 'host',
+    profile: route?.profile || defaultProfile,
+    image: route?.image || '',
+    skipped_as_success: route?.skipped_as_success !== undefined ? Boolean(route.skipped_as_success) : true,
+  }));
+  return {
+    rows: rows.length
+      ? rows
+      : [{ label: 'ubuntu-latest', backend: 'host', profile: defaultProfile, image: '', skipped_as_success: true }],
+    profileNames: profileNames.length ? profileNames : ['default'],
+    saving: false,
+    errors: [],
+  };
+}
+
+export function validateRunnerRoutesDraft(draft, hostProfiles = {}) {
+  const errors = [];
+  const rows = Array.isArray(draft?.rows) ? draft.rows : [];
+  if (!rows.length) {
+    return { valid: false, errors: ['至少保留一条 runs-on 标签路由'], labels: {} };
+  }
+  const knownProfiles = Object.keys(hostProfiles || {});
+  const labels = {};
+  for (let i = 0; i < rows.length; i += 1) {
+    const r = rows[i] || {};
+    const lbl = String(r.label || '').trim();
+    if (!lbl) {
+      errors.push(`第 ${i + 1} 行标签名不能为空`);
+      continue;
+    }
+    if (lbl.length > 128) {
+      errors.push(`标签 "${lbl}" 长度不能超过 128`);
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(labels, lbl)) {
+      errors.push(`标签 "${lbl}" 重复`);
+      continue;
+    }
+    if (r.backend === 'host') {
+      const prof = String(r.profile || '').trim();
+      if (!prof) {
+        errors.push(`标签 "${lbl}"：Host Profile 不能为空`);
+      } else if (knownProfiles.length && !knownProfiles.includes(prof)) {
+        errors.push(`标签 "${lbl}"：未知 Host Profile "${prof}"`);
+      }
+      labels[lbl] = { backend: 'host', profile: prof };
+    } else if (r.backend === 'docker') {
+      const img = String(r.image || '').trim();
+      if (!img) {
+        errors.push(`标签 "${lbl}"：Docker 镜像不能为空`);
+      }
+      labels[lbl] = { backend: 'docker', image: img };
+    } else if (r.backend === 'skip') {
+      labels[lbl] = { backend: 'skip', skipped_as_success: Boolean(r.skipped_as_success) };
+    } else {
+      errors.push(`标签 "${lbl}"：不支持的后端类型 "${r.backend}"`);
+    }
+  }
+  return { valid: errors.length === 0, errors, labels };
+}
+
 export function createDraftStore() {
   let state = {
     project: null,
@@ -787,6 +853,7 @@ export function createDraftStore() {
     hostSecret: null,
     globalEnv: null,
     webhook: null,
+    runnerRoute: null,
     authToken: '',
     authError: '',
     confirmPurgeBareRepo: false,
@@ -827,6 +894,10 @@ export function createDraftStore() {
       state.webhook = createWebhookDraft(existing);
       return state.webhook;
     },
+    openRunnerRoutes(labelsMap, hostProfiles) {
+      state.runnerRoute = createRunnerRoutesDraft(labelsMap, hostProfiles);
+      return state.runnerRoute;
+    },
     resetAll() {
       state = {
         project: null,
@@ -837,6 +908,7 @@ export function createDraftStore() {
         hostSecret: null,
         globalEnv: null,
         webhook: null,
+        runnerRoute: null,
         authToken: '',
         authError: '',
         confirmPurgeBareRepo: false,

@@ -47,7 +47,31 @@ pub struct GlobalConfig {
     pub ui_public_readonly: bool,
     pub cache_max_bytes: u64,
     pub action_ref_ttl_secs: u64,
+    #[serde(default = "default_log_retention_days")]
+    pub log_retention_days: u64,
+    #[serde(default = "default_artifact_retention_days")]
+    pub artifact_retention_days: u64,
+    #[serde(default = "default_max_run_history")]
+    pub max_run_history: usize,
+    #[serde(default = "default_maintenance_interval_secs")]
+    pub maintenance_interval_secs: u64,
     pub recovery_policy: RecoveryPolicy,
+}
+
+fn default_log_retention_days() -> u64 {
+    14
+}
+
+fn default_artifact_retention_days() -> u64 {
+    30
+}
+
+fn default_max_run_history() -> usize {
+    500
+}
+
+fn default_maintenance_interval_secs() -> u64 {
+    3600
 }
 
 impl Default for GlobalConfig {
@@ -65,6 +89,10 @@ impl Default for GlobalConfig {
             ui_public_readonly: true,
             cache_max_bytes: 20 * 1024 * 1024 * 1024,
             action_ref_ttl_secs: 3600,
+            log_retention_days: default_log_retention_days(),
+            artifact_retention_days: default_artifact_retention_days(),
+            max_run_history: default_max_run_history(),
+            maintenance_interval_secs: default_maintenance_interval_secs(),
             recovery_policy: RecoveryPolicy::MarkFailed,
         }
     }

@@ -737,6 +737,8 @@ impl WorkerConcurrentHandler {
                 .await;
 
             let (step_status, exit_code, step_outputs, err_msg) = step_res;
+            // Mask any secrets (including dynamic `::add-mask::`) written directly to $GITHUB_STEP_SUMMARY.
+            sanitize_summary_file(&summary_path, &sink.pipeline.masker);
             if let Some(sid) = &step.id {
                 steps_outputs.insert(
                     sid.clone(),
@@ -832,6 +834,9 @@ impl WorkerConcurrentHandler {
                 finished_at_ms: Some(now_ms()),
             });
         }
+
+        // Unconditional summary redaction after LIFO post steps
+        sanitize_summary_file(&summary_path, &sink.pipeline.masker);
 
         // Evaluate declared `jobs.<id>.outputs`
         let final_ctx = build_step_expr_ctx(
@@ -2150,6 +2155,42 @@ fn ensure_stub_host_in_no_proxy(
     env.insert("no_proxy".to_string(), merged);
 }
 
+/// Redact registered secrets (static, managed, PAT, runtime token, and dynamic `::add-mask::`)
+/// inside `$GITHUB_STEP_SUMMARY` (`*.summary.md`) atomically while preserving line endings.
+fn sanitize_summary_file(summary_path: &Path, masker: &SecretMasker) {
+    if !summary_path.is_file() {
+        return;
+    }
+    let Ok(raw) = std::fs::read_to_string(summary_path) else {
+        return;
+    };
+    let mut masked = String::with_capacity(raw.len());
+    for segment in raw.split_inclusive('\n') {
+        if let Some(line) = segment.strip_suffix('\n') {
+            if let Some(cr_line) = line.strip_suffix('\r') {
+                masked.push_str(&masker.mask_line(cr_line));
+                masked.push_str("\r\n");
+            } else {
+                masked.push_str(&masker.mask_line(line));
+                masked.push('\n');
+            }
+        } else {
+            masked.push_str(&masker.mask_line(segment));
+        }
+    }
+    if masked != raw {
+        let tmp = summary_path.with_extension("md.tmp");
+        if std::fs::write(&tmp, masked.as_bytes()).is_ok() {
+            if std::fs::rename(&tmp, summary_path).is_err() {
+                let _ = std::fs::write(summary_path, masked.as_bytes());
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::write(summary_path, masked.as_bytes());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2355,6 +2396,25 @@ mod tests {
             Some(tmp.join("tool_cache/cargo_home").to_string_lossy().as_ref())
         );
         assert!(tmp.join("tool_cache/cargo_home").is_dir());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sanitize_summary_file_masks_static_and_dynamic_secrets() {
+        let tmp = std::env::temp_dir().join(format!("actflow-sum-mask-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let summary_path = tmp.join("job.summary.md");
+        std::fs::write(
+            &summary_path,
+            "user=muidea\r\ntoken=ghp_dynamic_123456\nno newline muidea",
+        )
+        .unwrap();
+        let mut masker = SecretMasker::new();
+        masker.register_secret("muidea");
+        masker.register_secret("ghp_dynamic_123456");
+        sanitize_summary_file(&summary_path, &masker);
+        let out = std::fs::read_to_string(&summary_path).unwrap();
+        assert_eq!(out, "user=***\r\ntoken=***\nno newline ***");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

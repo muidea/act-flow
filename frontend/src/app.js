@@ -25,6 +25,7 @@ import {
   validateGlobalEnvDraft,
   validateHostSecretDraft,
   validateProjectDraft,
+  validateRunnerRoutesDraft,
   validateTriggerDraft,
   validateWebhookDraft,
 } from './drafts.js';
@@ -241,6 +242,13 @@ function renderChrome() {
       ? '服务端已开启 ui_readonly = true：全局锁定为只读观测模式。'
       : '当前处于只读观测态：可浏览运行记录、实时日志与只读分享链接；点击右上角“解锁管理态”输入 admin_token 后启用维护与审批。';
     dom.globalBanner.innerHTML = `<span>${escapeHtml(note)}</span>`;
+  } else if (state.overview && state.overview.draining) {
+    dom.globalBanner.className = 'global-banner is-warn';
+    const resumeBtn = isWritable()
+      ? '<button type="button" class="btn btn-xs btn-primary" data-action="toggle-drain" data-draining="false">恢复调度</button>'
+      : '';
+    dom.globalBanner.innerHTML =
+      `<span><strong>维护排空模式已启用</strong>：暂停自动轮询与新 Run 触发（活跃 Run: ${escapeHtml(state.overview.active_runs ?? 0)} / Job: ${escapeHtml(state.overview.active_jobs ?? 0)}）。</span>${resumeBtn}`;
   } else {
     dom.globalBanner.className = 'global-banner is-hidden';
     dom.globalBanner.innerHTML = '';
@@ -1317,13 +1325,17 @@ function renderDoctorHtml() {
           )
           .join('');
 
+  const draining = Boolean(state.overview && state.overview.draining);
+  const overrideActive = Boolean(state.runnerConfig && state.runnerConfig.override_active);
+
   return `
     <div class="page-header">
       <div>
         <h1 class="page-title">环境诊断、Host Profile 与标签路由</h1>
-        <p class="page-desc">展示只读凭据摘要、Host Profile 工具链配置及按 FAIL → WARN → PASS 排序的巡检结果。</p>
+        <p class="page-desc">展示只读凭据摘要、Host Profile 工具链配置、热生效 Runner 标签路由覆盖、维护排空开关及巡检结果。</p>
       </div>
       <div class="action-group">
+        ${isWritable() ? `<button type="button" class="btn ${draining ? 'btn-primary' : 'btn-danger'}" data-action="toggle-drain" data-draining="${draining ? 'false' : 'true'}">${draining ? '恢复调度' : '进入维护排空'}</button>` : ''}
         ${isWritable() ? `<button type="button" class="btn btn-primary" data-action="run-doctor" ${state.doctorRunning ? 'disabled' : ''}>${state.doctorRunning ? '巡检中...' : '重新运行巡检'}</button>` : ''}
       </div>
     </div>
@@ -1348,7 +1360,16 @@ function renderDoctorHtml() {
     </section>
 
     <section class="panel">
-      <div class="panel-header"><h2 class="panel-title">Runner 标签路由表（只读）</h2></div>
+      <div class="panel-header">
+        <div>
+          <h2 class="panel-title">Runner 标签路由表 ${overrideActive ? '<span class="tag tag-warn">UI 覆盖生效</span>' : '<span class="tag">TOML 默认</span>'}</h2>
+          <div class="panel-subtitle">支持热覆盖 <code>runner.override.json</code>，保存后立即影响后续调度</div>
+        </div>
+        <div class="action-group">
+          <button type="button" class="btn btn-sm" data-action="open-runner-routes-modal" ${!isWritable() ? 'disabled' : ''}>编辑标签路由</button>
+          ${overrideActive ? `<button type="button" class="btn btn-sm btn-danger" data-action="reset-runner-routes" ${!isWritable() ? 'disabled' : ''}>恢复 TOML 默认</button>` : ''}
+        </div>
+      </div>
       <div class="table-wrap"><table class="data-table"><thead><tr><th>runs-on 标签</th><th>后端</th><th>目标配置</th></tr></thead><tbody>${labelRows}</tbody></table></div>
     </section>
 
@@ -1759,6 +1780,11 @@ function openModal(kind, payload, triggerEl) {
   } else if (kind === 'webhook') {
     const existing = payload?.id ? state.webhooks.find((w) => w.id === payload.id) : null;
     state.draftStore.openWebhook(existing);
+  } else if (kind === 'runner-routes') {
+    state.draftStore.openRunnerRoutes(
+      state.runnerConfig?.labels || {},
+      state.runnerConfig?.host_profiles || {}
+    );
   }
 
   renderModalContent();
@@ -2428,6 +2454,47 @@ function renderModalContent() {
     return;
   }
 
+  if (kind === 'runner-routes') {
+    const d = dState.runnerRoute;
+    if (!d) return;
+    dom.modalTitle.textContent = '编辑 Runner 标签路由（热生效覆盖）';
+    const errsHtml = d.errors.length
+      ? `<div class="inline-alert is-danger"><span>${escapeHtml(d.errors.join('；'))}</span></div>`
+      : '';
+    const rowsHtml = d.rows
+      .map((r, idx) => {
+        const targetHtml =
+          r.backend === 'host'
+            ? `<select class="select" data-rr-idx="${idx}" data-rr-field="profile">
+                ${d.profileNames.map((pn) => `<option value="${escapeHtml(pn)}" ${r.profile === pn ? 'selected' : ''}>${escapeHtml(pn)}</option>`).join('')}
+               </select>`
+            : r.backend === 'docker'
+              ? `<input type="text" class="input mono" data-rr-idx="${idx}" data-rr-field="image" value="${escapeHtml(r.image)}" placeholder="catthehacker/ubuntu:act-24.04">`
+              : `<label class="checkbox-row"><input type="checkbox" data-rr-idx="${idx}" data-rr-field="skipped_as_success" ${r.skipped_as_success ? 'checked' : ''}><span>视为成功</span></label>`;
+        return `
+          <div class="rr-editor-row">
+            <input type="text" class="input mono" data-rr-idx="${idx}" data-rr-field="label" value="${escapeHtml(r.label)}" placeholder="ubuntu-latest">
+            <select class="select" data-rr-idx="${idx}" data-rr-field="backend">
+              <option value="host" ${r.backend === 'host' ? 'selected' : ''}>host</option>
+              <option value="docker" ${r.backend === 'docker' ? 'selected' : ''}>docker</option>
+              <option value="skip" ${r.backend === 'skip' ? 'selected' : ''}>skip</option>
+            </select>
+            ${targetHtml}
+            <button type="button" class="btn btn-xs btn-danger" data-action="remove-runner-route-row" data-idx="${idx}">删除</button>
+          </div>`;
+      })
+      .join('');
+    dom.modalBody.innerHTML = `
+      ${errsHtml}
+      <div class="credentials-notice-bar">保存后写入 <code>&lt;data_dir&gt;/runner.override.json</code>，完整替换当前生效标签映射（可随时点击“恢复 TOML 默认”回滚）。</div>
+      <div class="kv-editor-list">${rowsHtml}</div>
+      <div><button type="button" class="btn btn-sm" data-action="add-runner-route-row">+ 添加标签路由</button></div>`;
+    dom.modalFooter.innerHTML =
+      '<button type="button" class="btn" data-action="close-modal">取消</button>' +
+      `<button type="button" class="btn btn-primary" data-action="submit-runner-routes" ${d.saving ? 'disabled' : ''}>${d.saving ? '保存中…' : '保存并热生效'}</button>`;
+    return;
+  }
+
   if (kind === 'export-toml') {
     dom.modalTitle.textContent = '导出 takeover.toml 快照';
     dom.modalBody.innerHTML = `<pre class="code-block" id="toml-export-pre">${escapeHtml(state.modal.tomlText)}</pre>`;
@@ -2779,6 +2846,30 @@ async function submitActiveModal() {
         renderModalContent();
       }
     }
+  } else if (kind === 'runner-routes') {
+    const draft = dState.runnerRoute;
+    if (!draft || draft.saving) return;
+    const res = validateRunnerRoutesDraft(draft, state.runnerConfig?.host_profiles || {});
+    if (!res.valid) {
+      draft.errors = res.errors;
+      renderModalContent();
+      return;
+    }
+    draft.saving = true;
+    draft.errors = [];
+    renderModalContent();
+    try {
+      await api.saveRunnerConfig(res.labels);
+      closeModal();
+      toast('Runner 标签路由覆盖已保存并热生效');
+      await refreshAll();
+    } catch (err) {
+      if (state.modal.open && state.modal.kind === 'runner-routes' && state.draftStore.getState().runnerRoute === draft) {
+        draft.saving = false;
+        draft.errors = [err.message];
+        renderModalContent();
+      }
+    }
   }
 }
 
@@ -2812,6 +2903,14 @@ document.addEventListener('input', (ev) => {
   if (el.dataset.logSearch) {
     state.drawer.logSearch = el.value;
     rerenderDrawerLogStream();
+    return;
+  }
+  if (el.dataset.rrIdx != null && el.dataset.rrField) {
+    const rr = state.draftStore.getState().runnerRoute;
+    const row = rr?.rows?.[Number(el.dataset.rrIdx)];
+    if (row) {
+      row[el.dataset.rrField] = el.value;
+    }
     return;
   }
   if (el.dataset.kvKind && el.dataset.kvIdx != null && el.dataset.kvField) {
@@ -2894,6 +2993,14 @@ document.addEventListener('change', (ev) => {
     if (reg) reg.innerHTML = renderStorageTableInner();
     return;
   }
+  if (el.dataset.rrIdx != null && el.dataset.rrField) {
+    const rr = state.draftStore.getState().runnerRoute;
+    const row = rr?.rows?.[Number(el.dataset.rrIdx)];
+    if (row) {
+      row[el.dataset.rrField] = el.value;
+    }
+    return;
+  }
   if (el.dataset.kvKind && el.dataset.kvIdx != null && el.dataset.kvField) {
     const pDraft = state.draftStore.getState().project;
     const idx = Number(el.dataset.kvIdx);
@@ -2906,6 +3013,21 @@ document.addEventListener('change', (ev) => {
           const st = getSecretRefStatus(el.value);
           badgeEl.textContent = st.label;
           badgeEl.className = `${st.cls} kv-status-pill`;
+        }
+      }
+    }
+    return;
+  }
+  if (el.dataset.rrIdx != null && el.dataset.rrField) {
+    const rr = state.draftStore.getState().runnerRoute;
+    const row = rr?.rows?.[Number(el.dataset.rrIdx)];
+    if (row) {
+      if (el.dataset.rrField === 'skipped_as_success') {
+        row.skipped_as_success = el.checked;
+      } else {
+        row[el.dataset.rrField] = el.value;
+        if (el.dataset.rrField === 'backend') {
+          renderModalContent();
         }
       }
     }
@@ -3571,6 +3693,58 @@ document.addEventListener('click', async (ev) => {
       try {
         await api.replayWebhookDelivery(deliveryId);
         toast('已重新入队，将在数秒内重试投递');
+        await refreshAll();
+      } catch (err) {
+        toast(err.message, true);
+      }
+      break;
+    }
+    case 'open-runner-routes-modal':
+      if (isWritable()) openModal('runner-routes', null, el);
+      break;
+    case 'add-runner-route-row': {
+      const rr = state.draftStore.getState().runnerRoute;
+      if (rr) {
+        rr.rows.push({
+          label: '',
+          backend: 'host',
+          profile: rr.profileNames[0] || 'default',
+          image: '',
+          skipped_as_success: true,
+        });
+        renderModalContent();
+      }
+      break;
+    }
+    case 'remove-runner-route-row': {
+      const rr = state.draftStore.getState().runnerRoute;
+      const idx = Number(el.dataset.idx);
+      if (rr && Number.isInteger(idx)) {
+        rr.rows.splice(idx, 1);
+        renderModalContent();
+      }
+      break;
+    }
+    case 'submit-runner-routes':
+      await submitActiveModal();
+      break;
+    case 'reset-runner-routes': {
+      if (!isWritable()) return;
+      try {
+        await api.resetRunnerConfig();
+        toast('已恢复 takeover.toml 默认标签路由');
+        await refreshAll();
+      } catch (err) {
+        toast(err.message, true);
+      }
+      break;
+    }
+    case 'toggle-drain': {
+      if (!isWritable()) return;
+      const wantDrain = el.dataset.draining === 'true';
+      try {
+        await api.setDrainMode(wantDrain);
+        toast(wantDrain ? '已进入维护排空模式（拒绝新触发并暂停轮询）' : '已恢复正常调度');
         await refreshAll();
       } catch (err) {
         toast(err.message, true);

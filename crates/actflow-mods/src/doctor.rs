@@ -123,9 +123,15 @@ pub fn run_doctor_checks(
     }
 
     // 3. Docker connectivity, in-image `node` check & container `/_probe` bridge check
-    let mut docker_images: Vec<&str> = config
-        .runner
-        .labels
+    let data_dir = config.resolved_data_dir();
+    let effective_labels =
+        crate::runner_store::resolve_effective_labels(&data_dir, &config.runner.labels)
+            .map(|(m, _)| m)
+            .unwrap_or_else(|e| {
+                checks.push(DoctorCheckDto::new("Runner 标签覆盖文件校验", "FAIL", e));
+                config.runner.labels.clone()
+            });
+    let mut docker_images: Vec<&str> = effective_labels
         .values()
         .filter_map(|r| match r {
             LabelRoute::Docker { image } => Some(image.as_str()),
@@ -212,7 +218,7 @@ pub fn run_doctor_checks(
         }
     }
 
-    // 4. Stub bind reachability & live container `/_probe` check
+    // 4. Stub bind reachability & live container `/_probe` check (supports both Daemon and CLI modes)
     if let Some(addr) = stub_addr {
         if !docker_images.is_empty() && addr.ip().is_loopback() {
             checks.push(DoctorCheckDto::new(
@@ -259,13 +265,26 @@ pub fn run_doctor_checks(
                         "内部协议桩已监听 {addr}（探测镜像缺少 curl/node，已跳过主动容器探针）"
                     ),
                 )),
-                _ => checks.push(DoctorCheckDto::new(
+                Ok(o) => {
+                    let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    let snippet = if stderr.is_empty() {
+                        String::new()
+                    } else {
+                        format!("（{}）", stderr.lines().last().unwrap_or(&stderr))
+                    };
+                    checks.push(DoctorCheckDto::new(
+                        "内部 Runtime Stub 绑定与容器网桥检查",
+                        "WARN",
+                        format!(
+                            "容器侧未能访问 http://host.docker.internal:{}/_probe{snippet}；请放通 docker0 -> host.docker.internal（如 `sudo ufw allow in on docker0 to any proto tcp` 或检查 iptables INPUT），并确认 stub_bind = \"0.0.0.0:0\"",
+                            addr.port()
+                        ),
+                    ));
+                }
+                Err(e) => checks.push(DoctorCheckDto::new(
                     "内部 Runtime Stub 绑定与容器网桥检查",
                     "WARN",
-                    format!(
-                        "容器侧未能访问 http://host.docker.internal:{}/_probe，请检查宿主机防火墙或 docker0 网桥配置",
-                        addr.port()
-                    ),
+                    format!("无法执行容器网桥探针（{e}）；请检查 Docker 权限及 docker0 防火墙规则"),
                 )),
             }
         } else {
@@ -275,10 +294,54 @@ pub fn run_doctor_checks(
                 format!("内部协议桩已就绪：{addr}"),
             ));
         }
+    } else if !docker_images.is_empty() {
+        let configured_bind = config.global.stub_bind.trim();
+        let bind_host = configured_bind
+            .parse::<SocketAddr>()
+            .map(|s| s.ip().is_loopback())
+            .unwrap_or_else(|_| {
+                let lower = configured_bind.to_ascii_lowercase();
+                lower.starts_with("127.")
+                    || lower.starts_with("localhost:")
+                    || lower.starts_with("[::1]:")
+            });
+        if bind_host {
+            checks.push(DoctorCheckDto::new(
+                "内部 Runtime Stub 绑定与容器网桥检查",
+                "WARN",
+                format!(
+                    "stub_bind 当前配置为回环地址 {configured_bind}，Docker 容器无法访问 host.docker.internal；建议改为 \"0.0.0.0:0\" 或 docker0 网桥 IP"
+                ),
+            ));
+        } else if let Some(img) = local_probe_image {
+            match probe_cli_docker_bridge(configured_bind, img) {
+                Ok(port) => checks.push(DoctorCheckDto::new(
+                    "内部 Runtime Stub 绑定与容器网桥检查",
+                    "PASS",
+                    format!(
+                        "CLI 临时探针监听 {configured_bind} (port {port})，容器内访问 host.docker.internal:{port}/_probe 实测连通"
+                    ),
+                )),
+                Err(msg) => checks.push(DoctorCheckDto::new(
+                    "内部 Runtime Stub 绑定与容器网桥检查",
+                    "WARN",
+                    format!(
+                        "CLI 临时网桥探针失败：{msg}；请放通 docker0 -> host.docker.internal（如 `sudo ufw allow in on docker0 to any proto tcp` 或检查 iptables INPUT）并确认 stub_bind = \"0.0.0.0:0\""
+                    ),
+                )),
+            }
+        } else {
+            checks.push(DoctorCheckDto::new(
+                "内部 Runtime Stub 绑定与容器网桥检查",
+                "PASS",
+                format!(
+                    "stub_bind 配置为 {configured_bind}（未拉取本地 Docker 镜像，跳过临时容器探针）"
+                ),
+            ));
+        }
     }
 
     // 5. GitHub PAT presence (Web UI managed override or host env) & live API / scope verification
-    let data_dir = config.resolved_data_dir();
     match crate::pat_store::resolve_github_pat_with_source(&data_dir, &config.github.token_env) {
         Some((token, source)) => {
             let source_label = if source == "ui_override" {
@@ -368,6 +431,77 @@ pub fn run_doctor_checks(
     checks.push(secret_check);
 
     checks
+}
+
+/// Bind a short-lived HTTP 200 listener on `configured_bind` and verify Docker container access to `/_probe`.
+fn probe_cli_docker_bridge(configured_bind: &str, image: &str) -> Result<u16, String> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind(configured_bind)
+        .map_err(|e| format!("failed to bind {configured_bind}: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("failed to read local addr: {e}"))?
+        .port();
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("failed to set nonblocking: {e}"))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !stop_bg.load(Ordering::Relaxed) && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                    let _ = stream.flush();
+                    break;
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let probe_cmd = format!(
+        "if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 3 http://host.docker.internal:{port}/_probe >/dev/null; \
+         elif command -v node >/dev/null 2>&1; then node -e \"fetch('http://host.docker.internal:{port}/_probe').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\"; \
+         else exit 2; fi"
+    );
+    let out = Command::new("docker")
+        .args([
+            "run",
+            "--rm",
+            "--add-host=host.docker.internal:host-gateway",
+            "--entrypoint",
+            "",
+            image,
+            "sh",
+            "-c",
+            &probe_cmd,
+        ])
+        .output();
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    match out {
+        Ok(o) if o.status.success() || o.status.code() == Some(2) => Ok(port),
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            let last = stderr.lines().last().unwrap_or("unreachable");
+            Err(format!("container probe exited with {}: {last}", o.status))
+        }
+        Err(e) => Err(format!("docker run failed: {e}")),
+    }
 }
 
 #[cfg(test)]
@@ -469,5 +603,27 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_non_exec);
         let _ = std::fs::remove_dir_all(&dir_exec);
+    }
+
+    #[test]
+    fn cli_doctor_warns_when_docker_route_uses_loopback_stub_bind() {
+        let tmp = std::env::temp_dir().join(format!("actflow-doc-loop-{}", Uuid::new_v4()));
+        let mut cfg = TakeoverConfig::default();
+        cfg.global.data_dir = tmp.to_string_lossy().to_string();
+        cfg.global.stub_bind = "127.0.0.1:0".to_string();
+        cfg.runner.labels.insert(
+            "ubuntu-latest".to_string(),
+            LabelRoute::Docker {
+                image: "actflow-nonexistent-probe:latest".to_string(),
+            },
+        );
+        let checks = run_doctor_checks(&cfg, &[], None);
+        let bridge = checks
+            .iter()
+            .find(|c| c.name.contains("网桥检查"))
+            .expect("bridge check present");
+        assert_eq!(bridge.status, "WARN");
+        assert!(bridge.detail.contains("0.0.0.0:0"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
