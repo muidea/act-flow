@@ -140,7 +140,10 @@ pre,
 }
 
 .brand-icon {
-  color: var(--accent);
+  display: block;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
   flex-shrink: 0;
 }
 

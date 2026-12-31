@@ -68,6 +68,9 @@ const STYLES_CSS: &str = include_str!("../../../frontend/src/styles.css");
 const API_JS: &str = include_str!("../../../frontend/src/api.js");
 const DRAFTS_JS: &str = include_str!("../../../frontend/src/drafts.js");
 const APP_JS: &str = include_str!("../../../frontend/src/app.js");
+const FAVICON_SVG: &[u8] = include_bytes!("../../../frontend/assets/favicon.svg");
+const FAVICON_ICO: &[u8] = include_bytes!("../../../frontend/assets/favicon.ico");
+const APPLE_TOUCH_ICON_PNG: &[u8] = include_bytes!("../../../frontend/assets/apple-touch-icon.png");
 
 /// Sanitized real-time log line pushed over `LogHub`.
 #[derive(Clone, Debug)]
@@ -2247,6 +2250,12 @@ fn build_ui_router(state: UiAppState) -> Router {
         // Embedded zero-inline CSP frontend SPA
         .route("/", get(serve_index))
         .route("/runs/{run_id}", get(serve_index))
+        .route("/favicon.ico", get(serve_favicon_ico))
+        .route("/favicon.svg", get(serve_favicon_svg))
+        .route("/apple-touch-icon.png", get(serve_apple_touch_icon))
+        .route("/assets/favicon.svg", get(serve_favicon_svg))
+        .route("/assets/favicon.ico", get(serve_favicon_ico))
+        .route("/assets/apple-touch-icon.png", get(serve_apple_touch_icon))
         .route("/assets/styles.css", get(serve_styles))
         .route("/assets/api.js", get(serve_api_js))
         .route("/assets/drafts.js", get(serve_drafts_js))
@@ -2346,6 +2355,49 @@ fn static_asset_body(
         .header("X-Content-Type-Options", "nosniff")
         .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn static_binary_asset_body(
+    st: &UiAppState,
+    rel_path: &str,
+    content_type: &'static str,
+    embedded: &'static [u8],
+) -> Response {
+    let bytes = if let Some(dev_dir) = &st.host.ui_dev_dir
+        && let Ok(raw) = std::fs::read(dev_dir.join(rel_path))
+    {
+        raw
+    } else {
+        embedded.to_vec()
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "public, max-age=86400")
+        .header("Content-Security-Policy", CSP_HEADER)
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn serve_favicon_svg(State(st): State<UiAppState>) -> Response {
+    static_binary_asset_body(
+        &st,
+        "assets/favicon.svg",
+        "image/svg+xml; charset=utf-8",
+        FAVICON_SVG,
+    )
+}
+async fn serve_favicon_ico(State(st): State<UiAppState>) -> Response {
+    static_binary_asset_body(&st, "assets/favicon.ico", "image/x-icon", FAVICON_ICO)
+}
+async fn serve_apple_touch_icon(State(st): State<UiAppState>) -> Response {
+    static_binary_asset_body(
+        &st,
+        "assets/apple-touch-icon.png",
+        "image/png",
+        APPLE_TOUCH_ICON_PNG,
+    )
 }
 
 async fn serve_index(State(st): State<UiAppState>) -> Response {

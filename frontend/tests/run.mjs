@@ -289,12 +289,37 @@ await assert.rejects(
 const inlineHandlerRe = /<[a-z][^>]*[\s]+on[a-z]+[\s]*=/i;
 const inlineStyleAttrRe = /<[a-z][^>]*[\s]+style[\s]*=/i;
 const inlineScriptRe = /<script(?![^>]*\bsrc=)[^>]*>/i;
-for (const rel of ['index.html', 'src/api.js', 'src/drafts.js', 'src/app.js']) {
+for (const rel of ['index.html', 'assets/favicon.svg', 'src/api.js', 'src/drafts.js', 'src/app.js']) {
   const txt = fs.readFileSync(path.join(frontendRoot, rel), 'utf8');
   assert.ok(!inlineHandlerRe.test(txt), `inline event handler found in ${rel}`);
   assert.ok(!inlineStyleAttrRe.test(txt), `inline style attribute found in ${rel}`);
   assert.ok(!inlineScriptRe.test(txt), `inline script tag found in ${rel}`);
 }
+// 6b. Site icon & unified topbar brand mark assertions
+const indexHtml = fs.readFileSync(path.join(frontendRoot, 'index.html'), 'utf8');
+assert.ok(indexHtml.includes('<meta name="theme-color"'), 'missing theme-color meta tag');
+assert.ok(
+  indexHtml.includes('<link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">'),
+  'missing SVG favicon link'
+);
+assert.ok(indexHtml.includes('href="/favicon.ico"'), 'missing ICO favicon link');
+assert.ok(indexHtml.includes('href="/assets/apple-touch-icon.png"'), 'missing apple-touch-icon link');
+assert.ok(
+  indexHtml.includes('<img class="brand-icon" src="/assets/favicon.svg"'),
+  'topbar brand icon must reuse /assets/favicon.svg'
+);
+const faviconSvg = fs.readFileSync(path.join(frontendRoot, 'assets/favicon.svg'), 'utf8');
+assert.ok(faviconSvg.includes('<svg'), 'favicon.svg missing <svg element');
+const faviconIco = fs.readFileSync(path.join(frontendRoot, 'assets/favicon.ico'));
+assert.ok(faviconIco.length >= 6, 'favicon.ico too short');
+assert.deepEqual([...faviconIco.subarray(0, 4)], [0x00, 0x00, 0x01, 0x00], 'invalid ICO header');
+assert.ok(faviconIco.readUInt16LE(4) >= 2, 'favicon.ico should contain at least 2 frames');
+const appleIcon = fs.readFileSync(path.join(frontendRoot, 'assets/apple-touch-icon.png'));
+assert.deepEqual(
+  [...appleIcon.subarray(0, 8)],
+  [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+  'invalid PNG magic bytes'
+);
 const appJs = fs.readFileSync(path.join(frontendRoot, 'src/app.js'), 'utf8');
 assert.ok(appJs.includes('goto-projects-bind-secret'), 'missing unbound secret quick-jump action');
 assert.ok(appJs.includes('未绑定项目'), 'missing unbound secret status badge');

@@ -254,14 +254,76 @@ jobs:
         let base_clone = base.clone();
         let token_clone = token.clone();
         tokio::task::spawn_blocking(move || {
-            // 1. Index HTML carries zero-inline CSP header
-            let resp = ureq::get(&format!("{base_clone}/")).call().unwrap();
+            // 1. Index HTML carries zero-inline CSP header and site icon references
+            let mut resp = ureq::get(&format!("{base_clone}/")).call().unwrap();
             let csp = resp
                 .headers()
                 .get("content-security-policy")
                 .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
+                .unwrap_or("")
+                .to_string();
             assert!(csp.contains("script-src 'self'"));
+            let html = resp.body_mut().read_to_string().unwrap();
+            assert!(html.contains("/assets/favicon.svg"));
+            assert!(html.contains("/favicon.ico"));
+
+            // 1b. Unauthenticated site icon endpoints serve valid bytes with CSP/nosniff headers
+            let mut ico_resp = ureq::get(&format!("{base_clone}/favicon.ico"))
+                .call()
+                .unwrap();
+            assert_eq!(ico_resp.status().as_u16(), 200);
+            assert!(
+                ico_resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .contains("image/x-icon")
+            );
+            assert_eq!(
+                ico_resp
+                    .headers()
+                    .get("x-content-type-options")
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+            assert!(ico_resp.headers().get("content-security-policy").is_some());
+            let ico_bytes = ico_resp.body_mut().read_to_vec().unwrap();
+            assert!(ico_bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]));
+
+            for svg_path in ["/assets/favicon.svg", "/favicon.svg"] {
+                let mut svg_resp = ureq::get(&format!("{base_clone}{svg_path}"))
+                    .call()
+                    .unwrap();
+                assert_eq!(svg_resp.status().as_u16(), 200);
+                assert!(
+                    svg_resp
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .contains("image/svg+xml")
+                );
+                let svg_body = svg_resp.body_mut().read_to_string().unwrap();
+                assert!(svg_body.contains("<svg"));
+            }
+
+            for png_path in ["/assets/apple-touch-icon.png", "/apple-touch-icon.png"] {
+                let mut png_resp = ureq::get(&format!("{base_clone}{png_path}"))
+                    .call()
+                    .unwrap();
+                assert_eq!(png_resp.status().as_u16(), 200);
+                assert!(
+                    png_resp
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .contains("image/png")
+                );
+                let png_bytes = png_resp.body_mut().read_to_vec().unwrap();
+                assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            }
 
             // 2. Unauthenticated admin write returns 401
             let unauth = ureq::post(&format!("{base_clone}/api/v1/admin/projects"))
