@@ -2297,9 +2297,12 @@ fn build_ui_router(state: UiAppState) -> Router {
         .route("/api/v1/auth/logout", post(ui_logout))
         // Unauthenticated minimal liveness/readiness probe
         .route("/healthz", get(ui_healthz))
+        // Prometheus metrics exposition (follows ui_public_readonly policy)
+        .route("/metrics", get(ui_metrics))
         // Health & Admin APIs
         .route("/_health", get(ui_health))
         .route("/api/v1/admin/overview", get(ui_health))
+        .route("/api/v1/admin/version-check", get(ui_version_check))
         .route(
             "/api/v1/admin/projects",
             get(ui_list_projects).post(ui_create_project),
@@ -2782,6 +2785,258 @@ async fn ui_healthz(State(st): State<UiAppState>) -> Response {
         })),
     )
         .into_response()
+}
+
+fn prom_escape_label(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+async fn ui_metrics(State(st): State<UiAppState>, headers: HeaderMap) -> Response {
+    if !st.config.global.ui_public_readonly && !is_authenticated_admin(&st, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let (
+        cache_bytes,
+        artifact_bytes,
+        bare_repo_bytes,
+        active_runs,
+        active_jobs,
+        run_counts,
+        wh_counts,
+    ) = {
+        let store_opt = st.store.acquire().ok();
+        let git_opt = st.git.acquire().ok();
+        let (cache_b, art_b) = store_opt
+            .as_ref()
+            .and_then(|s| s.storage_byte_totals().ok())
+            .unwrap_or((0, 0));
+        let bare_b = match (&store_opt, &git_opt) {
+            (Some(s), Some(g)) => s
+                .list_projects()
+                .unwrap_or_default()
+                .iter()
+                .map(|p| g.bare_repo_size_bytes(&p.repo))
+                .sum(),
+            _ => 0,
+        };
+        let (ar, aj) = store_opt
+            .as_ref()
+            .and_then(|s| s.active_counts().ok())
+            .unwrap_or((0, 0));
+        let rc = store_opt
+            .as_ref()
+            .and_then(|s| s.run_status_counts().ok())
+            .unwrap_or_default();
+        let wc = store_opt
+            .as_ref()
+            .and_then(|s| s.webhook_delivery_status_counts().ok())
+            .unwrap_or_default();
+        (cache_b, art_b, bare_b, ar, aj, rc, wc)
+    };
+
+    let (ready_flag, comp_ready, comp_total, hub_acc, hub_rej, hub_q) = {
+        let guard = st.host.app_handle_slot.read().unwrap();
+        match guard.as_ref() {
+            Some(handle) => {
+                let snap = HealthSnapshotDto::capture(handle, StorageSummaryDto::default());
+                let total = snap.components.len();
+                let ready = snap
+                    .components
+                    .iter()
+                    .filter(|c| c.state == "Ready")
+                    .count();
+                let ok = if total > 0 && ready == total && snap.ready {
+                    1u64
+                } else {
+                    0u64
+                };
+                (
+                    ok,
+                    ready,
+                    total,
+                    snap.hub_accepted,
+                    snap.hub_rejected,
+                    snap.hub_queued,
+                )
+            }
+            None => (0, 0, 0, 0, 0, 0),
+        }
+    };
+
+    let ver = prom_escape_label(env!("CARGO_PKG_VERSION"));
+    let draining = if st.host.is_draining() { 1 } else { 0 };
+    let mut out = String::with_capacity(1024);
+    out.push_str("# HELP actflow_build_info ActFlow build metadata.\n");
+    out.push_str("# TYPE actflow_build_info gauge\n");
+    out.push_str(&format!("actflow_build_info{{version=\"{ver}\"}} 1\n"));
+    out.push_str("# TYPE actflow_ready gauge\n");
+    out.push_str(&format!("actflow_ready {ready_flag}\n"));
+    out.push_str("# TYPE actflow_draining gauge\n");
+    out.push_str(&format!("actflow_draining {draining}\n"));
+    out.push_str("# TYPE actflow_components_ready gauge\n");
+    out.push_str(&format!("actflow_components_ready {comp_ready}\n"));
+    out.push_str("# TYPE actflow_components_total gauge\n");
+    out.push_str(&format!("actflow_components_total {comp_total}\n"));
+    out.push_str("# TYPE actflow_active_runs gauge\n");
+    out.push_str(&format!("actflow_active_runs {active_runs}\n"));
+    out.push_str("# TYPE actflow_active_jobs gauge\n");
+    out.push_str(&format!("actflow_active_jobs {active_jobs}\n"));
+    out.push_str("# TYPE actflow_hub_accepted_total counter\n");
+    out.push_str(&format!("actflow_hub_accepted_total {hub_acc}\n"));
+    out.push_str("# TYPE actflow_hub_rejected_total counter\n");
+    out.push_str(&format!("actflow_hub_rejected_total {hub_rej}\n"));
+    out.push_str("# TYPE actflow_hub_queued gauge\n");
+    out.push_str(&format!("actflow_hub_queued {hub_q}\n"));
+    out.push_str("# TYPE actflow_storage_cache_bytes gauge\n");
+    out.push_str(&format!("actflow_storage_cache_bytes {cache_bytes}\n"));
+    out.push_str("# TYPE actflow_storage_cache_max_bytes gauge\n");
+    out.push_str(&format!(
+        "actflow_storage_cache_max_bytes {}\n",
+        st.config.global.cache_max_bytes
+    ));
+    out.push_str("# TYPE actflow_storage_artifact_bytes gauge\n");
+    out.push_str(&format!(
+        "actflow_storage_artifact_bytes {artifact_bytes}\n"
+    ));
+    out.push_str("# TYPE actflow_storage_bare_repo_bytes gauge\n");
+    out.push_str(&format!(
+        "actflow_storage_bare_repo_bytes {bare_repo_bytes}\n"
+    ));
+    out.push_str("# TYPE actflow_runs_by_status gauge\n");
+    for status in [
+        "Queued",
+        "Running",
+        "Succeeded",
+        "Failed",
+        "Cancelled",
+        "Skipped",
+    ] {
+        let count = run_counts.get(status).copied().unwrap_or(0);
+        out.push_str(&format!(
+            "actflow_runs_by_status{{status=\"{status}\"}} {count}\n"
+        ));
+    }
+    out.push_str("# TYPE actflow_webhook_deliveries_by_status gauge\n");
+    for status in [
+        "Pending",
+        "Delivering",
+        "RetryWait",
+        "Succeeded",
+        "DeadLetter",
+    ] {
+        let count = wh_counts.get(status).copied().unwrap_or(0);
+        out.push_str(&format!(
+            "actflow_webhook_deliveries_by_status{{status=\"{status}\"}} {count}\n"
+        ));
+    }
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Body::from(out))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn ui_version_check(State(st): State<UiAppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin_guard(&st, &headers, false) {
+        return resp;
+    }
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let api_base = st.config.github.api_base.trim_end_matches('/').to_string();
+    let data_dir = st.config.resolved_data_dir();
+    let token_env = st.config.github.token_env.clone();
+    let current_c = current.clone();
+    let payload = tokio::task::spawn_blocking(move || {
+        let checked_at_ms = crate::store::now_ms();
+        let url = format!("{api_base}/repos/muidea/act-flow/releases?per_page=1");
+        let agent = crate::http_client::build_agent(&url, Duration::from_secs(6));
+        let mut req = agent
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", &format!("actflow/{current_c}"));
+        if let Some(pat) = crate::pat_store::resolve_github_pat(&data_dir, &token_env) {
+            req = req.header("Authorization", &format!("Bearer {pat}"));
+        }
+        let mut resp = match req.call() {
+            Ok(r) => r,
+            Err(e) => {
+                return serde_json::json!({
+                    "current_version": current_c,
+                    "latest_tag": serde_json::Value::Null,
+                    "update_available": false,
+                    "prerelease": false,
+                    "release_url": serde_json::Value::Null,
+                    "checked_at_ms": checked_at_ms,
+                    "error": format!("request failed: {e}"),
+                });
+            }
+        };
+        let status = resp.status().as_u16();
+        let body = resp.body_mut().read_to_string().unwrap_or_default();
+        if !(200..300).contains(&status) {
+            return serde_json::json!({
+                "current_version": current_c,
+                "latest_tag": serde_json::Value::Null,
+                "update_available": false,
+                "prerelease": false,
+                "release_url": serde_json::Value::Null,
+                "checked_at_ms": checked_at_ms,
+                "error": format!("GitHub API returned HTTP {status}"),
+            });
+        }
+        let parsed: serde_json::Value = match serde_json::from_str(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return serde_json::json!({
+                    "current_version": current_c,
+                    "latest_tag": serde_json::Value::Null,
+                    "update_available": false,
+                    "prerelease": false,
+                    "release_url": serde_json::Value::Null,
+                    "checked_at_ms": checked_at_ms,
+                    "error": format!("invalid JSON: {e}"),
+                });
+            }
+        };
+        let item = parsed
+            .as_array()
+            .and_then(|arr| arr.first())
+            .unwrap_or(&parsed);
+        let latest_tag = item["tag_name"].as_str().map(ToString::to_string);
+        let prerelease = item["prerelease"].as_bool().unwrap_or(false);
+        let release_url = item["html_url"].as_str().map(ToString::to_string);
+        let update_available = latest_tag
+            .as_deref()
+            .is_some_and(|tag| tag.trim_start_matches('v') != current_c);
+        serde_json::json!({
+            "current_version": current_c,
+            "latest_tag": latest_tag,
+            "update_available": update_available,
+            "prerelease": prerelease,
+            "release_url": release_url,
+            "checked_at_ms": checked_at_ms,
+            "error": serde_json::Value::Null,
+        })
+    })
+    .await
+    .unwrap_or_else(|e| {
+        serde_json::json!({
+            "current_version": current,
+            "latest_tag": serde_json::Value::Null,
+            "update_available": false,
+            "prerelease": false,
+            "release_url": serde_json::Value::Null,
+            "checked_at_ms": crate::store::now_ms(),
+            "error": format!("version check task failed: {e}"),
+        })
+    });
+    Json(payload).into_response()
 }
 
 async fn ui_health(State(st): State<UiAppState>, headers: HeaderMap) -> Response {

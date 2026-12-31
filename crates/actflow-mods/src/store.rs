@@ -1737,6 +1737,38 @@ impl StateStoreService {
         Ok((active_runs.max(0) as usize, active_jobs.max(0) as usize))
     }
 
+    /// Count workflow runs grouped by status for Prometheus `/metrics`.
+    pub fn run_status_counts(&self) -> Result<BTreeMap<String, u64>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT status, COUNT(*) FROM workflow_runs GROUP BY status")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
+        })?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (k, v) = row?;
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+
+    /// Count outbound webhook deliveries grouped by status for Prometheus `/metrics`.
+    pub fn webhook_delivery_status_counts(&self) -> Result<BTreeMap<String, u64>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT status, COUNT(*) FROM webhook_deliveries GROUP BY status")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
+        })?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (k, v) = row?;
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+
     /// Delete terminal workflow runs older than `max_age_days` (when > 0) or outside the newest
     /// `max_run_history` terminal runs (when > 0), cascading child tables in a transaction.
     /// Returns `(deleted_run_ids, artifact_rel_paths)`.

@@ -34,6 +34,7 @@ PUBLIC_URL=""
 ADMIN_TOKEN_ARG=""
 GENERATE_ADMIN_TOKEN=0
 NO_START=0
+FORCE_BG_START=0
 
 usage() {
   cat <<'EOF'
@@ -53,6 +54,7 @@ Options:
   --checksum-file <file>     Optional SHA256SUMS.txt for offline --from-file verification
   --systemd                  Enable automatic systemd service setup (default behavior; kept for compatibility)
   --no-service               Install/upgrade binary and config only; skip systemd service setup
+  --start                    With --no-service (or when systemctl is unavailable), start daemon in background with nohup + PID file
   --no-start                 Write unit/config files without starting or restarting actflow.service
   --system                   Install system-wide (/usr/local/bin, /etc/actflow, /var/lib/actflow, /etc/systemd/system)
   --ui-bind <addr>           Initial Web UI bind address in generated takeover.toml (default: 127.0.0.1:9420)
@@ -86,6 +88,7 @@ while [[ $# -gt 0 ]]; do
     --checksum-file) CHECKSUM_FILE="${2:?missing value for --checksum-file}"; shift 2 ;;
     --systemd) ENABLE_SERVICE=1; shift ;;
     --no-service) ENABLE_SERVICE=0; shift ;;
+    --start) FORCE_BG_START=1; shift ;;
     --no-start) NO_START=1; shift ;;
     --system) SYSTEM_WIDE=1; shift ;;
     --ui-bind) UI_BIND="${2:?missing value for --ui-bind}"; shift 2 ;;
@@ -179,7 +182,8 @@ if [[ "${OS_NAME}" != "Linux" ]]; then
 fi
 case "${ARCH_NAME}" in
   x86_64|amd64) TARGET="x86_64-unknown-linux-gnu" ;;
-  *) die "Unsupported Linux architecture '${ARCH_NAME}'. Official Linux release target: x86_64-unknown-linux-gnu." ;;
+  aarch64|arm64) TARGET="aarch64-unknown-linux-gnu" ;;
+  *) die "Unsupported Linux architecture '${ARCH_NAME}'. Official Linux release targets: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu." ;;
 esac
 
 # Inspect currently installed version if present
@@ -434,10 +438,67 @@ EOF
   fi
 }
 
+wait_for_healthz() {
+  local probe_bind="${UI_BIND}"
+  if [[ -f "${CONFIG_FILE}" ]]; then
+    local cfg_bind
+    cfg_bind="$(sed -n 's/^[[:space:]]*ui_bind[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${CONFIG_FILE}" | head -n 1 || true)"
+    if [[ -n "${cfg_bind}" ]]; then
+      probe_bind="${cfg_bind}"
+    fi
+  fi
+  local probe_host="${probe_bind%:*}"
+  local probe_port="${probe_bind##*:}"
+  if [[ "${probe_host}" == "0.0.0.0" || "${probe_host}" == "::" || "${probe_host}" == "[::]" || -z "${probe_host}" ]]; then
+    probe_host="127.0.0.1"
+  fi
+  HEALTHZ_URL="http://${probe_host}:${probe_port}/healthz"
+  for _ in $(seq 1 30); do
+    if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 "${HEALTHZ_URL}" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+start_background_daemon() {
+  mkdir -p "${DATA_DIR}"
+  local log_file="${DATA_DIR}/actflow.log"
+  local pid_file="${DATA_DIR}/actflow.pid"
+  if [[ -f "${pid_file}" ]]; then
+    local old_pid
+    old_pid="$(cat "${pid_file}" 2>/dev/null || true)"
+    if [[ -n "${old_pid}" ]] && kill -0 "${old_pid}" 2>/dev/null; then
+      log "Stopping previous background actflow daemon (pid=${old_pid})..."
+      kill -TERM "${old_pid}" 2>/dev/null || true
+      for _ in $(seq 1 20); do
+        kill -0 "${old_pid}" 2>/dev/null || break
+        sleep 0.5
+      done
+    fi
+  fi
+  nohup "${BIN_PATH}" daemon --config "${CONFIG_FILE}" --env-file "${ENV_FILE}" >> "${log_file}" 2>&1 < /dev/null &
+  local new_pid=$!
+  echo "${new_pid}" > "${pid_file}"
+  log "Started background actflow daemon (pid=${new_pid}, log=${log_file})."
+  if wait_for_healthz; then
+    log "Background daemon is healthy (${HEALTHZ_URL})."
+  else
+    warn "Background daemon did not pass ${HEALTHZ_URL} within 15s. Recent log tail:"
+    tail -n 30 "${log_file}" >&2 || true
+  fi
+}
+
 deploy_systemd_service() {
   local binary_updated="$1"
   if ! command -v systemctl >/dev/null 2>&1; then
-    warn "systemctl not found; skipped automatic systemd service setup. Start manually with: ${BIN_PATH} daemon --config ${CONFIG_FILE}"
+    if [[ "${FORCE_BG_START}" -eq 1 && "${NO_START}" -eq 0 ]]; then
+      warn "systemctl not found; falling back to background daemon start (--start)."
+      start_background_daemon
+    else
+      warn "systemctl not found; skipped automatic systemd service setup. Start manually with: ${BIN_PATH} daemon --config ${CONFIG_FILE}"
+    fi
     return 0
   fi
 
@@ -506,36 +567,13 @@ EOF
   fi
 
   # Readiness probe via unauthenticated /healthz (reads ui_bind from config if present)
-  local probe_bind="${UI_BIND}"
-  if [[ -f "${CONFIG_FILE}" ]]; then
-    local cfg_bind
-    cfg_bind="$(sed -n 's/^[[:space:]]*ui_bind[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${CONFIG_FILE}" | head -n 1 || true)"
-    if [[ -n "${cfg_bind}" ]]; then
-      probe_bind="${cfg_bind}"
-    fi
-  fi
-  local probe_host="${probe_bind%:*}"
-  local probe_port="${probe_bind##*:}"
-  if [[ "${probe_host}" == "0.0.0.0" || "${probe_host}" == "::" || "${probe_host}" == "[::]" || -z "${probe_host}" ]]; then
-    probe_host="127.0.0.1"
-  fi
-  local probe_url="http://${probe_host}:${probe_port}/healthz"
-  local ready=0
-  for _ in $(seq 1 30); do
-    if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 "${probe_url}" >/dev/null 2>&1; then
-      ready=1
-      break
-    fi
-    sleep 0.5
-  done
-
-  if [[ "${ready}" -eq 1 ]]; then
-    log "Service actflow.service is active and healthy (${probe_url})."
+  if wait_for_healthz; then
+    log "Service actflow.service is active and healthy (${HEALTHZ_URL})."
     "${BIN_PATH}" status --show-url --config "${CONFIG_FILE}" 2>/dev/null | while IFS= read -r line; do
       log "  ${line}"
     done || true
   else
-    warn "actflow.service did not pass ${probe_url} within 15s. Recent logs:"
+    warn "actflow.service did not pass ${HEALTHZ_URL} within 15s. Recent logs:"
     ${JOURNALCTL_CMD} | tail -n 30 >&2 || true
   fi
 
@@ -569,6 +607,8 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     log "[dry-run] Systemd unit   : ${UNIT_PATH} (auto enable & start)"
   elif [[ "${ENABLE_SERVICE}" -eq 1 ]]; then
     log "[dry-run] Systemd unit   : ${UNIT_PATH} (enable only, --no-start)"
+  elif [[ "${FORCE_BG_START}" -eq 1 && "${NO_START}" -eq 0 ]]; then
+    log "[dry-run] Background run : nohup daemon -> ${DATA_DIR}/actflow.pid & ${DATA_DIR}/actflow.log (--start)"
   else
     log "[dry-run] Systemd unit   : skipped (--no-service)"
   fi
@@ -634,6 +674,8 @@ seed_config_files "${EXAMPLE_TOML}"
 
 if [[ "${ENABLE_SERVICE}" -eq 1 ]]; then
   deploy_systemd_service "${BINARY_UPDATED}"
+elif [[ "${FORCE_BG_START}" -eq 1 && "${NO_START}" -eq 0 ]]; then
+  start_background_daemon
 else
   log "Skipped systemd service setup (--no-service)."
 fi

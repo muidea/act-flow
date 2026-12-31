@@ -3066,4 +3066,113 @@ jobs:
         assert_eq!(receipt, ShutdownReceipt::GracefullyStopped);
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn batch3_prometheus_metrics_and_version_check_e2e() {
+        use axum::routing::get;
+        use axum::{Json, Router};
+
+        let gh_app = Router::new().route(
+            "/repos/muidea/act-flow/releases",
+            get(|| async {
+                Json(serde_json::json!([{
+                    "tag_name": "v9.9.9",
+                    "prerelease": false,
+                    "html_url": "https://github.com/muidea/act-flow/releases/tag/v9.9.9"
+                }]))
+            }),
+        );
+        let gh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gh_addr = gh_listener.local_addr().unwrap();
+        let gh_task = tokio::spawn(async move {
+            let _ = axum::serve(gh_listener, gh_app).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!("actflow-b3-e2e-{}", uuid::Uuid::new_v4()));
+        let data_dir = tmp.join("data");
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ui_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let base = format!("http://127.0.0.1:{ui_port}");
+
+        let mut cfg = TakeoverConfig::default();
+        cfg.global.data_dir = data_dir.to_string_lossy().to_string();
+        cfg.global.stub_bind = "127.0.0.1:0".to_string();
+        cfg.global.ui_bind = format!("127.0.0.1:{ui_port}");
+        cfg.global.public_base_url = Some(base.clone());
+        cfg.global.poll_interval_secs = 3600;
+        cfg.global.maintenance_interval_secs = 0;
+        cfg.github.api_base = format!("http://{gh_addr}");
+        let cfg = Arc::new(cfg);
+
+        let token = "b3-admin-bearer-token".to_string();
+        let host = HostHandles::new(token.clone(), true);
+        let mode = AssemblyMode::Daemon {
+            trigger_head_on_init: false,
+        };
+        let mut builder = ApplicationBuilder::new("actflow-b3-e2e");
+        register_all(&mut builder, cfg, host.clone(), mode).unwrap();
+        let handle = builder
+            .selection(build_selection(mode))
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        host.attach_handle(handle.clone());
+
+        let base_c = base.clone();
+        let token_c = token.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut m_resp = ureq::get(&format!("{base_c}/metrics"))
+                .config()
+                .proxy(None)
+                .build()
+                .call()
+                .unwrap();
+            assert_eq!(m_resp.status().as_u16(), 200);
+            let ct = m_resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            assert!(ct.contains("text/plain; version=0.0.4"), "got {ct}");
+            let m_body = m_resp.body_mut().read_to_string().unwrap();
+            assert!(m_body.contains("actflow_build_info{version="));
+            assert!(m_body.contains("actflow_ready 1\n"));
+            assert!(m_body.contains("actflow_draining 0\n"));
+            assert!(m_body.contains("actflow_runs_by_status{status=\"Succeeded\"} 0\n"));
+            assert!(
+                m_body.contains("actflow_webhook_deliveries_by_status{status=\"DeadLetter\"} 0\n")
+            );
+
+            let mut v_resp = ureq::get(&format!("{base_c}/api/v1/admin/version-check"))
+                .header("Authorization", &format!("Bearer {token_c}"))
+                .config()
+                .proxy(None)
+                .build()
+                .call()
+                .unwrap();
+            assert_eq!(v_resp.status().as_u16(), 200);
+            let v_json: serde_json::Value = v_resp.body_mut().read_json().unwrap();
+            assert_eq!(v_json["latest_tag"], "v9.9.9");
+            assert_eq!(v_json["update_available"], true);
+            assert_eq!(
+                v_json["release_url"],
+                "https://github.com/muidea/act-flow/releases/tag/v9.9.9"
+            );
+        })
+        .await
+        .unwrap();
+
+        host.clear_handle();
+        let receipt = handle
+            .shutdown_checked(ShutdownOptions::graceful())
+            .await
+            .unwrap();
+        assert_eq!(receipt, ShutdownReceipt::GracefullyStopped);
+        gh_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

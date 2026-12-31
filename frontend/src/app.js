@@ -67,6 +67,8 @@ const state = {
   doctorChecks: [],
   doctorRunning: false,
   doctorLastRunMs: null,
+  versionCheck: null,
+  versionChecking: false,
   triggerCatalog: null,
   triggerCatalogLoading: false,
   triggerCatalogRepo: '',
@@ -1327,6 +1329,21 @@ function renderDoctorHtml() {
 
   const draining = Boolean(state.overview && state.overview.draining);
   const overrideActive = Boolean(state.runnerConfig && state.runnerConfig.override_active);
+  const vc = state.versionCheck;
+  let versionAlertHtml = '';
+  if (vc) {
+    if (vc.error) {
+      versionAlertHtml = `<div class="inline-alert is-warn"><span>版本检查失败（当前 v${escapeHtml(vc.current_version)}）：${escapeHtml(vc.error)}</span></div>`;
+    } else if (vc.update_available && vc.latest_tag) {
+      const safeLink =
+        typeof vc.release_url === 'string' && vc.release_url.startsWith('https://')
+          ? `<a class="btn btn-xs btn-primary" href="${escapeHtml(vc.release_url)}" target="_blank" rel="noopener noreferrer">查看 Release</a>`
+          : '';
+      versionAlertHtml = `<div class="inline-alert is-warn"><span>发现新版本：<code class="mono">${escapeHtml(vc.latest_tag)}</code>${vc.prerelease ? '（预发布）' : ''}，当前运行 <code class="mono">v${escapeHtml(vc.current_version)}</code></span>${safeLink}</div>`;
+    } else {
+      versionAlertHtml = `<div class="inline-alert is-ok"><span>当前已是最新版本：<code class="mono">v${escapeHtml(vc.current_version)}</code>${vc.latest_tag ? `（远端 ${escapeHtml(vc.latest_tag)}）` : ''}</span></div>`;
+    }
+  }
 
   return `
     <div class="page-header">
@@ -1335,10 +1352,13 @@ function renderDoctorHtml() {
         <p class="page-desc">展示只读凭据摘要、Host Profile 工具链配置、热生效 Runner 标签路由覆盖、维护排空开关及巡检结果。</p>
       </div>
       <div class="action-group">
+        ${isWritable() ? `<button type="button" class="btn" data-action="check-version" ${state.versionChecking ? 'disabled' : ''}>${state.versionChecking ? '检查中…' : '检查版本更新'}</button>` : ''}
         ${isWritable() ? `<button type="button" class="btn ${draining ? 'btn-primary' : 'btn-danger'}" data-action="toggle-drain" data-draining="${draining ? 'false' : 'true'}">${draining ? '恢复调度' : '进入维护排空'}</button>` : ''}
         ${isWritable() ? `<button type="button" class="btn btn-primary" data-action="run-doctor" ${state.doctorRunning ? 'disabled' : ''}>${state.doctorRunning ? '巡检中...' : '重新运行巡检'}</button>` : ''}
       </div>
     </div>
+
+    ${versionAlertHtml ? `<div class="action-strip">${versionAlertHtml}</div>` : ''}
 
     <section class="panel">
       <div class="panel-header">
@@ -3748,6 +3768,27 @@ document.addEventListener('click', async (ev) => {
         await refreshAll();
       } catch (err) {
         toast(err.message, true);
+      }
+      break;
+    }
+    case 'check-version': {
+      if (!isWritable() || state.versionChecking) return;
+      state.versionChecking = true;
+      renderMainView();
+      try {
+        state.versionCheck = await api.checkVersion();
+        if (state.versionCheck.error) {
+          toast(`版本检查失败：${state.versionCheck.error}`, true);
+        } else if (state.versionCheck.update_available) {
+          toast(`发现新版本 ${state.versionCheck.latest_tag}`);
+        } else {
+          toast(`当前已是最新版本 v${state.versionCheck.current_version}`);
+        }
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        state.versionChecking = false;
+        renderMainView();
       }
       break;
     }

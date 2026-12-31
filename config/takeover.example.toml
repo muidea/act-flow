@@ -9,6 +9,8 @@ stub_bind = "127.0.0.1:0"
 ui_bind = "127.0.0.1:9420"
 # 拼接到 GitHub Commit Status target_url 的外部可达根地址（可选）
 public_base_url = "http://127.0.0.1:9420"
+# 跨域反向代理/隧道访问时允许的额外 Browser Origin 白名单
+allowed_origins = []
 # 若未设置环境变量，则由 daemon 自动生成高熵口令并写入 0600 权限的 daemon.runtime.json
 admin_token_env = "ACTFLOW_ADMIN_TOKEN"
 # 是否强制 Web 管理台运行在只读态（true 时后端 /api/v1/admin/* 写接口全部返回 403）
@@ -17,6 +19,10 @@ ui_readonly = false
 ui_public_readonly = true
 cache_max_bytes = 21474836480       # 本地 Cache 最大磁盘配额：20 GiB
 action_ref_ttl_secs = 3600          # 可变 Action Tag（如 @v4）的远端 SHA 刷新校验间隔
+log_retention_days = 14             # 终态运行日志自动保留天数（0 表示关闭按天清理）
+artifact_retention_days = 30        # 构建产物自动保留天数（0 表示仅按 expires_at 清理）
+max_run_history = 500               # 终态历史运行最大保留条数（0 表示不限制）
+maintenance_interval_secs = 3600    # 自动清理巡检间隔秒数（0 表示关闭后台自动清理）
 recovery_policy = "mark_failed"     # 启动发现崩溃残留未终态任务策略："mark_failed" | "requeue"
 
 [github]
@@ -43,6 +49,8 @@ shell = "bash"
 extra_path = ["$HOME/.cargo/bin", "/usr/local/go/bin"]
 inherit_host_env = false
 allow_env_keys = ["HOME", "USER", "LANG", "LC_ALL", "RUSTUP_HOME", "CARGO_HOME", "GOPATH"]
+# Host 后端默认隔离 CARGO_HOME/NPM_CONFIG_CACHE/PIP_CACHE_DIR/GOCACHE 到 <data_dir>/tool_cache/
+isolate_tool_homes = true
 
 # 以下项目清单也可直接在 Web 管理台中增删改（支持粘贴 git@github.com:org/repo.git、HTTPS URL 或 owner/repo）
 # 并通过 GET /api/v1/admin/projects/export-toml 导出回 TOML 备份
@@ -70,3 +78,28 @@ require_approval = true
 DEPLOY_RING = "production"
 [projects.environments.production.secrets]
 DEPLOY_API_KEY = "env:LOCAL_PROD_DEPLOY_KEY"
+
+# 可选：出站 Webhook 订阅（也可在 Web UI「凭据与环境变量 → Webhook 集成」热配到 0600 webhooks.store.json）
+# [[webhooks]]
+# id = "taskflow-issues"
+# enabled = true
+# adapter = "taskflow_draft"        # "generic" | "taskflow_draft" | "taskflow_todo"
+# url = "http://127.0.0.1:8080/api/v1/ingest/drafts"
+# events = ["run.failed"]
+# token_env = "TASKFLOW_INGEST_TOKEN"
+# timeout_secs = 10
+# max_attempts = 5
+# [webhooks.options]
+# dispatch_immediately = "false"
+# workspace_hint = "WS-EXAMPLE"
+#
+# [[webhooks]]
+# id = "taskflow-approvals"
+# enabled = true
+# adapter = "taskflow_todo"
+# url = "http://127.0.0.1:8080"
+# events = ["job.waiting_approval", "job.approval_decided"]
+# token_env = "TASKFLOW_ORCHESTRATOR_TOKEN"
+# [webhooks.options]
+# default_workspace_id = "WS-EXAMPLE"
+# auto_resolve_on_decision = "true"

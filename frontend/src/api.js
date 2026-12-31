@@ -171,6 +171,7 @@ export const api = {
   resetRunnerConfig: () => apiRequest('/api/v1/admin/runner-config', { method: 'DELETE' }),
   setDrainMode: (draining = true) =>
     apiRequest('/api/v1/admin/drain', { method: 'POST', body: { draining: Boolean(draining) } }),
+  checkVersion: () => apiRequest('/api/v1/admin/version-check'),
   runDoctor: () => apiRequest('/api/v1/admin/doctor', { method: 'POST' }),
   listHostSecrets: () => apiRequest('/api/v1/admin/secrets'),
   saveHostSecret: (key, body) =>
