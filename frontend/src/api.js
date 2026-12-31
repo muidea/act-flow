@@ -93,15 +93,112 @@ export function formatBytes(bytes) {
   return `${n} B`;
 }
 
-export function formatDurationMs(startMs, endMs) {
-  if (!startMs) return '-';
-  const ms = Math.max(0, (endMs || Date.now()) - Number(startMs));
+export function formatElapsedMs(durationMs) {
+  if (durationMs == null || !Number.isFinite(Number(durationMs)) || Number(durationMs) < 0) {
+    return '-';
+  }
+  const ms = Math.round(Number(durationMs));
   if (ms < 1000) return `${ms}ms`;
   const totalSec = ms / 1000;
   if (totalSec < 60) return `${totalSec.toFixed(1)}s`;
   const m = Math.floor(totalSec / 60);
   const s = Math.round(totalSec % 60);
   return `${m}m ${s}s`;
+}
+
+export function formatDurationMs(startMs, endMs) {
+  if (!startMs) return '-';
+  const ms = Math.max(0, (endMs || Date.now()) - Number(startMs));
+  return formatElapsedMs(ms);
+}
+
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+
+export function stripAnsi(raw) {
+  return String(raw ?? '').replace(ANSI_OSC_RE, '').replace(ANSI_CSI_RE, '');
+}
+
+const GHA_ERROR_RE = /^::error(?:\s+[^:]*)?::/i;
+const GHA_WARN_RE = /^::warning(?:\s+[^:]*)?::/i;
+const GHA_GROUP_RE = /^::(?:group|endgroup)::/i;
+const GHA_DEBUG_RE = /^::debug::/i;
+
+const LOG_ERROR_LINE_RE =
+  /^(?:error(?:\[[^\]]+\])?:|fatal:|panic:|failures:|thread\s+'.+'\s+panicked\s+at\b|test\s+result:\s*FAILED\b|---\s*FAIL:|FAIL(?:\t|\s+\S)|Traceback\s+\(most recent call last\):|UnhandledPromiseRejection|AssertionError\b|TypeError:|ReferenceError:|SyntaxError:|npm\s+ERR!|ERR!\s|Segmentation fault\b)/i;
+const LOG_ERROR_ANYWHERE_RE =
+  /\b(?:panicked at|Process completed with exit code [1-9]\d*|exited with code [1-9]\d*|exit status [1-9]\d*)\b/;
+const LOG_STRUCTURED_ERROR_RE =
+  /^(?:\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\s+)?\[?(?:ERROR|FATAL|CRIT|CRITICAL)\]?(?:[:\s]|$)/;
+
+const LOG_WARN_LINE_RE = /^(?:warning(?:\[[^\]]+\])?:|warn:|DEPRECATION WARNING|npm\s+WARN\b)/i;
+const LOG_STRUCTURED_WARN_RE =
+  /^(?:\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\s+)?\[?(?:WARN|WARNING)\]?(?:[:\s]|$)/;
+
+export function detectLogSeverity(rawLine) {
+  const clean = stripAnsi(rawLine);
+  const trimmed = clean.trim();
+  if (!trimmed) return 'plain';
+  if (GHA_ERROR_RE.test(trimmed)) return 'error';
+  if (GHA_WARN_RE.test(trimmed)) return 'warn';
+  if (GHA_GROUP_RE.test(trimmed)) return 'group';
+  if (GHA_DEBUG_RE.test(trimmed)) return 'debug';
+
+  if (
+    LOG_ERROR_LINE_RE.test(trimmed) ||
+    LOG_ERROR_ANYWHERE_RE.test(trimmed) ||
+    LOG_STRUCTURED_ERROR_RE.test(trimmed)
+  ) {
+    return 'error';
+  }
+  if (LOG_WARN_LINE_RE.test(trimmed) || LOG_STRUCTURED_WARN_RE.test(trimmed)) {
+    return 'warn';
+  }
+  return 'plain';
+}
+
+export function isWarnOrErrorLog(rawLine) {
+  const s = detectLogSeverity(rawLine);
+  return s === 'error' || s === 'warn';
+}
+
+export function logSeverityClass(rawLine) {
+  const s = detectLogSeverity(rawLine);
+  if (s === 'error') return 'log-line-error';
+  if (s === 'warn') return 'log-line-warn';
+  if (s === 'group') return 'log-line-group';
+  if (s === 'debug') return 'log-line-debug';
+  return '';
+}
+
+export function filterDrawerLogLines(rawLines, logLevel = 'all', searchQuery = '') {
+  const list = rawLines || [];
+  const ql = String(searchQuery || '').trim().toLowerCase();
+  const filtered = logLevel === 'warn_err' || Boolean(ql);
+  const matches = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const line = list[i];
+    const cleanLine = stripAnsi(line);
+    const severity = detectLogSeverity(cleanLine);
+    if (logLevel === 'warn_err' && severity !== 'error' && severity !== 'warn') continue;
+    if (ql && !cleanLine.toLowerCase().includes(ql)) continue;
+    matches.push({ index: i, line, cleanLine, severity });
+  }
+  return { matches, total: list.length, filtered };
+}
+
+export function selectDefaultDrawerJob(jobs) {
+  const list = jobs || [];
+  if (!list.length) return null;
+  const failed = list.find((entry) => entry?.job?.status === 'Failed');
+  if (failed) return failed;
+  const waiting = list.find((entry) => entry?.job?.status === 'WaitingApproval');
+  if (waiting) return waiting;
+  const active = list.find(
+    (entry) => entry?.job?.status === 'Running' || entry?.job?.status === 'Preparing'
+  );
+  if (active) return active;
+  return list[0];
 }
 
 export function formatRelativeMs(tsMs) {

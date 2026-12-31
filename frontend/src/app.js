@@ -6,11 +6,17 @@
 import {
   WORKFLOW_STATUS_META,
   api,
+  filterDrawerLogLines,
   formatBytes,
   formatClock,
   formatDurationMs,
+  formatElapsedMs,
   formatRelativeMs,
   getStatusMeta,
+  isWarnOrErrorLog,
+  logSeverityClass,
+  selectDefaultDrawerJob,
+  stripAnsi,
 } from './api.js';
 import {
   BLOCKED_ENV_KEYS,
@@ -98,6 +104,7 @@ const state = {
     logSearch: '',
     streamState: 'eof', // 'live' | 'eof'
     logLines: [],
+    matchedLogCount: 0,
     eventSource: null,
     triggerEl: null,
   },
@@ -454,7 +461,7 @@ function renderOverviewHtml() {
         <div class="kpi-label">近期成功率 / 平均耗时</div>
         <div class="kpi-value">${finished.length ? `${successRate}%` : '-'}</div>
         <progress class="meter-bar ${successRate >= 70 ? 'is-ok' : 'is-warn'}" value="${escapeHtml(successRate)}" max="100" aria-label="近期成功率"></progress>
-        <div class="kpi-sub">成功 ${successCount} / 已终态 ${finished.length} · 平均 ${escapeHtml(avgMs ? formatDurationMs(0, avgMs) : '-')}</div>
+        <div class="kpi-sub">成功 ${successCount} / 已终态 ${finished.length} · 平均 ${escapeHtml(avgMs > 0 ? formatElapsedMs(avgMs) : '-')}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">托管 Git 项目</div>
@@ -1420,31 +1427,56 @@ function closeSse() {
   }
 }
 
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_err) {
+      // Fall through to execCommand fallback (e.g., plain HTTP LAN origin).
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.className = 'sr-only';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
+    ta.remove();
+    return Boolean(ok);
+  } catch (_err) {
+    return false;
+  }
+}
+
 function classifyLogLine(line) {
-  if (line.startsWith('::error::')) return 'log-line-error';
-  if (line.startsWith('::warning::')) return 'log-line-warn';
-  if (line.startsWith('::group::') || line.startsWith('::endgroup::')) return 'log-line-group';
-  if (line.startsWith('::debug::')) return 'log-line-debug';
-  return '';
+  return logSeverityClass(line);
 }
 
 function renderHighlightedText(text, query) {
-  if (!query) return escapeHtml(text);
-  const lower = text.toLowerCase();
+  const clean = stripAnsi(text);
+  if (!query) return escapeHtml(clean);
+  const lower = clean.toLowerCase();
   const ql = query.toLowerCase();
   let out = '';
   let pos = 0;
-  while (pos < text.length) {
+  while (pos < clean.length) {
     const idx = lower.indexOf(ql, pos);
     if (idx === -1) {
-      out += escapeHtml(text.slice(pos));
+      out += escapeHtml(clean.slice(pos));
       break;
     }
-    out += escapeHtml(text.slice(pos, idx));
-    out += `<mark>${escapeHtml(text.slice(idx, idx + query.length))}</mark>`;
+    out += escapeHtml(clean.slice(pos, idx));
+    out += `<mark>${escapeHtml(clean.slice(idx, idx + query.length))}</mark>`;
     pos = idx + query.length;
   }
   return out;
+}
+
+function formatLogHitText(matched, total, isFiltered) {
+  return isFiltered ? `${matched} / ${total} 行` : `${total} 行`;
 }
 
 function updateDrawerStreamPill() {
@@ -1461,19 +1493,12 @@ function rerenderDrawerLogStream() {
   if (!box) return;
   const rawLines = state.drawer.logLines || [];
   const q = state.drawer.logSearch.trim();
-  const ql = q.toLowerCase();
+  const res = filterDrawerLogLines(rawLines, state.drawer.logLevel, q);
+  state.drawer.matchedLogCount = res.matches.length;
 
-  let hits = 0;
-  const html = [];
-  rawLines.forEach((line, i) => {
-    const isWarnErr = line.startsWith('::warning::') || line.startsWith('::error::');
-    if (state.drawer.logLevel === 'warn_err' && !isWarnErr) return;
-    if (ql && !line.toLowerCase().includes(ql)) return;
-    if (ql) hits += 1;
-    const cls = classifyLogLine(line);
-    html.push(
-      `<div class="log-line ${cls}"><span class="log-line-num">${String(i + 1).padStart(3, ' ')}</span><span class="log-line-text">${renderHighlightedText(line, q)}</span></div>`
-    );
+  const html = res.matches.map((m) => {
+    const cls = classifyLogLine(m.cleanLine);
+    return `<div class="log-line ${cls}"><span class="log-line-num">${String(m.index + 1).padStart(3, ' ')}</span><span class="log-line-text">${renderHighlightedText(m.cleanLine, q)}</span></div>`;
   });
 
   box.innerHTML = html.length
@@ -1482,7 +1507,7 @@ function rerenderDrawerLogStream() {
       ? '<div class="log-empty">等待日志输出…</div>'
       : '<div class="log-empty">无匹配日志行（可切换“全部日志”或清空搜索词）</div>';
   if (hitEl) {
-    hitEl.textContent = q ? `${hits} 处命中` : `${rawLines.length} 行`;
+    hitEl.textContent = formatLogHitText(res.matches.length, res.total, res.filtered);
   }
   if (state.drawer.followLogs) {
     box.scrollTop = box.scrollHeight;
@@ -1492,6 +1517,7 @@ function rerenderDrawerLogStream() {
 function connectJobSse(runId, jobRunId, isAlreadyTerminal) {
   closeSse();
   state.drawer.logLines = [];
+  state.drawer.matchedLogCount = 0;
   state.drawer.streamState = isAlreadyTerminal ? 'eof' : 'live';
   updateDrawerStreamPill();
   rerenderDrawerLogStream();
@@ -1504,27 +1530,47 @@ function connectJobSse(runId, jobRunId, isAlreadyTerminal) {
     const hitEl = document.getElementById('drawer-log-hits');
     const q = state.drawer.logSearch.trim();
     const ql = q.toLowerCase();
-    const isWarnErr = line.startsWith('::warning::') || line.startsWith('::error::');
-    const passesLevel = state.drawer.logLevel !== 'warn_err' || isWarnErr;
-    const passesQuery = !ql || line.toLowerCase().includes(ql);
-    if (box && passesLevel && passesQuery) {
-      if (box.querySelector('.log-empty')) box.innerHTML = '';
-      const row = document.createElement('div');
-      row.className = `log-line ${classifyLogLine(line)}`;
-      row.innerHTML = `<span class="log-line-num">${String(state.drawer.logLines.length).padStart(3, ' ')}</span><span class="log-line-text">${renderHighlightedText(line, q)}</span>`;
-      box.appendChild(row);
-      if (state.drawer.followLogs) box.scrollTop = box.scrollHeight;
+    const clean = stripAnsi(line);
+    const isFiltered = state.drawer.logLevel === 'warn_err' || Boolean(ql);
+    const passesLevel = state.drawer.logLevel !== 'warn_err' || isWarnOrErrorLog(clean);
+    const passesQuery = !ql || clean.toLowerCase().includes(ql);
+    if (passesLevel && passesQuery) {
+      state.drawer.matchedLogCount += 1;
+      if (box) {
+        if (box.querySelector('.log-empty')) box.innerHTML = '';
+        const row = document.createElement('div');
+        row.className = `log-line ${classifyLogLine(clean)}`;
+        row.innerHTML = `<span class="log-line-num">${String(state.drawer.logLines.length).padStart(3, ' ')}</span><span class="log-line-text">${renderHighlightedText(clean, q)}</span>`;
+        box.appendChild(row);
+        if (state.drawer.followLogs) box.scrollTop = box.scrollHeight;
+      }
     }
-    if (hitEl && !ql) {
-      hitEl.textContent = `${state.drawer.logLines.length} 行`;
-    } else if (hitEl && ql && passesLevel && passesQuery) {
-      rerenderDrawerLogStream();
+    if (hitEl) {
+      hitEl.textContent = formatLogHitText(
+        state.drawer.matchedLogCount,
+        state.drawer.logLines.length,
+        isFiltered
+      );
     }
   };
   es.addEventListener('done', () => {
     state.drawer.streamState = 'eof';
     updateDrawerStreamPill();
     closeSse();
+    if (!isAlreadyTerminal && state.drawer.open && state.drawer.runId === runId) {
+      const savedLines = state.drawer.logLines;
+      const savedMatched = state.drawer.matchedLogCount;
+      api
+        .getRunDetail(runId)
+        .then((detail) => {
+          if (!state.drawer.open || state.drawer.runId !== runId) return;
+          state.drawer.detail = detail;
+          state.drawer.logLines = savedLines;
+          state.drawer.matchedLogCount = savedMatched;
+          renderDrawerContent();
+        })
+        .catch(() => {});
+    }
   });
   es.onerror = () => {
     state.drawer.streamState = 'eof';
@@ -1658,6 +1704,7 @@ async function openDrawer(runId, triggerEl) {
   state.drawer.logLevel = 'all';
   state.drawer.logSearch = '';
   state.drawer.logLines = [];
+  state.drawer.matchedLogCount = 0;
   state.drawer.streamState = 'eof';
   state.drawer.triggerEl = triggerEl || document.activeElement;
   renderDrawerContent();
@@ -1670,7 +1717,8 @@ async function openDrawer(runId, triggerEl) {
     const detail = await api.getRunDetail(runId);
     if (!state.drawer.open || state.drawer.runId !== runId) return;
     state.drawer.detail = detail;
-    const firstJob = detail.jobs[0]?.job || null;
+    const defaultEntry = selectDefaultDrawerJob(detail.jobs || []);
+    const firstJob = defaultEntry?.job || null;
     state.drawer.selectedJobId = firstJob?.job_run_id || null;
     renderDrawerContent();
     if (firstJob) {
@@ -1691,8 +1739,11 @@ function closeDrawer() {
   state.drawer.runId = null;
   state.drawer.detail = null;
   state.drawer.selectedJobId = null;
+  state.drawer.logLevel = 'all';
+  state.drawer.followLogs = true;
   state.drawer.logSearch = '';
   state.drawer.logLines = [];
+  state.drawer.matchedLogCount = 0;
   dom.drawerBody.scrollTop = 0;
   dom.drawerBackdrop.classList.add('is-hidden');
   dom.detailDrawer.classList.add('is-hidden');
@@ -3242,6 +3293,8 @@ document.addEventListener('click', async (ev) => {
       break;
     case 'select-drawer-job': {
       state.drawer.selectedJobId = el.dataset.jobId;
+      state.drawer.logLines = [];
+      state.drawer.matchedLogCount = 0;
       const selected = getSelectedDrawerJobDetail();
       renderDrawerContent();
       if (selected) {
@@ -3259,28 +3312,39 @@ document.addEventListener('click', async (ev) => {
       break;
     case 'set-log-level':
       state.drawer.logLevel = el.dataset.level;
-      renderDrawerContent();
+      dom.detailDrawer.querySelectorAll('.log-filter-btn').forEach((btn) => {
+        btn.classList.toggle('is-active', btn.dataset.level === state.drawer.logLevel);
+      });
+      rerenderDrawerLogStream();
       break;
     case 'copy-share-link': {
       if (!state.drawer.runId) break;
       const shareUrl = `${window.location.origin}/runs/${encodeURIComponent(state.drawer.runId)}`;
-      if (navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText(shareUrl).then(
-          () => toast('已复制只读分享链接'),
-          () => toast('复制失败，请手动复制地址栏链接', true)
-        );
-      } else {
-        toast(`只读分享链接：${shareUrl}`);
-      }
+      const ok = await copyTextToClipboard(shareUrl);
+      if (ok) toast('已复制只读分享链接');
+      else toast(`复制失败，请手动复制：${shareUrl}`, true);
       break;
     }
     case 'copy-drawer-logs': {
-      const text = state.drawer.logLines.join('\n');
-      if (navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText(text).then(
-          () => toast(`已复制 ${state.drawer.logLines.length} 行脱敏日志`),
-          () => toast('复制失败', true)
+      const res = filterDrawerLogLines(
+        state.drawer.logLines,
+        state.drawer.logLevel,
+        state.drawer.logSearch
+      );
+      if (res.matches.length === 0) {
+        toast('当前筛选结果为空，无日志可复制', true);
+        break;
+      }
+      const text = res.matches.map((m) => m.cleanLine).join('\n');
+      const ok = await copyTextToClipboard(text);
+      if (ok) {
+        toast(
+          res.filtered
+            ? `已复制 ${res.matches.length} 行筛选后脱敏日志`
+            : `已复制 ${res.matches.length} 行脱敏日志`
         );
+      } else {
+        toast('复制失败，请手动复制日志', true);
       }
       break;
     }
@@ -3467,12 +3531,10 @@ document.addEventListener('click', async (ev) => {
       break;
     case 'copy-toml': {
       const pre = document.getElementById('toml-export-pre');
-      if (pre && navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText(pre.textContent).then(
-          () => toast('已复制 TOML'),
-          () => toast('复制失败，请手动复制', true)
-        );
-      }
+      if (!pre) break;
+      const ok = await copyTextToClipboard(pre.textContent);
+      if (ok) toast('已复制 TOML');
+      else toast('复制失败，请手动复制', true);
       break;
     }
     case 'open-trigger-modal':

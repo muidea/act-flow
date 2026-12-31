@@ -2735,6 +2735,12 @@ jobs:
             let tail_json: serde_json::Value = tail_resp.body_mut().read_json().unwrap();
             let lines = tail_json["lines"].as_array().unwrap();
             assert!(!lines.is_empty() && lines.len() <= 2);
+            assert!(
+                lines.iter().any(|l| l
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("::error::") && s.contains("failed:"))),
+                "expected ::error:: failure anchor in trailing log lines: {lines:?}"
+            );
             assert!(tail_json["total_lines"].as_u64().unwrap() >= 2);
             assert!(!tail_json.to_string().contains("super-secret-b1-value"));
 

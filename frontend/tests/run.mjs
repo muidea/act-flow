@@ -9,10 +9,17 @@ import {
   WORKFLOW_STATUS_META,
   apiRequest,
   buildRequestHeaders,
+  detectLogSeverity,
+  filterDrawerLogLines,
   formatBytes,
   formatClock,
   formatDurationMs,
+  formatElapsedMs,
   getStatusMeta,
+  isWarnOrErrorLog,
+  logSeverityClass,
+  selectDefaultDrawerJob,
+  stripAnsi,
 } from '../src/api.js';
 import {
   BLOCKED_ENV_KEYS,
@@ -373,4 +380,89 @@ assert.ok(appJs.includes('goto-projects-bind-secret'), 'missing unbound secret q
 assert.ok(appJs.includes('未绑定项目'), 'missing unbound secret status badge');
 
 assert.equal(formatBytes(1024 * 1024), '1.0 MiB');
+
+// 7. Elapsed duration, ANSI stripping, log severity filtering, and smart default job selection
+assert.equal(formatElapsedMs(0), '0ms');
+assert.equal(formatElapsedMs(500), '500ms');
+assert.equal(formatElapsedMs(65000), '1m 5s');
+assert.equal(formatElapsedMs(null), '-');
+assert.equal(formatElapsedMs(-10), '-');
+assert.equal(formatDurationMs(0, 65000), '-');
+
+assert.equal(
+  stripAnsi('\x1b[1;31merror[E0308]\x1b[0m: mismatched types'),
+  'error[E0308]: mismatched types'
+);
+
+const sampleLogs = [
+  '::error::Step failed with exit code 101',
+  '::error file=src/lib.rs,line=10::boom',
+  '::warning::Deprecated action runtime',
+  '::warning title=dep::old',
+  '\x1b[1;31merror\x1b[0m: test failed, to rerun pass `-p actflow-mods --lib`',
+  "thread 'doctor::tests::foo' (123) panicked at crates/actflow-mods/src/doctor.rs:600:66:",
+  'test result: FAILED. 63 passed; 1 failed; 0 ignored',
+  '--- FAIL: TestSomething (0.01s)',
+  'npm ERR! code 1',
+  'Traceback (most recent call last):',
+  '2026-12-31T08:00:00Z ERROR failed to connect',
+  '2026-12-31T08:00:00Z WARN retrying request',
+  'Process completed with exit code 101',
+  '2026-12-31T08:00:00Z INFO lifecycle hook completed success=true error=None',
+  'test result: ok. 64 passed; 0 failed; 0 ignored',
+  'test foo::bar ... ok',
+  'Compiling actflow v0.1.0',
+];
+for (let i = 0; i < 13; i += 1) {
+  assert.equal(isWarnOrErrorLog(sampleLogs[i]), true, `expected warn/err for: ${sampleLogs[i]}`);
+}
+assert.equal(detectLogSeverity(sampleLogs[0]), 'error');
+assert.equal(detectLogSeverity(sampleLogs[1]), 'error');
+assert.equal(detectLogSeverity(sampleLogs[2]), 'warn');
+assert.equal(detectLogSeverity(sampleLogs[3]), 'warn');
+assert.equal(detectLogSeverity(sampleLogs[11]), 'warn');
+assert.equal(logSeverityClass(sampleLogs[4]), 'log-line-error');
+assert.equal(logSeverityClass(sampleLogs[2]), 'log-line-warn');
+for (let i = 13; i < sampleLogs.length; i += 1) {
+  assert.equal(detectLogSeverity(sampleLogs[i]), 'plain', `unexpected match for: ${sampleLogs[i]}`);
+  assert.equal(isWarnOrErrorLog(sampleLogs[i]), false);
+}
+const filteredWarnErr = filterDrawerLogLines(sampleLogs, 'warn_err', '');
+assert.equal(filteredWarnErr.filtered, true);
+assert.equal(filteredWarnErr.total, sampleLogs.length);
+assert.equal(filteredWarnErr.matches.length, 13);
+
+const filteredSearch = filterDrawerLogLines(sampleLogs, 'warn_err', 'doctor::tests');
+assert.equal(filteredSearch.matches.length, 1);
+assert.equal(filteredSearch.matches[0].index, 5);
+
+assert.equal(
+  selectDefaultDrawerJob([
+    { job: { job_run_id: 'j1', status: 'Succeeded' } },
+    { job: { job_run_id: 'j2', status: 'Failed' } },
+  ]).job.job_run_id,
+  'j2'
+);
+assert.equal(
+  selectDefaultDrawerJob([
+    { job: { job_run_id: 'j1', status: 'Succeeded' } },
+    { job: { job_run_id: 'j2', status: 'WaitingApproval' } },
+  ]).job.job_run_id,
+  'j2'
+);
+assert.equal(
+  selectDefaultDrawerJob([
+    { job: { job_run_id: 'j1', status: 'Queued' } },
+    { job: { job_run_id: 'j2', status: 'Running' } },
+  ]).job.job_run_id,
+  'j2'
+);
+assert.equal(
+  selectDefaultDrawerJob([
+    { job: { job_run_id: 'j1', status: 'Succeeded' } },
+    { job: { job_run_id: 'j2', status: 'Skipped' } },
+  ]).job.job_run_id,
+  'j1'
+);
+
 console.log('FRONTEND_UNIT_TESTS_PASSED');

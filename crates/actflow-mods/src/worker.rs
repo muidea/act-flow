@@ -739,6 +739,28 @@ impl WorkerConcurrentHandler {
             let (step_status, exit_code, step_outputs, err_msg) = step_res;
             // Mask any secrets (including dynamic `::add-mask::`) written directly to $GITHUB_STEP_SUMMARY.
             sanitize_summary_file(&summary_path, &sink.pipeline.masker);
+            let step_failure_reason = if step_status == JobRunStatus::Failed {
+                let reason = err_msg.clone().unwrap_or_else(|| {
+                    format!(
+                        "Failed at step '{}' (exit {})",
+                        step_name,
+                        exit_code.unwrap_or(-1)
+                    )
+                });
+                if !step.continue_on_error {
+                    sink.on_line(&format!("::error::Step '{step_name}' failed: {reason}"));
+                } else {
+                    sink.on_line(&format!(
+                        "::warning::Step '{step_name}' failed (continue-on-error): {reason}"
+                    ));
+                }
+                Some(reason)
+            } else if step_status == JobRunStatus::Cancelled {
+                sink.on_line(&format!("::warning::Step '{step_name}' cancelled"));
+                None
+            } else {
+                None
+            };
             if let Some(sid) = &step.id {
                 steps_outputs.insert(
                     sid.clone(),
@@ -771,13 +793,7 @@ impl WorkerConcurrentHandler {
             }
             if step_status == JobRunStatus::Failed && !step.continue_on_error {
                 job_failed = true;
-                failure_reason = err_msg.or_else(|| {
-                    Some(format!(
-                        "Failed at step '{}' (exit {})",
-                        step_name,
-                        exit_code.unwrap_or(-1)
-                    ))
-                });
+                failure_reason = step_failure_reason;
             }
         }
 

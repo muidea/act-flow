@@ -1545,6 +1545,21 @@ pre,
   font-family: var(--font-mono);
 }
 
+.log-toolbar-row .checkbox-row {
+  color: #cbd5e1;
+  font-size: 11px;
+}
+
+.sr-only {
+  position: fixed;
+  top: -9999px;
+  left: -9999px;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
 .log-dark-btn {
   border: 1px solid #334155;
   background: #1e293b;
