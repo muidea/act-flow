@@ -2241,6 +2241,9 @@ function renderModalContent() {
         <div class="form-field is-full">
           <label class="checkbox-row"><input type="checkbox" ${p.purge_orphans ? 'checked' : ''} data-prune-reload="true" data-draft-check="prune.purge_orphans"> 同时回收孤儿裸库目录与未引用 *.bin 缓存文件</label>
         </div>
+        <div class="form-field is-full">
+          <label class="checkbox-row"><input type="checkbox" ${p.prune_logs ? 'checked' : ''} data-prune-reload="true" data-draft-check="prune.prune_logs"> 同时清理过期终态运行日志与孤儿 work 目录</label>
+        </div>
       </div>
       <div class="pat-notice is-ok">预估可释放空间：<strong class="mono">${escapeHtml(formatBytes(est))}</strong></div>
       <div class="form-error">${escapeHtml(p.errors.join('；'))}</div>`;
@@ -3531,11 +3534,13 @@ document.addEventListener('click', async (ev) => {
         repo: p.scope === 'repo' && p.repo !== 'all' ? p.repo : null,
         max_age_days: p.scope === 'expired' ? Math.max(1, Number(p.max_age_days || 14)) : null,
         purge_orphans: Boolean(p.purge_orphans || p.scope === 'orphans'),
+        prune_logs: Boolean(p.prune_logs),
       };
       try {
         const res = await api.pruneStorage(body);
         closeModal();
-        toast(`清理完成，释放 ${formatBytes(res.freed_bytes || 0)}`);
+        const extra = res.pruned_runs > 0 ? `，清理 ${res.pruned_runs} 条过期运行日志` : '';
+        toast(`清理完成，释放 ${formatBytes(res.freed_bytes || 0)}${extra}`);
         await refreshAll();
       } catch (err) {
         if (state.modal.open && state.modal.kind === 'prune-storage' && state.draftStore.getState().prune === p) {

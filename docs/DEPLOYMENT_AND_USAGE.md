@@ -1,6 +1,6 @@
 # ActFlow 部署与使用指南
 
-本文档面向部署、维护和使用 ActFlow（`v0.1.0-rc.5`）的研发与运维团队，涵盖目录布局、安装升级回滚、核心配置、PAT 权限、Web 管理台与 CLI 用法、多节点分工及常见问题排查。
+本文档面向部署、维护和使用 ActFlow（基线 `v0.1.0-rc.5`，并已包含 `master` 分支 Batch 1–3 自改进能力：`476eb10` / `78a85e4` / `0860cae`）的研发与运维团队，涵盖目录布局、参数化与 ARM64/非 systemd 安装升级回滚、核心配置、PAT 与 Webhook 集成、Web 管理台与远程/JSON CLI 用法、可观测性及常见问题排查。
 
 > **安全红线**：本文档中的所有地址、Token 与 Secret 键名均为占位示例；真实环境切勿将明文 PAT、管理员口令或业务 Secret 写入 `takeover.toml`、Git 仓库或工单日志。
 
@@ -19,8 +19,11 @@
 
 ### 1.2 数据目录关键文件
 
-- `<data_dir>/state.db`：SQLite 状态库（纳管项目、运行记录、步骤、审批单、Cache/Artifact 元数据）。
+- `<data_dir>/state.db`：SQLite 状态库（纳管项目、运行记录、步骤、审批单、Cache/Artifact 元数据、Webhook Outbox 投递队列）。
 - `<data_dir>/github.pat.json`：通过 Web 管理台 Doctor 页面热配的 GitHub PAT（`0600` 权限，优先于 `ACTFLOW_GITHUB_TOKEN`）。
+- `<data_dir>/webhooks.store.json`：通过 Web 管理台「凭据与环境变量 → Webhook 集成」热配的出站 Webhook 与 Token/HMAC（`0600` 权限，优先于 `takeover.toml`，绝不回显明文）。
+- `<data_dir>/runner.override.json`：通过 Web 管理台 / `PUT /api/v1/admin/runner-config` 热覆盖的 `runs-on` 标签路由映射（`0600` 权限；删除或点击恢复默认即可回滚 `takeover.toml`）。
+- `<data_dir>/tool_cache/`：Host 后端默认隔离的构建缓存目录（`cargo_home`、`npm_cache`、`pip_cache`、`go_cache`）。
 - `<data_dir>/daemon.runtime.json`：守护进程运行时信息（实际绑定端口、`pid`、`admin_token`，`0600` 权限；停机自动清理）。
 - `<data_dir>/repos/`：按需拉取的 Git 裸仓库池。
 - `<data_dir>/cache/blobs/`：流式落盘的 Cache 文件（`*.bin` 与上传中分片 `*.part`）。
@@ -57,7 +60,10 @@ curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/inst
 curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.sh | sudo bash -s -- --system --version v0.1.0-rc.5
 ```
 
-常用可选参数：`--prerelease`、`--no-service`、`--install-dir <dir>`、`--config-dir <dir>`、`--data-dir <dir>`、`--force`、`--dry-run`、`--uninstall`。
+常用可选参数：
+- **通用**：`--prerelease`、`--no-service`、`--no-start`、`--install-dir <dir>`、`--config-dir <dir>`、`--data-dir <dir>`、`--force`、`--dry-run`、`--uninstall`。
+- **无人值守初始化**：`--ui-bind <addr>`、`--stub-bind <addr>`、`--public-url <url>`、`--admin-token <token>`（不回显）、`--generate-admin-token`（未设置时生成 32 字节随机 hex 写入 `0600 actflow.env`），部署后自动探测 `/healthz` 就绪（超时打印最近 30 行日志）。
+- **ARM64 与非 systemd 回退**：Linux 自动识别 `x86_64`（`x86_64-unknown-linux-gnu`）与 `aarch64`/`arm64`（`aarch64-unknown-linux-gnu`）；在容器/WSL 等无 `systemctl` 环境或搭配 `--no-service` 时，增加 `--start` 可通过 `nohup` 后台启动并写入 `<data_dir>/actflow.pid` 与 `<data_dir>/actflow.log`。
 
 ### 2.2 Windows 在线安装与升级（管理员 PowerShell）
 
@@ -69,14 +75,14 @@ irm https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.ps1
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.ps1))) -Version v0.1.0-rc.5 -StartupType Automatic
 ```
 
-常用可选参数：`-Prerelease`、`-NoService`、`-ServiceName <name>`、`-NoPathUpdate`、`-StopRunning`、`-Force`、`-DryRun`、`-Uninstall`。
+常用可选参数：`-Prerelease`、`-NoService`、`-NoStart`、`-ServiceName <name>`、`-NoPathUpdate`、`-StopRunning`、`-Force`、`-DryRun`、`-Uninstall`，以及无人值守初始化参数 `-UiBind <addr>`、`-StubBind <addr>`、`-PublicUrl <url>`、`-AdminToken <token>`、`-GenerateAdminToken`（写入 `actflow.env` 后自动探测 `/healthz`）。
 
 ### 2.3 离线 / 内网安装与校验
 
 从 [GitHub Releases](https://github.com/muidea/act-flow/releases) 下载对应平台压缩包及 `SHA256SUMS.txt` 后执行：
 
 ```bash
-# Linux
+# Linux (x86_64 或 aarch64)
 ./scripts/install.sh \
   --from-file ./actflow-v0.1.0-rc.5-x86_64-unknown-linux-gnu.tar.gz \
   --checksum-file ./SHA256SUMS.txt
@@ -99,7 +105,7 @@ irm https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.ps1
 
 ## 三、核心配置指南（`takeover.toml` + `actflow.env`）
 
-完整示例见 [config/takeover.example.toml](../config/takeover.example.toml)。
+完整示例见仓库内 `config/takeover.example.toml`（与发布包 `config/takeover.example.toml` 一致）。
 
 ### 3.1 网络、管理台与存储（`[global]`）
 
@@ -114,13 +120,19 @@ stub_bind = "0.0.0.0:9421"
 ui_bind = "0.0.0.0:9420"
 # 写入 GitHub Commit Status 的 Details 外链根地址
 public_base_url = "http://<内网IP>:9420"
+# 跨域反向代理/隧道访问时允许的额外 Browser Origin 白名单
+allowed_origins = []
 # 管理员解锁令牌环境变量名（不设时自动生成并写入 0600 的 daemon.runtime.json）
 admin_token_env = "ACTFLOW_ADMIN_TOKEN"
 ui_readonly = false
 ui_public_readonly = true
-cache_max_bytes = 21474836480   # 20 GiB；同时作为流式单次上传上限
+cache_max_bytes = 21474836480    # 20 GiB；同时作为流式单次上传上限
 action_ref_ttl_secs = 3600
-recovery_policy = "mark_failed" # "mark_failed" | "requeue"
+log_retention_days = 14          # 终态运行日志保留天数（0 表示关闭按天清理）
+artifact_retention_days = 30     # 构建产物保留天数（0 表示仅按 expires_at 清理）
+max_run_history = 500            # 终态运行历史最大保留条数（0 表示不限制）
+maintenance_interval_secs = 3600 # 后台自动清理周期（0 表示关闭）
+recovery_policy = "mark_failed"  # "mark_failed" | "requeue"
 ```
 
 ### 3.2 `runs-on` 标签路由与宿主机工具链（`[runner.*]`）
@@ -141,6 +153,8 @@ shell = "bash"
 extra_path = ["$HOME/.cargo/bin", "/usr/local/go/bin", "$HOME/.nvm/versions/node/v22.0.0/bin"]
 inherit_host_env = false
 allow_env_keys = ["HOME", "USER", "LANG", "LC_ALL", "RUSTUP_HOME", "CARGO_HOME", "GOPATH"]
+# 默认隔离 CARGO_HOME/NPM_CONFIG_CACHE/PIP_CACHE_DIR/GOCACHE 到 <data_dir>/tool_cache/
+isolate_tool_homes = true
 ```
 
 ### 3.3 环境变量文件（`actflow.env`，权限 `0600`）
@@ -169,6 +183,7 @@ ACTFLOW_ADMIN_TOKEN=replace_with_strong_random_token
 - **零明文红线**：`[[projects]]` 与 Web UI 中只能配置 `VAR = "value"` 与 `SECRET = "env:LOCAL_SECRET_NAME"`。
 - **Fork PR 安全**：默认 `fork_pr_policy = "skip"`，外部 Fork PR 不会自动触发，也不会注入任何 Secret。
 - **受保护部署环境**：将高危推镜像/发布凭据放在 `[projects.environments.production]` 下并开启 `require_approval = true`，任务执行到该 Job 时自动进入 `WaitingApproval`，等待管理员在 Web 审批页或 CLI 放行。
+- **日志与摘要双重脱敏**：stdout/stderr 日志与 `$GITHUB_STEP_SUMMARY`（`*.summary.md`）均经 `SecretMasker` 按步及收尾原子脱敏（含静态 Secret 与动态 `::add-mask::`）。
 
 ---
 
@@ -188,10 +203,12 @@ ACTFLOW_ADMIN_TOKEN=replace_with_strong_random_token
 ### 4.2 Web 管理台常用流程
 
 1. **访问与解锁**：执行 `actflow status --show-url` 打开管理台。`ui_public_readonly = true` 时，团队成员可免登访问运行列表与 `/runs/{run_id}` 日志页；点击解锁输入 `ACTFLOW_ADMIN_TOKEN`（或 `daemon.runtime.json` 中生成的口令）进入管理态。
-2. **Doctor 与 PAT 热配**：在 **Doctor** 页检查 Git / Node / Docker / 网桥连通性；直接粘贴/替换/清空 GitHub PAT 并点击**测试连通性**（仅返回脱敏预览与 API 剩余配额）。
+2. **Doctor、PAT 热配、标签路由热覆盖、排空与版本检查**：在 **Doctor** 页检查 Git / Node / Docker / 网桥连通性（CLI 与 Daemon 双模式均可校验 `docker0 -> host.docker.internal`）；直接粘贴/替换/清空 GitHub PAT 并测试连通性；在 **Runner 标签路由表** 编辑热生效覆盖（`runner.override.json`）或一键恢复 `takeover.toml` 默认；维护升级前可点击**进入维护排空**（拒绝新触发并返回 `503 DRAINING`，暂停轮询）；点击**检查版本更新**按需查询 GitHub Releases。
+   - **Webhook 集成与 Outbox**：在 **凭据与环境变量 → Webhook 集成** 维护 `taskflow_draft` / `taskflow_todo` / `generic` 订阅，查看 Outbox 投递历史、测试连通性或重放 `DeadLetter` 记录。
+   - **监控与探测端点**：免鉴权 `GET /healthz`（含 `ok`/`ready`/`total`/`draining`/`active_runs`/`active_jobs`）及受 `ui_public_readonly` 控制的 Prometheus `GET /metrics`。
 3. **添加与维护项目**：在 **项目管理** 直接粘贴 `git@github.com:org/repo.git`、`https://github.com/org/repo.git` 或 `owner/repo`，界面实时预览归一化结果并自动去重；可一键开关 `enabled`、维护 `branches`/`tags`/`workflows`、`vars`/`secret_refs`/`environments`，或点击**导出 TOML** 快照备份。
-4. **手动触发与日志跟踪**：支持选择分支 / Tag / PR / SHA，指定单个 workflow、job 或 matrix 维度，并可关闭 `report_status` 做无损演练；日志通过 SSE 实时推送并在终态自动收敛。
-5. **审批与存储清理**：在 **审批** 页放行或拒绝 `WaitingApproval` 任务；在 **存储** 页查看缓存/产物/孤儿裸库占用并一键清理（会自动回收未被 DB 引用的孤儿 `*.bin` 缓存文件）。
+4. **手动触发与日志跟踪**：支持选择分支 / Tag / PR / SHA，指定单个 workflow、job 或 matrix 维度，并可关闭 `report_status` 做无损演练；日志通过 SSE（支持 `Last-Event-ID` 断点续传）实时推送并在终态自动收敛。
+5. **审批与存储清理**：在 **审批** 页放行或拒绝 `WaitingApproval` 任务；在 **存储** 页查看缓存/产物/孤儿裸库占用并一键清理（自动回收未被 DB 引用的孤儿 `*.bin` 缓存文件；弹窗中也可勾选「同时清理过期终态运行日志与孤儿 work 目录」，通过 `prune_logs: true` 手动执行保留清理）。
 
 ---
 
@@ -209,32 +226,44 @@ ACTFLOW_ADMIN_TOKEN=replace_with_strong_random_token
 ## 六、CLI 完整命令参考
 
 ```bash
-# 查看服务在线状态、9 组件健康与 Web 管理台 URL
+# 查看服务在线状态、9 组件健康与 Web 管理台 URL（支持 --json）
 actflow status --show-url
+actflow status --json
 
-# 全面环境与凭据引用体检
-actflow doctor
+# 全面环境与凭据引用体检（含 CLI 模式 Docker 网桥检查，支持 --json）
+actflow doctor --json
 
-# 本机提交前预演（零仓库改动、零 GitHub API 调用）
+# 本机提交前预演（零仓库改动、零 GitHub API 调用，支持 --input KEY=VALUE）
 actflow run --local --workflow ci.yml
-actflow run --local --path /path/to/repo --workflow ci.yml --job build --backend docker
+actflow run --local --path /path/to/repo --workflow ci.yml --job build --backend docker --input target=linux
 
-# 远端仓库定向触发（自动按需拉取裸库并解析 SHA）
-actflow run --repo org/repo --branch main --workflow ci.yml --job test
+# 远端仓库定向触发（本地执行器模式）
+actflow run --repo org/repo --branch main --workflow ci.yml --job test --input env=staging
 actflow run --repo org/repo --tag v1.0.0 --workflow release.yml
 actflow run --repo org/repo --pr 42 --workflow ci.yml --report-status
 actflow run --repo org/repo --sha <40位commit> --workflow ci.yml --matrix os=linux
 
-# 查看 / 实时跟踪脱敏日志（终态自动退出）
+# 远程 Daemon API 控制子命令（通过 --url / ACTFLOW_URL 与 --token / ACTFLOW_ADMIN_TOKEN 或 daemon.runtime.json）
+actflow trigger --repo org/repo --branch main --input tag=v0.1.0-rc.5 --idempotency-key idem-1 --workspace-id WS-1 --wait --json
+actflow cancel <run_id> --json
+actflow drain --wait --json
+actflow drain --resume --json
+actflow projects list --json
+actflow projects add org/repo --branch main --branch master
+actflow projects toggle org/repo --enabled true
+actflow projects poll-now org/repo
+actflow projects remove org/repo
+
+# 查看 / 实时跟踪脱敏日志（终态自动退出；支持 --json）
 actflow logs <run_id> --follow
-actflow logs <run_id> --job build --follow
+actflow logs <run_id> --job build --json
 
 # 受保护环境审批
 actflow approve <job_run_id> --note "verified on staging"
 actflow reject <job_run_id> --note "hold release"
 
-# 清理过期缓存、产物与未引用孤儿 *.bin 文件
-actflow cache prune --max-age-days 14
+# 清理过期缓存、产物与未引用孤儿 *.bin 文件（支持 --json）
+actflow cache prune --max-age-days 14 --json
 actflow cache prune --all
 ```
 

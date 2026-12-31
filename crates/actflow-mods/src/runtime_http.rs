@@ -3868,6 +3868,7 @@ struct PruneStorageReq {
     repo: Option<String>,
     max_age_days: Option<u64>,
     purge_orphans: bool,
+    prune_logs: bool,
 }
 
 impl Default for PruneStorageReq {
@@ -3877,6 +3878,7 @@ impl Default for PruneStorageReq {
             repo: None,
             max_age_days: None,
             purge_orphans: false,
+            prune_logs: false,
         }
     }
 }
@@ -3946,7 +3948,24 @@ async fn ui_prune_storage(
             }
         }
     }
-    Json(serde_json::json!({ "ok": true, "freed_bytes": freed })).into_response()
+    let mut pruned_runs = 0usize;
+    let mut removed_work_dirs = 0usize;
+    if req.prune_logs {
+        let mut sweep_cfg = (*st.config).clone();
+        if let Some(days) = req.max_age_days {
+            sweep_cfg.global.log_retention_days = days;
+        }
+        let report = crate::poller::run_retention_sweep(&store, &sweep_cfg);
+        pruned_runs = report.pruned_runs;
+        removed_work_dirs = report.removed_work_dirs;
+    }
+    Json(serde_json::json!({
+        "ok": true,
+        "freed_bytes": freed,
+        "pruned_runs": pruned_runs,
+        "removed_work_dirs": removed_work_dirs,
+    }))
+    .into_response()
 }
 
 #[derive(Default, Deserialize)]

@@ -520,6 +520,7 @@ export function createPruneDraft() {
     repo: 'all',
     max_age_days: '14',
     purge_orphans: true,
+    prune_logs: false,
     submitting: false,
     errors: [],
   };

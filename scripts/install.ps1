@@ -470,6 +470,7 @@ $Tag = Resolve-ReleaseTag
 $ArchiveName = "actflow-$Tag-$Target.zip"
 
 if ($DryRun) {
+    $effectivePub = if ($PublicUrl) { $PublicUrl } else { "http://$UiBind" }
     Write-Info "[dry-run] Target tag     : $Tag"
     Write-Info "[dry-run] Target triple  : $Target"
     Write-Info "[dry-run] Install binary : $BinPath"
@@ -477,8 +478,17 @@ if ($DryRun) {
     Write-Info "[dry-run] Env file       : $EnvFile"
     Write-Info "[dry-run] Data dir       : $DataDir"
     Write-Info "[dry-run] Service log    : $LogFile"
-    if (-not $NoService) {
+    Write-Info "[dry-run] UI / Stub bind : $UiBind / $StubBind"
+    Write-Info "[dry-run] Public URL     : $effectivePub"
+    if ($AdminToken) {
+        Write-Info "[dry-run] Admin token    : provided (redacted, persisted to $EnvFile)"
+    } elseif ($GenerateAdminToken) {
+        Write-Info "[dry-run] Admin token    : auto-generate 32-byte hex if unset in $EnvFile"
+    }
+    if (-not $NoService -and (-not $NoStart)) {
         Write-Info "[dry-run] Windows Service: $ServiceName (StartupType=$StartupType, auto-register & start via SCM)"
+    } elseif (-not $NoService) {
+        Write-Info "[dry-run] Windows Service: $ServiceName (StartupType=$StartupType, register only, -NoStart)"
     } else {
         Write-Info "[dry-run] Windows Service: skipped (-NoService)"
     }

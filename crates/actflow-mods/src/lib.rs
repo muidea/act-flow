@@ -3058,6 +3058,50 @@ jobs:
         assert_eq!(report.pruned_runs, 1);
         assert!(!data_dir.join("logs/b2-aged-run").exists());
 
+        // 4b. Manual storage prune API with prune_logs=true also sweeps aged terminal run & logs
+        store
+            .insert_workflow_run(&actflow_proto::WorkflowRunRecord {
+                run_id: "b2-manual-aged-run".to_string(),
+                repo: "a/b".to_string(),
+                workflow_path: "ci.yml".to_string(),
+                workflow_name: "CI".to_string(),
+                trigger_source: TriggerSource::Manual,
+                event_name: EventName::Push,
+                ref_name: "refs/heads/main".to_string(),
+                head_sha: "4".repeat(40),
+                checkout_sha: "4".repeat(40),
+                run_attempt: 1,
+                status: actflow_proto::WorkflowRunStatus::Succeeded,
+                created_at_ms: old_ms,
+                finished_at_ms: Some(old_ms),
+                ..Default::default()
+            })
+            .unwrap();
+        std::fs::create_dir_all(data_dir.join("logs/b2-manual-aged-run")).unwrap();
+        let base_c3 = base.clone();
+        let token_c3 = token.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut pr = ureq::post(&format!("{base_c3}/api/v1/admin/storage/prune"))
+                .header("Authorization", &format!("Bearer {token_c3}"))
+                .config()
+                .proxy(None)
+                .build()
+                .send_json(serde_json::json!({
+                    "scope": "expired",
+                    "max_age_days": 14,
+                    "purge_orphans": false,
+                    "prune_logs": true
+                }))
+                .unwrap();
+            assert_eq!(pr.status().as_u16(), 200);
+            let pr_json: serde_json::Value = pr.body_mut().read_json().unwrap();
+            assert_eq!(pr_json["ok"], true);
+            assert_eq!(pr_json["pruned_runs"], 1);
+        })
+        .await
+        .unwrap();
+        assert!(!data_dir.join("logs/b2-manual-aged-run").exists());
+
         host.clear_handle();
         let receipt = handle
             .shutdown_checked(ShutdownOptions::graceful())
