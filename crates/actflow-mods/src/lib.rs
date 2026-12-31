@@ -1838,6 +1838,7 @@ jobs:
         let ui_addr = host.bound_ui_addr().expect("ui bound");
         let stub_addr = host.bound_stub_addr().expect("stub bound");
         let base = format!("http://127.0.0.1:{}", ui_addr.port());
+        #[cfg(unix)]
         let data_dir_chk = data_dir.clone();
         let tok_clone = token.clone();
         let raw_secret = "super-managed-e2e-secret-9999";

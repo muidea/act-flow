@@ -13,7 +13,6 @@ path = "src/main.rs"
 actflow-mods.workspace = true
 actflow-proto.workspace = true
 actflow-workflow.workspace = true
-chrono.workspace = true
 clap.workspace = true
 modorch.workspace = true
 rand.workspace = true

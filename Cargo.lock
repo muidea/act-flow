@@ -9,7 +9,6 @@ dependencies = [
  "actflow-mods",
  "actflow-proto",
  "actflow-workflow",
- "chrono",
  "clap",
  "modorch",
  "rand",
@@ -62,7 +61,6 @@ dependencies = [
 name = "actflow-proto"
 version = "0.1.0-rc.5"
 dependencies = [
- "chrono",
  "indexmap",
  "modorch",
  "serde",
