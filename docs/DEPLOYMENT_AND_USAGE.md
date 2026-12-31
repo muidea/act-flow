@@ -1,6 +1,6 @@
 # ActFlow 部署与使用指南
 
-本文档面向部署、维护和使用 ActFlow（基线 `v0.1.0-rc.5`，并已包含 `master` 分支 Batch 1–3 自改进能力：`476eb10` / `78a85e4` / `0860cae`）的研发与运维团队，涵盖目录布局、参数化与 ARM64/非 systemd 安装升级回滚、核心配置、PAT 与 Webhook 集成、Web 管理台与远程/JSON CLI 用法、可观测性及常见问题排查。
+本文档面向部署、维护和使用 ActFlow（`v0.1.0-rc.6`，包含 Batch 1–3 自改进能力：`476eb10` / `78a85e4` / `0860cae` 及 Windows CI 修复 `2aaad06`）的研发与运维团队，涵盖目录布局、参数化与 ARM64/非 systemd 安装升级回滚、核心配置、PAT 与 Webhook 集成、Web 管理台与远程/JSON CLI 用法、可观测性及常见问题排查。
 
 > **安全红线**：本文档中的所有地址、Token 与 Secret 键名均为占位示例；真实环境切勿将明文 PAT、管理员口令或业务 Secret 写入 `takeover.toml`、Git 仓库或工单日志。
 
@@ -54,10 +54,10 @@ curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/inst
 sudo loginctl enable-linger "$USER"
 
 # 指定版本（推荐生产/团队环境显式锁定）
-curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.sh | bash -s -- --version v0.1.0-rc.5
+curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.sh | bash -s -- --version v0.1.0-rc.6
 
 # 系统级部署（适合多用户共享构建机）
-curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.sh | sudo bash -s -- --system --version v0.1.0-rc.5
+curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.sh | sudo bash -s -- --system --version v0.1.0-rc.6
 ```
 
 常用可选参数：
@@ -72,7 +72,7 @@ curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/inst
 irm https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.ps1 | iex
 
 # 锁定版本并设置启动方式（Automatic / Manual）
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.ps1))) -Version v0.1.0-rc.5 -StartupType Automatic
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.ps1))) -Version v0.1.0-rc.6 -StartupType Automatic
 ```
 
 常用可选参数：`-Prerelease`、`-NoService`、`-NoStart`、`-ServiceName <name>`、`-NoPathUpdate`、`-StopRunning`、`-Force`、`-DryRun`、`-Uninstall`，以及无人值守初始化参数 `-UiBind <addr>`、`-StubBind <addr>`、`-PublicUrl <url>`、`-AdminToken <token>`、`-GenerateAdminToken`（写入 `actflow.env` 后自动探测 `/healthz`）。
@@ -84,21 +84,21 @@ irm https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.ps1
 ```bash
 # Linux (x86_64 或 aarch64)
 ./scripts/install.sh \
-  --from-file ./actflow-v0.1.0-rc.5-x86_64-unknown-linux-gnu.tar.gz \
+  --from-file ./actflow-v0.1.0-rc.6-x86_64-unknown-linux-gnu.tar.gz \
   --checksum-file ./SHA256SUMS.txt
 ```
 
 ```powershell
 # Windows（管理员 PowerShell）
 .\scripts\install.ps1 `
-  -FromFile .\actflow-v0.1.0-rc.5-x86_64-pc-windows-msvc.zip `
+  -FromFile .\actflow-v0.1.0-rc.6-x86_64-pc-windows-msvc.zip `
   -ChecksumFile .\SHA256SUMS.txt
 ```
 
 ### 2.4 备份与回滚
 
 - **升级不会覆盖已有 `takeover.toml`、`actflow.env`、`state.db` 与 `github.pat.json`**。
-- 回滚只需重新运行安装脚本并锁定旧版本标签（例如 `--version v0.1.0-rc.4` / `-Version v0.1.0-rc.4`），脚本会自动校验校验和、替换二进制并重启服务。
+- 回滚只需重新运行安装脚本并锁定旧版本标签（例如 `--version v0.1.0-rc.5` / `-Version v0.1.0-rc.5`），脚本会自动校验校验和、替换二进制并重启服务。
 - 建议定期通过 Web 管理台「导出 TOML」（`GET /api/v1/admin/projects/export-toml`）备份当前纳管项目配置。
 
 ---
@@ -244,7 +244,7 @@ actflow run --repo org/repo --pr 42 --workflow ci.yml --report-status
 actflow run --repo org/repo --sha <40位commit> --workflow ci.yml --matrix os=linux
 
 # 远程 Daemon API 控制子命令（通过 --url / ACTFLOW_URL 与 --token / ACTFLOW_ADMIN_TOKEN 或 daemon.runtime.json）
-actflow trigger --repo org/repo --branch main --input tag=v0.1.0-rc.5 --idempotency-key idem-1 --workspace-id WS-1 --wait --json
+actflow trigger --repo org/repo --branch main --input tag=v0.1.0-rc.6 --idempotency-key idem-1 --workspace-id WS-1 --wait --json
 actflow cancel <run_id> --json
 actflow drain --wait --json
 actflow drain --resume --json
