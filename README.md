@@ -2,7 +2,7 @@
 
 基于 `modorch-rs`（`0.0.4`，Rust Edition 2024）构建的**零侵入、轻量级 GitHub Actions 灾备与自托管执行器**。无需修改业务仓库的 `runs-on` 标签，也无需公网域名或 Webhook，即可在 GitHub Actions 配额耗尽、限额锁死或云端队列拥堵时快速接管 CI/CD。
 
-- **最新预发布标签**：[`v0.1.0-rc.6`](https://github.com/muidea/act-flow/releases/tag/v0.1.0-rc.6)（包含 Batch 1–3 运维/集成/可观测性增强与 Linux ARM64 构建产物）
+- **最新预发布标签**：[`v0.1.0-rc.7`](https://github.com/muidea/act-flow/releases/tag/v0.1.0-rc.7)（包含 Batch 1–3 运维/集成/可观测性增强、Linux ARM64 产物、`trigger` 竞态修复与 Web UI 日志过滤增强）
 - **完整部署与运维手册**：[docs/DEPLOYMENT_AND_USAGE.md](docs/DEPLOYMENT_AND_USAGE.md)
 
 ## 核心特性
@@ -43,7 +43,7 @@ sudo loginctl enable-linger "$USER"
 
 # 固定版本 + 无人值守初始化监听地址与随机管理员口令（0600 落盘且不回显）
 curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.sh | bash -s -- \
-  --version v0.1.0-rc.6 --ui-bind 0.0.0.0:9420 --generate-admin-token
+  --version v0.1.0-rc.7 --ui-bind 0.0.0.0:9420 --generate-admin-token
 
 # 系统级部署（/usr/local/bin、/etc/actflow、/var/lib/actflow、/etc/systemd/system/actflow.service）
 curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.sh | sudo bash -s -- --system
@@ -52,7 +52,7 @@ curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/inst
 curl -fsSL https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.sh | bash -s -- --no-service --start
 
 # 离线 / 内网安装或升级
-./scripts/install.sh --from-file ./actflow-v0.1.0-rc.6-x86_64-unknown-linux-gnu.tar.gz --checksum-file ./SHA256SUMS.txt
+./scripts/install.sh --from-file ./actflow-v0.1.0-rc.7-x86_64-unknown-linux-gnu.tar.gz --checksum-file ./SHA256SUMS.txt
 
 # 卸载服务与二进制（保留配置和数据）
 ./scripts/install.sh --uninstall
@@ -74,13 +74,13 @@ irm https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.ps1
 
 # 固定版本、无人值守初始化监听地址与随机管理员口令
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/act-flow/master/scripts/install.ps1))) `
-  -Version v0.1.0-rc.6 -UiBind 0.0.0.0:9420 -GenerateAdminToken -StartupType Automatic
+  -Version v0.1.0-rc.7 -UiBind 0.0.0.0:9420 -GenerateAdminToken -StartupType Automatic
 
 # 非管理员仅安装二进制（不注册系统服务）
 .\scripts\install.ps1 -NoService
 
 # 离线 / 内网升级
-.\scripts\install.ps1 -FromFile .\actflow-v0.1.0-rc.6-x86_64-pc-windows-msvc.zip -ChecksumFile .\SHA256SUMS.txt
+.\scripts\install.ps1 -FromFile .\actflow-v0.1.0-rc.7-x86_64-pc-windows-msvc.zip -ChecksumFile .\SHA256SUMS.txt
 
 # 卸载服务、二进制与 PATH 条目（保留 C:\ProgramData\ActFlow 配置和数据）
 .\scripts\install.ps1 -Uninstall
